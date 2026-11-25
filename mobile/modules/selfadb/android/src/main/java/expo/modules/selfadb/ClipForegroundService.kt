@@ -20,9 +20,11 @@ import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.StatFs
 import android.os.SystemClock
 import android.provider.Settings
 import android.net.Uri
@@ -45,11 +47,16 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import expo.modules.selfadb.quic.FileTransportChoice
+import expo.modules.selfadb.quic.MediaStorePendingStore
+import expo.modules.selfadb.quic.PendingJournal
 import expo.modules.selfadb.quic.PeerCaps
 import expo.modules.selfadb.quic.QuicAction
 import expo.modules.selfadb.quic.QuicCaps
 import expo.modules.selfadb.quic.QuicControl
 import expo.modules.selfadb.quic.QuicCore
+import expo.modules.selfadb.quic.QuicFileInbound
+import expo.modules.selfadb.quic.QuicFileReceiver
+import expo.modules.selfadb.quic.QuicFileStream
 import expo.modules.selfadb.quic.QuicGate
 import expo.modules.selfadb.quic.QuicKind
 import expo.modules.selfadb.quic.QuicManager
@@ -173,6 +180,8 @@ class ClipForegroundService : Service() {
     super.onCreate()
     startInForeground()
     registerBatteryReceiver()
+    // Our own forgotten pending rows (a QUIC file whose transfer never came back) are cleaned at every start: MediaStore's own expiry cannot be set.
+    quicFileExecutor.execute { quicFileReceiver.sweep() }
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -614,13 +623,18 @@ class ClipForegroundService : Service() {
       ))
       return false
     }
+    recordSavedFile(display, uri, mime, dir, source.length())
+    return true
+  }
+
+  /** A received file is in Downloads (by the WebSocket path or by QUIC): put it in the history and announce it. */
+  private fun recordSavedFile(display: String, uri: Uri, mime: String, dir: String?, size: Long) {
     FileHistory.record(this, HistoryEntry(
-      direction = "in", name = display, dir = FileSink.sanitizeDir(dir).ifEmpty { null }, size = source.length(),
+      direction = "in", name = display, dir = FileSink.sanitizeDir(dir).ifEmpty { null }, size = size,
       mime = mime, ts = System.currentTimeMillis(), status = "done", progress = 100, uri = uri.toString(),
     ))
-    ClipBus.log("file saved to Downloads (${source.length()} B)")
+    ClipBus.log("file saved to Downloads ($size B)")
     postReceivedNotification(display, uri, mime, FileSink.sanitizeDir(dir).substringBefore('/').ifEmpty { null })
-    return true
   }
 
   private var receivedCount = 0
@@ -1316,6 +1330,16 @@ class ClipForegroundService : Service() {
     submitShare(this, listOf(ShareRef(file.absolutePath, Uri.fromFile(file), file.name, "application/octet-stream", file.length())), FileFrame.DISP_SAVE)
   }
 
+  /**
+   * Debug builds only (stage 2.3): asks the Mac's Debug build to push a test file (`size` bytes of a fixed pattern) over the QUIC session that
+   * `runQuicSelfTest("file")` holds open. The file arrives through the real receiver; the Mac's verdict is logged as `quic-file-pull: PUSHED …`.
+   */
+  fun debugPullFile(size: Long, id: String) {
+    if (!debuggable) return
+    val sent = quicManager?.sendSessionLine("PUSH $size $id pull-$id.bin") == true
+    ClipBus.log(if (sent) "quic-file-pull: requested ${size / 1_000_000} MB" else "quic-file-pull: FAIL no session (start one with the file self-test)")
+  }
+
   /** Debug builds only: forget the remembered Mac address and reconnect. */
   fun debugForgetLan() {
     if (!debuggable) return
@@ -1489,6 +1513,48 @@ class ClipForegroundService : Service() {
   @Volatile
   private var quicManager: QuicManager? = null
 
+  /** One thread for everything the QUIC file receiver does: a MediaStore call can take tens of milliseconds and must not stall the Rust client's thread. */
+  private val quicFileExecutor by lazy { Executors.newSingleThreadExecutor { Thread(it, "quic-files").apply { isDaemon = true } } }
+
+  /** The rules for a file the Mac pushes over QUIC (stage 2.3): the pending MediaStore row, the register in `noBackupFilesDir`, free space. */
+  private val quicFileReceiver by lazy {
+    QuicFileReceiver(
+      store = MediaStorePendingStore(this),
+      journal = PendingJournal(File(File(noBackupFilesDir, INBOX_DIR), "journal.json")),
+      freeBytes = { StatFs(Environment.getExternalStorageDirectory().path).availableBytes },
+      now = System::currentTimeMillis,
+      relativePath = FileSink::relativePath,
+      sanitizeName = FileSink::sanitize,
+      log = { ClipBus.log(it) },
+    )
+  }
+
+  private val quicFileListener = object : QuicFileInbound.Listener {
+    override fun onSaved(uri: String, header: QuicFileStream.Header) {
+      recordSavedFile(FileSink.sanitize(header.name, header.mime), Uri.parse(uri), header.mime, header.dir, header.size)
+    }
+
+    override fun onFailed(header: QuicFileStream.Header, code: QuicFileStream.WireError?) {
+      // `null` = the link broke: the partial is kept and the same file resumes when it is sent again, so there is nothing to report yet.
+      if (code == null) {
+        ClipBus.log("quic file: the transfer was interrupted")
+        return
+      }
+      val display = FileSink.sanitize(header.name, header.mime)
+      val reason = when (code) {
+        QuicFileStream.WireError.SPACE -> "Not enough space on your phone"
+        QuicFileStream.WireError.SIZE -> "The file arrived incomplete"
+        else -> "Couldn't save it"
+      }
+      ClipBus.log("quic file: the transfer failed (${code.wire})")
+      postFileNotification("Couldn't save file", display, null, header.mime)
+      FileHistory.record(this@ClipForegroundService, HistoryEntry(
+        direction = "in", name = display, dir = FileSink.sanitizeDir(header.dir).ifEmpty { null }, size = header.size,
+        mime = header.mime, ts = System.currentTimeMillis(), status = "failed", error = reason,
+      ))
+    }
+  }
+
   private fun quic(): QuicManager = quicManager ?: synchronized(this) {
     quicManager ?: QuicManager.create(
       sendAction = { sendCmd(QuicControl.encode(it)) },
@@ -1502,6 +1568,8 @@ class ClipForegroundService : Service() {
     ).also { manager ->
       // The Mac's debug "QUIC test session": once we accepted it, run the echo check on it ourselves.
       manager.onMacRequestAccepted = { kind -> if (debuggable && kind == QuicKind.ECHO) QuicSelfTest(manager, ClipBus::log).attach() }
+      // The files the Mac pushes over QUIC: the receiver decides, the manager answers the core. Nothing is sent this way yet (stage 2.5 turns it on).
+      manager.files = QuicFileInbound(quicFileReceiver, manager, quicFileExecutor, quicFileListener) { ClipBus.log(it) }
       quicManager = manager
     }
   }
@@ -1509,11 +1577,17 @@ class ClipForegroundService : Service() {
   /** Debug builds only: the end-to-end check of stage 1.7 (see `mobile/scripts/quic-device-test.sh`). */
   fun runQuicSelfTest(mode: String?) {
     if (!debuggable) return
+    if (mode == "end") { // a held session (`hold`, `file`) is over: the device scenarios call this when they are done
+      quicManager?.end()
+      ClipBus.log("quic-selftest: ended by request")
+      return
+    }
     val kind = when (mode) {
       "fp" -> QuicSelfTest.Mode.Fp
       "tok" -> QuicSelfTest.Mode.Tok
       "hold" -> QuicSelfTest.Mode.Hold
       "force" -> QuicSelfTest.Mode.Force
+      "file" -> QuicSelfTest.Mode.File
       else -> QuicSelfTest.Mode.None
     }
     when {

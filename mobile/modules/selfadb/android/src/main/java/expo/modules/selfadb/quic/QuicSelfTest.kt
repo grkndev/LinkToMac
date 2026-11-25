@@ -13,9 +13,10 @@ class QuicSelfTest(private val manager: QuicManager, private val log: (String) -
   /**
    * `None`: the echo check. `Fp`/`Tok`: one character flipped, the connection must be refused the right way. `Hold`: connect and stay (60 s)
    * until the session ends by itself, for the link-loss test. `Force`: ask even though the gate says no (off the LAN, or the Mac never
-   * announced `q1`); passes when the Mac refuses (`Refused:<reason>`) or says nothing (`NoAnswer`, which is what an older Mac does).
+   * announced `q1`); passes when the Mac refuses (`Refused:<reason>`) or says nothing (`NoAnswer`, which is what an older Mac does). `File`: like
+   * `Hold` but for 20 minutes, and every `PUSHED …` verdict of the Mac's test file sender is logged (stage 2.3, `quic-device-test.sh file`).
    */
-  enum class Mode { None, Fp, Tok, Hold, Force }
+  enum class Mode { None, Fp, Tok, Hold, Force, File }
 
   private val timer = Executors.newSingleThreadScheduledExecutor { Thread(it, "quic-selftest").apply { isDaemon = true } }
   private var mode = Mode.None
@@ -34,15 +35,19 @@ class QuicSelfTest(private val manager: QuicManager, private val log: (String) -
       }
     }
     manager.tap = this
-    if (mode == Mode.Hold || mode == Mode.Force) manager.onEnded = ::onEnded
-    val limit = if (mode == Mode.Hold) 60L else 20L
+    if (mode == Mode.Hold || mode == Mode.Force || mode == Mode.File) manager.onEnded = ::onEnded
+    val limit = when (mode) {
+      Mode.Hold -> 60L
+      Mode.File -> 1200L
+      else -> 20L
+    }
     timer.schedule({ if (!done) fail("no verdict in time") }, limit, TimeUnit.SECONDS)
     manager.requestEcho(force = mode == Mode.Force)
   }
 
   private fun onEnded(end: QuicSession.End) {
     when (mode) {
-      Mode.Hold -> pass("held until it ended")
+      Mode.Hold, Mode.File -> pass("held until it ended")
       Mode.Force -> when (end) {
         QuicSession.End.OfferTimeout -> pass("NoAnswer")
         is QuicSession.End.PeerRejected -> pass("Refused:${end.reason.wire}")
@@ -90,7 +95,7 @@ class QuicSelfTest(private val manager: QuicManager, private val log: (String) -
   }
 
   override fun onConnected() {
-    if (mode == Mode.Hold) return log("quic-selftest: HOLDING")
+    if (mode == Mode.Hold || mode == Mode.File) return log("quic-selftest: HOLDING")
     if (mode != Mode.None) return fail("connected although it should not have")
     step = 1
     manager.sendSessionLine("ping")
@@ -106,6 +111,7 @@ class QuicSelfTest(private val manager: QuicManager, private val log: (String) -
   }
 
   override fun onSessionLine(line: String) {
+    if (mode == Mode.File) return logPushVerdict(line)
     when {
       step == 1 && line == "ping" -> {
         step = 2
@@ -113,6 +119,23 @@ class QuicSelfTest(private val manager: QuicManager, private val log: (String) -
       }
       step == 3 && line == "COUNT 1" -> pass("echo")
       step == 3 && line.startsWith("COUNT ") -> timer.schedule({ if (!done) manager.sendSessionLine("COUNT") }, 200, TimeUnit.MILLISECONDS)
+    }
+  }
+
+  /**
+   * The Mac's Debug build answers a `PUSH` with `PUSHED ok <have> <ms>` or `PUSHED err <code>`. Only the numbers and the code word are logged
+   * (never the line as it came), so nothing a peer could shape reaches the log.
+   */
+  private fun logPushVerdict(line: String) {
+    val parts = line.split(' ')
+    if (parts.size < 2 || parts[0] != "PUSHED") return
+    when {
+      parts[1] == "ok" && parts.size == 4 -> {
+        val have = parts[2].toLongOrNull()
+        val ms = parts[3].toLongOrNull()
+        if (have != null && ms != null) log("quic-file-pull: PUSHED ok have=$have ms=$ms")
+      }
+      parts[1] == "err" && parts.size == 3 -> QuicFileStream.WireError.values().firstOrNull { it.wire == parts[2] }?.let { log("quic-file-pull: PUSHED err ${it.wire}") }
     }
   }
 
