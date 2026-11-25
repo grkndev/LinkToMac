@@ -164,6 +164,116 @@ final class QuicListener: @unchecked Sendable {
         peer.group.cancel()
     }
 
+    #if DEBUG
+    // MARK: debug file push (stage 2.3)
+
+    /// The bytes the test file consists of: `(offset * 31 + 7) % 251`, which repeats every 251 bytes, so one buffer serves every offset.
+    private static let pushPattern: [UInt8] = (0..<(1_048_576 + 251)).map { UInt8(($0 * 31 + 7) % 251) }
+
+    private final class PushRun: @unchecked Sendable {
+        var offset: Int64
+        let size: Int64
+        var inFlight = 0
+        var queuedAll = false
+        var failed = false
+        init(offset: Int64, size: Int64) {
+            self.offset = offset
+            self.size = size
+        }
+    }
+
+    /// DEBUG ONLY. The Mac starts a file stream toward the phone and sends a test file (`size` bytes of the pattern above), so the phone's
+    /// receiver can be tried on a real device before the real sender exists (stage 2.5). `report` gets one line: `PUSHED ok <have> <ms>` (the
+    /// phone said the file is in its final place) or `PUSHED err <code>` (the phone refused, or the stream broke: `write`).
+    func pushTestFile(_ conn: Int, size: Int64, id: String, name: String, report: @escaping @Sendable (String) -> Void) {
+        guard let peer = peers[conn], peer.authenticated, let stream = NWConnection(from: peer.group) else { return report("PUSHED err write") }
+        peer.openStreams[ObjectIdentifier(stream)] = stream
+        let startedNs = DispatchTime.now().uptimeNanoseconds
+        let reported = PushRun(offset: 0, size: 0)   // only its `failed` flag is used here: "the verdict has been given"
+        let finish: @Sendable (String) -> Void = { [weak peer] line in
+            guard !reported.failed else { return }
+            reported.failed = true
+            if let peer { peer.openStreams[ObjectIdentifier(stream)] = nil }
+            stream.cancel()
+            report(line)
+        }
+        stream.stateUpdateHandler = { state in
+            if case .failed = state { finish("PUSHED err write") }
+        }
+        stream.start(queue: queue)
+        let header = QuicFileStream.Header(dir: nil, id: id, mime: "application/octet-stream", mtime: 1_700_000_000, name: name, size: size)
+        stream.send(content: Data(QuicFileStream.encodeHeader(header)), contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { _ in })
+        readMessage(stream) { [weak self] bytes in
+            guard let self else { return }
+            guard let bytes else { return finish("PUSHED err write") }
+            switch QuicFileStream.parseHave(bytes, size: size) {
+            case .refused(.known(let code)): finish("PUSHED err \(code.rawValue)")
+            case .refused(.unknown), .invalid: finish("PUSHED err write")
+            case .have(let have):
+                let run = PushRun(offset: have, size: size)
+                self.pushPump(run, stream) {
+                    self.readMessage(stream) { answer in
+                        guard let answer else { return finish("PUSHED err write") }
+                        switch QuicFileStream.parseResult(answer) {
+                        case .ok:
+                            let ms = (DispatchTime.now().uptimeNanoseconds - startedNs) / 1_000_000
+                            finish("PUSHED ok \(have) \(ms)")
+                        case .refused(.known(let code)): finish("PUSHED err \(code.rawValue)")
+                        case .refused(.unknown), .invalid: finish("PUSHED err write")
+                        }
+                    }
+                } failed: { finish("PUSHED err write") }
+            }
+        }
+    }
+
+    /// Keeps up to four 1 MiB sends in flight; the FIN goes out as its own empty final message after the last one (stage 0.6: a final
+    /// message that carries data left its tail undelivered). `allSent` runs once everything, FIN included, is queued.
+    private func pushPump(_ run: PushRun, _ stream: NWConnection, allSent: @escaping @Sendable () -> Void, failed: @escaping @Sendable () -> Void) {
+        let block: Int64 = 1_048_576
+        if run.offset >= run.size, !run.queuedAll {
+            run.queuedAll = true
+            stream.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
+            return allSent()
+        }
+        while run.inFlight < 4, !run.queuedAll, !run.failed {
+            let n = Int(min(block, run.size - run.offset))
+            let start = Int(run.offset % 251)
+            let data = Data(Self.pushPattern[start..<(start + n)])
+            run.offset += Int64(n)
+            let last = run.offset >= run.size
+            run.queuedAll = last
+            run.inFlight += 1
+            stream.send(content: data, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { [weak self] error in
+                run.inFlight -= 1
+                self?.delegate?.quicActivity()   // a long transfer is activity: the session must not look idle
+                if error != nil {
+                    run.failed = true
+                    return failed()
+                }
+                if !last { self?.pushPump(run, stream, allSent: allSent, failed: failed) }
+            })
+            if last {
+                stream.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
+                allSent()
+            }
+        }
+    }
+
+    /// One complete `u16 BE length ‖ JSON` message from the stream, or nil when the stream ended or failed first.
+    private func readMessage(_ stream: NWConnection, _ buffer: Data = Data(), _ done: @escaping @Sendable ([UInt8]?) -> Void) {
+        stream.receive(minimumIncompleteLength: 1, maximumLength: QuicFileStream.headerMaxBytes + 2) { [weak self] data, _, isComplete, error in
+            var buffer = buffer
+            if let data { buffer.append(data) }
+            if let length = QuicFileStream.messageLength(prefix: [UInt8](buffer.prefix(2))), buffer.count >= length {
+                return done([UInt8](buffer.prefix(length)))
+            }
+            if isComplete || error != nil { return done(nil) }
+            self?.readMessage(stream, buffer, done)
+        }
+    }
+    #endif
+
     func sendDatagram(_ conn: Int, _ data: Data) {
         guard let flow = peers[conn]?.datagramFlow else { return }
         flow.send(content: data, contentContext: .defaultMessage, isComplete: true, completion: .contentProcessed { _ in })
@@ -559,6 +669,14 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
         #if DEBUG
         // The debug `echo` kind: every line comes back; `COUNT` reports how many uni streams the Mac has read to the end.
         if session.config.supportedKinds.contains(.echo) {
+            // `PUSH <size> <id> <name>`: the phone asks for a test file (stage 2.3, `mobile/scripts/quic-device-test.sh file`).
+            let push = line.split(separator: " ", maxSplits: 3).map(String.init)
+            if push.count == 4, push[0] == "PUSH", let size = Int64(push[1]) {
+                listener.pushTestFile(conn, size: size, id: push[2], name: push[3]) { [weak self] report in
+                    self?.queue.async { self?.listener.writeSession(report) }
+                }
+                return
+            }
             listener.writeSession(line == "COUNT" ? "COUNT \(listener.completedUniStreams(conn))" : line)
         }
         #endif

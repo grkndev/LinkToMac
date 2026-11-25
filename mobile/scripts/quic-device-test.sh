@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|oldmac|all]      (default: basic; `all` = everything but oldmac)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -22,6 +22,15 @@
 #   nomdns    (LAN rediscovery) mDNS is switched off through the debug receiver. (1) the remembered address is forgotten: the LAN must still come up,
 #             through the address the Mac announces in its stat (log: "the Mac announced"); (2) after a Wi-Fi toggle the remembered address brings
 #             the LAN back within 8 s without any discovery. mDNS is switched on again at the end.
+#   file      (stage 2.3) the Mac Debug build PUSHES test files (a fixed byte pattern) over a held QUIC session and the phone's real receiver
+#             writes them straight into MediaStore: 64 MB arrives with the right SHA-256 and `PUSHED ok`; a 1 TB request is refused with
+#             `space` and leaves no row behind; a malformed id never reaches the receiver. Fast (about a minute).
+#   filebig   (stage 2.3) the same with FILE_MB (default 2048) megabytes: the SHA-256 is right, `ok` follows the end of the data without a copy
+#             step (the Mac's elapsed time and the phone's accepted->published time agree within 1.5 s) and the phone's free space never fell by
+#             much more than the file itself (a temp file + copy would take twice that). Needs FILE_MB megabytes free + 200 MB.
+#   fileresume (stage 2.3) pushes RESUME_MB (default 1024) megabytes, kills the app (SIGKILL) once 200 MB are on the phone, reopens it against
+#             Metro, pushes the same file again: the transfer must resume (`have` > 0, a multiple of 1 MiB, not more than was there) and the
+#             SHA-256 must be right. Needs the dev client's Metro on :8081 (`bun run start`) as the preconditions say.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
 #
@@ -270,6 +279,159 @@ scenario_macasked() {
   phone_log | grep -q 'quic-selftest: PASS echo' && ok "phone: PASS echo" || bad "phone: no PASS echo"
 }
 
+# ---- stage 2.3: files the Mac pushes over QUIC ----
+
+DOWNLOADS='/sdcard/Download/Link to Mac'
+# Transfer ids are 8 hex digits; one run uses RUN plus a digit per transfer, so a file left by an earlier run is never resumed or clashed with.
+RUN="$(printf '%07x' $(( $(date +%s) % 268435455 )))"
+# SHA-256 of the first $1 bytes of the test pattern (byte i = (i*31+7) % 251), optionally from offset $2: what the Mac Debug build sends.
+pattern_sha() {
+  python3 -I - "$1" "${2:-0}" <<'PY'
+import hashlib, sys
+size, off = int(sys.argv[1]), int(sys.argv[2])
+big = bytes((i * 31 + 7) % 251 for i in range(251)) * 4400
+h, pos = hashlib.sha256(), off
+while pos < size:
+    n = min(1 << 20, size - pos); s = pos % 251; h.update(big[s:s + n]); pos += n
+print(h.hexdigest())
+PY
+}
+free_kb() { "${ADB[@]}" shell df -k /sdcard | tail -1 | awk '{print $4}'; }
+hold_file_session() { # opens the held session the Mac pushes through (once more if the very first connection after a Mac restart times out)
+  local attempt
+  for attempt in 1 2; do
+    broadcast end; sleep 1   # whatever session an earlier run left open
+    "${ADB[@]}" logcat -c
+    broadcast file
+    for _ in $(seq 1 24); do sleep 0.5; phone_log | grep -q 'quic-selftest: HOLDING' && return 0; done
+    echo "   (no session after attempt $attempt)"
+  done
+  return 1
+}
+end_file_session() { broadcast end; sleep 1; }
+pull() { debug_broadcast expo.modules.selfadb.QUIC_FILE_PULL --el size "$1" --es id "$2"; }
+pushed_line() { phone_log | grep -o 'quic-file-pull: PUSHED .*' | tail -1; }
+wait_pushed() { # seconds; prints the verdict line
+  local v=""
+  for _ in $(seq 1 $(($1 * 2))); do sleep 0.5; v="$(pushed_line)"; [[ -n "$v" ]] && break; done
+  echo "$v"
+}
+# adb joins its arguments into one remote command line, so a path with a space needs its own quotes INSIDE the string.
+phone_sha() { "${ADB[@]}" shell "sha256sum '$DOWNLOADS/$1'" 2>/dev/null | awk '{print $1}'; }
+phone_size() { "${ADB[@]}" shell "stat -c %s '$DOWNLOADS/$1'" 2>/dev/null | tr -d '\r'; }
+
+check_file() { # id, size, label
+  local id="$1" size="$2" label="$3" want got have
+  want="$(pattern_sha "$size")"; got="$(phone_sha "pull-$id.bin")"; have="$(phone_size "pull-$id.bin")"
+  if [[ "$have" == "$size" ]]; then ok "$label: the file in Downloads is $size bytes"; else bad "$label: the file is '${have:-missing}' bytes, expected $size"; fi
+  if [[ -n "$got" && "$got" == "$want" ]]; then ok "$label: SHA-256 matches the pattern"; else bad "$label: SHA-256 is '${got:-none}', expected $want"; fi
+}
+
+scenario_file() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS'/pull-${RUN}*.bin" >/dev/null 2>&1
+  hold_file_session || { bad "the session did not open (no HOLDING)"; keep_log; return; }
+  local v size=$((64 * 1000 * 1000))
+  pull "$size" ${RUN}1
+  v="$(wait_pushed 60)"; echo "   64 MB:   ${v:-no verdict}"
+  keep_log
+  if [[ "$v" == "quic-file-pull: PUSHED ok have=0 "* ]]; then ok "the Mac heard ok for 64 MB"; else bad "64 MB: '${v:-no verdict}'"; fi
+  check_file ${RUN}1 "$size" "64 MB"
+  phone_log | grep -q 'quic file: published' && ok "the receiver published the row" || bad "no 'published' line in the phone log"
+
+  # a request nobody can satisfy: refused with `space`, nothing left behind
+  "${ADB[@]}" logcat -c
+  pull 1000000000000 ${RUN}2
+  v="$(wait_pushed 30)"; echo "   1 TB:    ${v:-no verdict}"
+  keep_log
+  if [[ "$v" == "quic-file-pull: PUSHED err space" ]]; then ok "1 TB was refused with 'space'"; else bad "1 TB: '${v:-no verdict}' (expected 'PUSHED err space')"; fi
+  [[ -z "$(phone_size pull-${RUN}2.bin)" ]] && ok "no file or row was left behind for the refusal" || bad "a file exists for the refused request"
+
+  # a malformed id must never reach the receiver (the Mac side builds the header: the phone's session line is what carries the id)
+  "${ADB[@]}" logcat -c
+  pull 1000 NOT-AN-ID
+  v="$(wait_pushed 15)"; echo "   bad id:  ${v:-no verdict}"
+  keep_log
+  if [[ "$v" == "quic-file-pull: PUSHED err bad-id" ]]; then ok "a malformed id was refused with 'bad-id'"; else bad "bad id: '${v:-no verdict}'"; fi
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS'/pull-${RUN}*.bin" >/dev/null 2>&1
+  end_file_session
+}
+
+scenario_filebig() {
+  need_debug_mac
+  local mb="${FILE_MB:-2048}" size id=${RUN}3
+  size=$((mb * 1000 * 1000))
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS'/pull-$id.bin" >/dev/null 2>&1
+  hold_file_session || { bad "the session did not open (no HOLDING)"; keep_log; return; }
+  local before min_free v; before="$(free_kb)"; min_free="$before"
+  echo "   free before: $((before / 1024)) MB; pushing $mb MB"
+  pull "$size" "$id"
+  local waited=0
+  while [[ -z "$(pushed_line)" && $waited -lt 900 ]]; do
+    sleep 2; waited=$((waited + 2))
+    local f; f="$(free_kb)"; [[ "$f" -lt "$min_free" ]] && min_free="$f"
+  done
+  v="$(pushed_line)"; echo "   verdict: ${v:-none}"
+  keep_log
+  [[ "$v" == "quic-file-pull: PUSHED ok have=0 "* ]] || { bad "$mb MB: '${v:-no verdict}'"; return; }
+  ok "the Mac heard ok for $mb MB"
+  local mac_ms drop_kb limit_kb accepted published span
+  mac_ms="$(echo "$v" | sed -n 's/.* ms=\([0-9]*\)$/\1/p')"
+  drop_kb=$((before - min_free)); limit_kb=$((size / 1024 * 105 / 100 + 65536))
+  echo "   the phone's free space fell by at most $((drop_kb / 1024)) MB during the transfer (file: $((size / 1024 / 1024)) MiB)"
+  if [[ "$drop_kb" -le "$limit_kb" ]]; then ok "free space fell by about the file size, not twice it"; else bad "free space fell by $((drop_kb / 1024)) MB (limit $((limit_kb / 1024)) MB): a temp file + copy?"; fi
+  accepted="$("${ADB[@]}" logcat -d -v epoch -s LinkToMac:I | grep -m1 'quic file: accepted' | awk '{print $1}')"
+  published="$("${ADB[@]}" logcat -d -v epoch -s LinkToMac:I | grep 'quic file: published' | tail -1 | awk '{print $1}')"
+  if [[ -n "$accepted" && -n "$published" && -n "$mac_ms" ]]; then
+    span="$(python3 -c "print(round($mac_ms / 1000 - ($published - $accepted), 2))")"
+    echo "   Mac elapsed ${mac_ms} ms; phone accepted->published $(python3 -c "print(round($published - $accepted, 1))") s; difference ${span} s"
+    if python3 -c "import sys; sys.exit(0 if abs($span) < 1.5 else 1)"; then ok "no step between the last byte and the receipt (difference ${span} s)"; else bad "the receipt came ${span} s after the file was published"; fi
+  else bad "could not read the accepted/published times from the logs"; fi
+  check_file "$id" "$size" "$mb MB"
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS'/pull-$id.bin" >/dev/null 2>&1
+  end_file_session
+}
+
+scenario_fileresume() {
+  need_debug_mac
+  local mb="${RESUME_MB:-1024}" size id=${RUN}4 pending="" got=0 v have
+  size=$((mb * 1000 * 1000))
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS'/pull-$id.bin '$DOWNLOADS'/.pending*pull-$id.bin" >/dev/null 2>&1
+  hold_file_session || { bad "the session did not open (no HOLDING)"; keep_log; return; }
+  pull "$size" "$id"
+  # wait until at least 200 MB are on the phone, then kill the app the hard way
+  for _ in $(seq 1 240); do
+    sleep 0.5
+    pending="$("${ADB[@]}" shell "ls -A '$DOWNLOADS' | grep 'pull-$id.bin'" 2>/dev/null | head -1 | tr -d '\r')"
+    [[ -n "$pending" ]] && got="$("${ADB[@]}" shell "stat -c %s '$DOWNLOADS/$pending'" 2>/dev/null | tr -d '\r')"
+    [[ "${got:-0}" -ge 200000000 ]] && break
+  done
+  [[ "${got:-0}" -ge 200000000 ]] || { bad "the transfer never reached 200 MB (${got:-0} B)"; keep_log; return; }
+  local pid; pid="$("${ADB[@]}" shell pidof "$PKG" | tr -d '\r')"
+  "${ADB[@]}" shell "run-as $PKG kill -9 $pid"
+  sleep 2
+  got="$("${ADB[@]}" shell "stat -c %s '$DOWNLOADS/$pending'" 2>/dev/null | tr -d '\r')"
+  echo "   killed at about $((got / 1000000)) MB on the phone; reopening the app"
+  "${ADB[@]}" reverse tcp:8081 tcp:8081 >/dev/null 2>&1
+  "${ADB[@]}" shell input keyevent KEYCODE_WAKEUP
+  "${ADB[@]}" shell am start -a android.intent.action.VIEW -p "$PKG" -d "exp+linktomac://expo-development-client/?url=http%3A%2F%2Flocalhost%3A8081" >/dev/null 2>&1
+  sleep 20
+  wait_for_lan_up 90 || { bad "the LAN link did not come back after the restart"; keep_log; return; }
+  hold_file_session || { bad "the second session did not open (no HOLDING)"; keep_log; return; }
+  pull "$size" "$id"
+  v="$(wait_pushed 300)"; echo "   second try: ${v:-no verdict}"
+  keep_log
+  if [[ "$v" == "quic-file-pull: PUSHED ok have="* ]]; then ok "the Mac heard ok"; else bad "'${v:-no verdict}'"; return; fi
+  have="$(echo "$v" | sed -n 's/.*have=\([0-9]*\) .*/\1/p')"
+  if [[ "${have:-0}" -gt 0 && $((have % 1048576)) -eq 0 && "$have" -le "$got" ]]; then ok "resumed after $((have / 1048576)) MiB (the file held $((got / 1000000)) MB when it was killed)"; else bad "have=$have is not a resume point (a positive multiple of 1 MiB, at most $got)"; fi
+  check_file "$id" "$size" "$mb MB resumed"
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS'/pull-$id.bin" >/dev/null 2>&1
+  end_file_session
+}
+
 scenario_oldmac() {
   [[ -z "$(mac_debug_pid)" ]] || { echo "quit the Mac Debug app first: this scenario needs the installed (old) app instead"; exit 2; }
   pgrep -f "/Applications/LinkToMac.app/Contents/MacOS" >/dev/null || { echo "the installed Link to Mac app is not running"; exit 2; }
@@ -289,6 +451,9 @@ case "$SCENARIO" in
   status) scenario_status ;;
   rejoin) scenario_rejoin ;;
   nomdns) scenario_nomdns ;;
+  file) scenario_file ;;
+  filebig) scenario_filebig ;;
+  fileresume) scenario_fileresume ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;
   *) echo "unknown scenario '$SCENARIO'"; exit 2 ;;
