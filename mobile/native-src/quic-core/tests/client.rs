@@ -734,22 +734,85 @@ mod files {
         client.close(0);
     }
 
+    /// A server-side sender that stops half way: it sends the header, waits for `have`, sends `first` and then holds the stream open until the
+    /// connection is gone. (A fast loopback can finish a whole file before a timed kill, so the test kills at a point it can see.)
+    fn stalled(conn: quinn::Connection, header: Header, first: Vec<u8>, kill: Receiver<()>) -> JoinHandle<()> {
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                send.write_all(&encode_header(&header)).await.unwrap();
+                let mut length = [0u8; 2];
+                if recv.read_exact(&mut length).await.is_err() {
+                    return;
+                }
+                let mut message = vec![0u8; usize::from(u16::from_be_bytes(length))];
+                if recv.read_exact(&mut message).await.is_err() {
+                    return;
+                }
+                let _ = send.write_all(&first).await;
+                // Hold the stream open until the test says so, then kill the connection from here (on a runtime thread, like `DropAfterOk`).
+                let _ = tokio::task::spawn_blocking(move || kill.recv()).await;
+                conn.close(9u32.into(), b"");
+                conn.closed().await;
+                tokio::time::sleep(Duration::from_millis(500)).await; // let the CONNECTION_CLOSE leave the socket
+            })
+        })
+    }
+
     #[test]
     fn a_connection_that_dies_in_the_middle_is_a_failure_without_a_code() {
         let (client, mut events, conn, _server) = session(fast());
-        let data = file_pattern(16 * MIB);
-        let killer = conn.clone();
+        let (kill, kill_rx) = mpsc::channel();
+        let sender = stalled(conn, header(16 * MIB), file_pattern(3 * MIB), kill_rx);
+        let (key, _) = offer_key(&mut events);
+        let scratch = Scratch::new();
+        assert!(client.file_decide(key, FileDecision::Accept { have: 0, file: scratch.open() }));
+        // Wait until the first block is really in the file: the transfer is then certainly half way.
+        let deadline = Instant::now() + WAIT;
+        while std::fs::metadata(&scratch.0).map(|m| m.len()).unwrap_or(0) < MIB as u64 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(std::fs::metadata(&scratch.0).unwrap().len() >= MIB as u64, "no block arrived");
+        kill.send(()).unwrap();
+        let failed = Event::FileFailed { key, code: None };
+        assert_eq!(events.wait(WAIT, |e| *e == failed), Some(failed));
+        sender.join().unwrap();
+        assert!(!has(&events, |e| matches!(e, Event::FileWritten { .. })));
+        assert!(!client.file_finish(key, Ok(())), "nothing waits for a finish any more");
+        assert!(scratch.bytes().len() < 16 * MIB, "the file holds what arrived, not more");
+    }
+
+    #[test]
+    fn a_finish_nobody_answers_is_a_write_refusal_and_the_file_is_not_acknowledged() {
+        let mut timeouts = fast();
+        timeouts.file_finish = Duration::from_millis(500);
+        let (client, mut events, conn, _server) = session(timeouts);
+        let data = file_pattern(50_000);
         let pusher = push(conn, header(data.len()), data);
         let (key, _) = offer_key(&mut events);
         let scratch = Scratch::new();
         assert!(client.file_decide(key, FileDecision::Accept { have: 0, file: scratch.open() }));
-        std::thread::sleep(Duration::from_millis(30));
-        killer.close(9u32.into(), b"");
-        let failed = Event::FileFailed { key, code: None };
-        assert_eq!(events.wait(WAIT, |e| *e == failed), Some(failed));
-        assert!(pusher.join().unwrap().is_err());
-        assert!(!has(&events, |e| matches!(e, Event::FileWritten { .. })));
-        assert!(!client.file_finish(key, Ok(())), "nothing waits for a finish any more");
+        events.wait(WAIT, |e| *e == Event::FileWritten { key }).expect("written");
+        // Nobody calls file_finish: the owner may have hung. The Mac must not hear `ok` for a file nobody confirmed.
+        assert_eq!(pusher.join().unwrap().unwrap_err(), SendError::Refused(Refusal::Known(WireError::Write)));
+        assert!(!client.file_finish(key, Ok(())), "too late: nobody waits any more");
+        client.close(0);
+    }
+
+    #[test]
+    fn a_stream_of_another_channel_is_stopped_and_never_offered() {
+        let (client, mut events, conn, _server) = session(fast());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let stopped = runtime.block_on(async {
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            send.write_all(&[0x02, 1, 2, 3]).await.unwrap(); // the screen channel, not a file
+            tokio::time::timeout(Duration::from_secs(3), send.stopped()).await
+        });
+        assert!(matches!(stopped, Ok(Ok(Some(_)))), "the client must stop a stream it does not serve: {stopped:?}");
+        events.wait(Duration::from_millis(300), |e| matches!(e, Event::FileOffer { .. }));
+        assert!(!has(&events, |e| matches!(e, Event::FileOffer { .. })), "{:?}", events.seen);
+        client.close(0);
     }
 
     #[test]

@@ -28,9 +28,9 @@
 #   filebig   (stage 2.3) the same with FILE_MB (default 2048) megabytes: the SHA-256 is right, `ok` follows the end of the data without a copy
 #             step (the Mac's elapsed time and the phone's accepted->published time agree within 1.5 s) and the phone's free space never fell by
 #             much more than the file itself (a temp file + copy would take twice that). Needs FILE_MB megabytes free + 200 MB.
-#   fileresume (stage 2.3) pushes RESUME_MB (default 1024) megabytes, kills the app (SIGKILL) once 200 MB are on the phone, reopens it against
-#             Metro, pushes the same file again: the transfer must resume (`have` > 0, a multiple of 1 MiB, not more than was there) and the
-#             SHA-256 must be right. Needs the dev client's Metro on :8081 (`bun run start`) as the preconditions say.
+#   fileresume (stage 2.3) pushes RESUME_MB (default 1024) megabytes, kills the app (SIGKILL) once 200 MB are on the phone, restarts
+#             the service (through the debug receiver: no screen, no Metro), pushes the same file again: the transfer must resume (`have` > 0,
+#             a multiple of 1 MiB, not more than was there) and the SHA-256 must be right.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
 #
@@ -414,11 +414,10 @@ scenario_fileresume() {
   "${ADB[@]}" shell "run-as $PKG kill -9 $pid"
   sleep 2
   got="$("${ADB[@]}" shell "stat -c %s '$DOWNLOADS/$pending'" 2>/dev/null | tr -d '\r')"
-  echo "   killed at about $((got / 1000000)) MB on the phone; reopening the app"
-  "${ADB[@]}" reverse tcp:8081 tcp:8081 >/dev/null 2>&1
-  "${ADB[@]}" shell input keyevent KEYCODE_WAKEUP
-  "${ADB[@]}" shell am start -a android.intent.action.VIEW -p "$PKG" -d "exp+linktomac://expo-development-client/?url=http%3A%2F%2Flocalhost%3A8081" >/dev/null 2>&1
-  sleep 20
+  echo "   killed at about $((got / 1000000)) MB on the phone; starting the service again (no screen involved)"
+  # The debug receiver starts the foreground service without the UI; its own self-test then fails harmlessly because the LAN is not up yet.
+  broadcast none
+  sleep 8
   wait_for_lan_up 90 || { bad "the LAN link did not come back after the restart"; keep_log; return; }
   hold_file_session || { bad "the second session did not open (no HOLDING)"; keep_log; return; }
   pull "$size" "$id"

@@ -320,7 +320,7 @@ async fn run(params: ConnectParams, sink: Arc<dyn EventSink>, timeouts: Timeouts
     spawn_session_reader(lines, Arc::clone(&sink), ended_tx);
     spawn_datagram_reader(conn.clone(), Arc::clone(&sink));
     spawn_uni_acceptor(conn.clone(), Arc::clone(&sink), Arc::clone(&next_id));
-    spawn_bi_acceptor(conn.clone(), Arc::clone(&sink), Arc::clone(&next_id), gate, timeouts);
+    let file_tasks = spawn_bi_acceptor(conn.clone(), Arc::clone(&sink), Arc::clone(&next_id), gate, timeouts);
     spawn_stats(conn.clone(), Arc::clone(&sink), timeouts.stats_every);
 
     let mut streams: HashMap<u64, quinn::SendStream> = HashMap::new();
@@ -359,6 +359,9 @@ async fn run(params: ConnectParams, sink: Arc<dyn EventSink>, timeouts: Timeouts
     if outcome.is_none() {
         finish_connection(&conn, &endpoint, close_code, timeouts.close_wait).await;
     }
+    // The connection is over, so every file task fails on its next read. They must be allowed to SAY so (their `FileFailed` events come before
+    // `Closed`): dropping the runtime now would cancel them silently and the owner would count those transfers as running forever.
+    let _ = timeout(Duration::from_secs(2), file_tasks).await;
     sink.event(Event::Closed(outcome));
 }
 
@@ -492,13 +495,24 @@ async fn read_uni(mut recv: quinn::RecvStream, id: u64, sink: Arc<dyn EventSink>
 
 /// Streams the Mac starts toward us (the session stream is ours, so it never comes through here). Each is judged by its first byte, in its
 /// own task: one that never says anything must not hold up a real one (stage 2.2 item 7).
-fn spawn_bi_acceptor(conn: quinn::Connection, sink: Arc<dyn EventSink>, next_id: Arc<AtomicU64>, gate: Arc<FileGate>, timeouts: Timeouts) {
+///
+/// The returned handle finishes once the connection is gone AND every file task has reported its end.
+fn spawn_bi_acceptor(
+    conn: quinn::Connection,
+    sink: Arc<dyn EventSink>,
+    next_id: Arc<AtomicU64>,
+    gate: Arc<FileGate>,
+    timeouts: Timeouts,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
         while let Ok((send, recv)) = conn.accept_bi().await {
             let key = next_id.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(serve_file_stream(send, recv, key, Arc::clone(&sink), Arc::clone(&gate), timeouts));
+            tasks.spawn(serve_file_stream(send, recv, key, Arc::clone(&sink), Arc::clone(&gate), timeouts, conn.clone()));
+            while tasks.try_join_next().is_some() {} // reap what has finished, so a long session does not collect them
         }
-    });
+        while tasks.join_next().await.is_some() {}
+    })
 }
 
 /// One incoming bidirectional stream: if it is a file, offer it to the owner and write it where the owner says.
@@ -509,6 +523,7 @@ async fn serve_file_stream(
     sink: Arc<dyn EventSink>,
     gate: Arc<FileGate>,
     timeouts: Timeouts,
+    conn: quinn::Connection,
 ) {
     let seed = match classify_incoming(&mut recv, Duration::from_millis(FIRST_BYTE_TIMEOUT_MS)).await {
         Incoming::File(seed) => seed,
@@ -522,7 +537,7 @@ async fn serve_file_stream(
     let written = Arc::new(AtomicBool::new(false));
 
     let accept = {
-        let (sink, gate, offered) = (Arc::clone(&sink), Arc::clone(&gate), Arc::clone(&offered));
+        let (sink, gate, offered, conn) = (Arc::clone(&sink), Arc::clone(&gate), Arc::clone(&offered), conn.clone());
         move |header: Header| async move {
             let (answer, waiting) = oneshot::channel();
             {
@@ -534,23 +549,27 @@ async fn serve_file_stream(
             }
             offered.store(true, Ordering::SeqCst);
             sink.event(Event::FileOffer { key, header });
-            let decision = timeout(timeouts.file_decide, waiting).await;
+            // A connection that dies while we wait ends the wait: nobody is left to answer.
+            let decision = tokio::select! {
+                answer = timeout(timeouts.file_decide, waiting) => answer.ok().and_then(Result::ok),
+                _ = conn.closed() => None,
+            };
             if let Ok(mut offers) = gate.offers.lock() {
                 offers.remove(&key); // a decision that arrives from now on finds nobody and its file is closed by the caller
             }
             match decision {
-                Ok(Ok(FileDecision::Accept { have, file })) => {
+                Some(FileDecision::Accept { have, file }) => {
                     let mut file = tokio::fs::File::from_std(file);
                     file.seek(SeekFrom::Start(have)).await.map_err(|_| WireError::Write)?;
                     Ok((have, file))
                 }
-                Ok(Ok(FileDecision::Refuse(code))) => Err(code),
-                _ => Err(WireError::Busy),
+                Some(FileDecision::Refuse(code)) => Err(code),
+                None => Err(WireError::Busy),
             }
         }
     };
     let finalize = {
-        let (sink, gate, written) = (Arc::clone(&sink), Arc::clone(&gate), Arc::clone(&written));
+        let (sink, gate, written, conn) = (Arc::clone(&sink), Arc::clone(&gate), Arc::clone(&written), conn.clone());
         move |file: tokio::fs::File, _header: Header| async move {
             // The Kotlin `force(false)`: what the file holds is on disk before anybody is told it is complete.
             file.sync_data().await.map_err(|_| WireError::Write)?;
@@ -559,14 +578,14 @@ async fn serve_file_stream(
             gate.finishes.lock().map_err(|_| WireError::Write)?.insert(key, answer);
             written.store(true, Ordering::SeqCst);
             sink.event(Event::FileWritten { key });
-            let result = timeout(timeouts.file_finish, waiting).await;
+            let result = tokio::select! {
+                answer = timeout(timeouts.file_finish, waiting) => answer.ok().and_then(Result::ok),
+                _ = conn.closed() => None,
+            };
             if let Ok(mut finishes) = gate.finishes.lock() {
                 finishes.remove(&key);
             }
-            match result {
-                Ok(Ok(result)) => result,
-                _ => Err(WireError::Write),
-            }
+            result.unwrap_or(Err(WireError::Write))
         }
     };
 
