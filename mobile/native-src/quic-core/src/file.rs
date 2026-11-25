@@ -11,8 +11,10 @@
 //! one `quic/QuicFileStream.kt`, and all three run the `file_stream` section of `protocol-vectors/quic-control.json`. It never touches a file
 //! name: the receivers sanitise name and directory themselves; this layer checks syntax and limits only.
 
+use std::future::Future;
 use std::time::Duration;
 
+use crate::batch::{ChunkBatcher, FILE_BATCH_BYTES};
 use crate::channel::{ChannelParse, QuicChannel};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -421,17 +423,22 @@ pub struct Received {
 
 /// Receives one file whose channel varint [`classify_incoming`] already read (`seed`).
 ///
-/// `accept` looks at the header and returns how many bytes we already hold and the writer for the rest, or the refusal to send; the writer
-/// must already be positioned (appending after `have`). `finalize` runs when exactly `size - have` bytes arrived and the sender closed its
+/// `accept` looks at the header and says how many bytes we already hold and gives the writer for the rest (already positioned), or the refusal
+/// to send; it may take its time (the phone asks Kotlin). `finalize` runs when exactly `size - have` bytes arrived and the sender closed its
 /// side: it puts the file in its final place, and only when it returns `Ok` is `{"ok":true}` sent. A stream that ends short or carries more is
 /// refused with `size`, a writer that fails with `write`. After a refusal the caller should also stop reading the stream.
-pub async fn receive_file<Rv, S, W, A, F>(recv: &mut Rv, send: &mut S, seed: &[u8], accept: A, finalize: F) -> Result<Received, ReceiveError>
+///
+/// The body is written in blocks of at least [`FILE_BATCH_BYTES`] (the end of the stream releases the rest): quinn hands the stream out in
+/// ~1.4 kB parts and a write per part cost about a millisecond each on the phone (stage 0.6 finding 20).
+pub async fn receive_file<Rv, S, W, A, AF, F, FF>(recv: &mut Rv, send: &mut S, seed: &[u8], accept: A, finalize: F) -> Result<Received, ReceiveError>
 where
     Rv: AsyncRead + Unpin,
     S: AsyncWrite + Unpin,
     W: AsyncWrite + Unpin,
-    A: FnOnce(&Header) -> Result<(u64, W), WireError>,
-    F: FnOnce(W, &Header) -> Result<(), WireError>,
+    A: FnOnce(Header) -> AF,
+    AF: Future<Output = Result<(u64, W), WireError>>,
+    F: FnOnce(W, Header) -> FF,
+    FF: Future<Output = Result<(), WireError>>,
 {
     let mut decoder = HeaderDecoder::new();
     let mut verdict = decoder.feed(seed);
@@ -452,7 +459,7 @@ where
     };
     let mut pending = decoder.buffered()[consumed..].to_vec(); // body bytes that came with the header
 
-    let (have, mut writer) = match accept(&header) {
+    let (have, mut writer) = match accept(header.clone()).await {
         Ok((have, writer)) if have <= header.size => (have, writer),
         Ok(_) => return refuse(send, WireError::Write).await, // a `have` beyond the size is a bug in the receiver, not something to send
         Err(code) => return refuse(send, code).await,
@@ -462,14 +469,17 @@ where
 
     let expected = header.size - have;
     let mut got = 0u64;
+    let mut batcher = ChunkBatcher::new(FILE_BATCH_BYTES);
     loop {
         if !pending.is_empty() {
             let room = expected.saturating_sub(got);
             let take = (pending.len() as u64).min(room) as usize;
-            if writer.write_all(&pending[..take]).await.is_err() {
-                return refuse(send, WireError::Write).await;
-            }
             got += take as u64;
+            if let Some(block) = batcher.push_slice(&pending[..take]) {
+                if writer.write_all(&block).await.is_err() {
+                    return refuse(send, WireError::Write).await;
+                }
+            }
             if take < pending.len() {
                 return refuse(send, WireError::Size).await; // more bytes than the size says
             }
@@ -481,13 +491,19 @@ where
         }
         pending.extend_from_slice(&buf[..n]);
     }
+    // The end of the stream releases what is left (also when the stream was short: those bytes are real and a retry resumes after them).
+    if let Some(rest) = batcher.finish() {
+        if writer.write_all(&rest).await.is_err() {
+            return refuse(send, WireError::Write).await;
+        }
+    }
     if finish_verdict(expected as i64, got as i64) != Verdict::Ok {
         return refuse(send, WireError::Size).await;
     }
     if writer.flush().await.is_err() {
         return refuse(send, WireError::Write).await;
     }
-    if let Err(code) = finalize(writer, &header) {
+    if let Err(code) = finalize(writer, header.clone()).await {
         return refuse(send, code).await;
     }
     send.write_all(&encode_result(true, None)).await.map_err(|e| ReceiveError::Io(e.to_string()))?;

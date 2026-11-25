@@ -35,6 +35,8 @@ struct Outcome {
     body: Mutex<Vec<u8>>,
     finalized: AtomicBool,
     finalized_at: Mutex<Option<Instant>>,
+    /// The size of every single write the receiver made (stage 2.3 item 8: big blocks, not one write per packet).
+    writes: Mutex<Vec<usize>>,
 }
 
 /// An `AsyncWrite` that keeps everything in a shared buffer.
@@ -43,6 +45,7 @@ struct Collect(Arc<Outcome>);
 impl AsyncWrite for Collect {
     fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         self.0.body.lock().unwrap().extend_from_slice(buf);
+        self.0.writes.lock().unwrap().push(buf.len());
         Poll::Ready(Ok(buf.len()))
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -76,6 +79,7 @@ async fn transfer(data: Vec<u8>, header: Header, have: u64, refuse: Option<WireE
     let pair = common::loopback().await;
     let outcome = Arc::new(Outcome::default());
     let out = outcome.clone();
+    let out_accept = outcome.clone();
     let server = tokio::spawn(async move {
         let (mut send, mut recv) = pair.server.accept_bi().await.unwrap();
         let Incoming::File(seed) = classify_incoming(&mut recv, Duration::from_secs(2)).await else { panic!("not a file stream") };
@@ -83,12 +87,14 @@ async fn transfer(data: Vec<u8>, header: Header, have: u64, refuse: Option<WireE
             &mut recv,
             &mut send,
             &seed,
-            |_h: &Header| match refuse {
-                Some(code) => Err(code),
-                None => Ok((have, Collect(out.clone()))),
+            |_h: Header| async move {
+                match refuse {
+                    Some(code) => Err(code),
+                    None => Ok((have, Collect(out_accept))),
+                }
             },
-            |_w: Collect, _h: &Header| {
-                std::thread::sleep(finalize_delay);
+            |_w: Collect, _h: Header| async move {
+                tokio::time::sleep(finalize_delay).await;
                 out.finalized_at.lock().unwrap().replace(Instant::now());
                 out.finalized.store(true, Ordering::SeqCst);
                 Ok(())
@@ -114,6 +120,30 @@ async fn a_small_file_arrives_byte_for_byte_and_is_acknowledged_after_it_is_in_p
     assert_eq!((received.have, received.bytes_received), (0, 100_000));
     assert_eq!(digest(&outcome.body.lock().unwrap()), digest(&data));
     assert!(outcome.finalized.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn the_receiver_writes_in_blocks_of_at_least_one_mib_and_the_rest_at_the_end() {
+    const MIB: usize = 1024 * 1024;
+    // The sender copies in 8 KiB pieces, so the receiver sees many small reads: it must not turn each into a write.
+    let data = pattern(3 * MIB + MIB / 2 + 123);
+    let (sent, received, outcome) = transfer(data.clone(), header_for(&data), 0, None, Duration::ZERO).await;
+    sent.unwrap();
+    received.unwrap();
+    let writes = outcome.writes.lock().unwrap().clone();
+    assert_eq!(writes.iter().sum::<usize>(), data.len(), "every byte is written exactly once: {writes:?}");
+    let (last, blocks) = writes.split_last().unwrap();
+    assert!(blocks.iter().all(|w| *w >= MIB), "every write but the last is a full block: {writes:?}");
+    assert!(*last > 0, "the remainder is written once, at the end: {writes:?}");
+    assert!(writes.len() <= 4, "at most 3 blocks + the remainder, not one write per packet: {writes:?}");
+    assert_eq!(digest(&outcome.body.lock().unwrap()), digest(&data));
+}
+
+#[tokio::test]
+async fn a_file_smaller_than_a_block_is_one_write_at_the_end() {
+    let data = pattern(70_000);
+    let (_sent, _received, outcome) = transfer(data.clone(), header_for(&data), 0, None, Duration::ZERO).await;
+    assert_eq!(*outcome.writes.lock().unwrap(), vec![70_000]);
 }
 
 #[tokio::test]
@@ -184,7 +214,7 @@ async fn a_malformed_header_is_refused_with_bad_header() {
     let server = tokio::spawn(async move {
         let (mut send, mut recv) = pair.server.accept_bi().await.unwrap();
         let Incoming::File(seed) = classify_incoming(&mut recv, Duration::from_secs(2)).await else { panic!("not a file stream") };
-        let r = receive_file(&mut recv, &mut send, &seed, |_: &Header| Ok((0, Collect(Arc::default()))), |_: Collect, _: &Header| Ok(())).await;
+        let r = receive_file(&mut recv, &mut send, &seed, |_: Header| async { Ok((0, Collect(Arc::default()))) }, |_: Collect, _: Header| async { Ok(()) }).await;
         (r, pair.server)
     });
     let (mut send, mut recv) = pair.client.open_bi().await.unwrap();
@@ -202,6 +232,7 @@ async fn lying_sender(size: u64, actual: usize) -> (ReceiverResult, Arc<Outcome>
     let pair = common::loopback().await;
     let outcome = Arc::new(Outcome::default());
     let out = outcome.clone();
+    let out_accept = outcome.clone();
     let server = tokio::spawn(async move {
         let (mut send, mut recv) = pair.server.accept_bi().await.unwrap();
         let Incoming::File(seed) = classify_incoming(&mut recv, Duration::from_secs(2)).await else { panic!("not a file stream") };
@@ -209,8 +240,8 @@ async fn lying_sender(size: u64, actual: usize) -> (ReceiverResult, Arc<Outcome>
             &mut recv,
             &mut send,
             &seed,
-            |_: &Header| Ok((0, Collect(out.clone()))),
-            |_: Collect, _: &Header| {
+            |_: Header| async move { Ok((0, Collect(out_accept))) },
+            |_: Collect, _: Header| async move {
                 out.finalized.store(true, Ordering::SeqCst);
                 Ok(())
             },
@@ -258,7 +289,7 @@ async fn a_disk_that_cannot_be_written_is_refused_with_write() {
     let server = tokio::spawn(async move {
         let (mut send, mut recv) = pair.server.accept_bi().await.unwrap();
         let Incoming::File(seed) = classify_incoming(&mut recv, Duration::from_secs(2)).await else { panic!("not a file stream") };
-        let r = receive_file(&mut recv, &mut send, &seed, |_: &Header| Ok((0, Broken)), |_: Broken, _: &Header| {
+        let r = receive_file(&mut recv, &mut send, &seed, |_: Header| async { Ok((0, Broken)) }, |_: Broken, _: Header| async move {
             f.store(true, Ordering::SeqCst);
             Ok(())
         })
@@ -280,7 +311,7 @@ async fn a_file_that_cannot_be_moved_into_place_is_refused_with_write() {
     let server = tokio::spawn(async move {
         let (mut send, mut recv) = pair.server.accept_bi().await.unwrap();
         let Incoming::File(seed) = classify_incoming(&mut recv, Duration::from_secs(2)).await else { panic!("not a file stream") };
-        let r = receive_file(&mut recv, &mut send, &seed, |_: &Header| Ok((0, Collect(Arc::default()))), |_: Collect, _: &Header| Err(WireError::Write)).await;
+        let r = receive_file(&mut recv, &mut send, &seed, |_: Header| async { Ok((0, Collect(Arc::default()))) }, |_: Collect, _: Header| async { Err(WireError::Write) }).await;
         (r, pair.server)
     });
     let (mut send, mut recv) = pair.client.open_bi().await.unwrap();
@@ -309,7 +340,7 @@ async fn a_sender_whose_source_is_too_short_fails_instead_of_inventing_bytes() {
     let server = tokio::spawn(async move {
         let (mut send, mut recv) = pair.server.accept_bi().await.unwrap();
         let Incoming::File(seed) = classify_incoming(&mut recv, Duration::from_secs(2)).await else { panic!("not a file stream") };
-        let r = receive_file(&mut recv, &mut send, &seed, |_: &Header| Ok((0, Collect(Arc::default()))), |_: Collect, _: &Header| Ok(())).await;
+        let r = receive_file(&mut recv, &mut send, &seed, |_: Header| async { Ok((0, Collect(Arc::default()))) }, |_: Collect, _: Header| async { Ok(()) }).await;
         (r, pair.server)
     });
     let (mut send, mut recv) = pair.client.open_bi().await.unwrap();
@@ -327,6 +358,7 @@ async fn a_connection_that_dies_in_the_middle_is_an_error_on_both_sides_and_noth
     let pair = common::loopback().await;
     let outcome = Arc::new(Outcome::default());
     let out = outcome.clone();
+    let out_accept = outcome.clone();
     let client = pair.client.clone();
     let server = tokio::spawn(async move {
         let (mut send, mut recv) = pair.server.accept_bi().await.unwrap();
@@ -335,8 +367,8 @@ async fn a_connection_that_dies_in_the_middle_is_an_error_on_both_sides_and_noth
             &mut recv,
             &mut send,
             &seed,
-            |_: &Header| Ok((0, Collect(out.clone()))),
-            |_: Collect, _: &Header| {
+            |_: Header| async move { Ok((0, Collect(out_accept))) },
+            |_: Collect, _: Header| async move {
                 out.finalized.store(true, Ordering::SeqCst);
                 Ok(())
             },
@@ -424,7 +456,7 @@ async fn an_empty_server_initiated_stream_next_to_a_real_one_is_ignored_over_rea
                 Incoming::File(seed) => {
                     let sink = Arc::new(Outcome::default());
                     let s2 = sink.clone();
-                    let r = receive_file(&mut recv, &mut send, &seed, |_: &Header| Ok((0, Collect(s2.clone()))), |_: Collect, _: &Header| Ok(())).await;
+                    let r = receive_file(&mut recv, &mut send, &seed, |_: Header| async move { Ok((0, Collect(s2))) }, |_: Collect, _: Header| async { Ok(()) }).await;
                     received.lock().unwrap().extend_from_slice(&sink.body.lock().unwrap());
                     r.is_ok()
                 }
