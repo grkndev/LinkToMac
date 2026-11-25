@@ -646,7 +646,10 @@ mod files {
         let (client, mut events, conn, _server) = session(timeouts);
         let pusher = push(conn, header(10_000), file_pattern(10_000));
         let (key, _) = offer_key(&mut events);
+        let waited = Instant::now();
         assert_eq!(pusher.join().unwrap().unwrap_err(), SendError::Refused(Refusal::Known(WireError::Busy)));
+        let took = waited.elapsed();
+        assert!(took >= Duration::from_millis(350) && took < Duration::from_secs(3), "busy came after {took:?}, not after the 400 ms decision time");
         let failed = Event::FileFailed { key, code: Some(WireError::Busy) };
         assert_eq!(events.wait(WAIT, |e| *e == failed), Some(failed));
         // Too late: the answer is refused and the file we handed over is closed (the other end of the pair then reads end-of-file).
@@ -776,7 +779,11 @@ mod files {
         assert!(std::fs::metadata(&scratch.0).unwrap().len() >= MIB as u64, "no block arrived");
         kill.send(()).unwrap();
         let failed = Event::FileFailed { key, code: None };
-        assert_eq!(events.wait(WAIT, |e| *e == failed), Some(failed));
+        assert_eq!(events.wait(WAIT, |e| *e == failed), Some(failed.clone()));
+        events.wait(WAIT, |e| matches!(e, Event::Closed(_))).expect("the session is reported closed too");
+        let at = |wanted: &Event| events.seen.iter().position(|e| e == wanted);
+        let closed_at = events.seen.iter().position(|e| matches!(e, Event::Closed(_))).unwrap();
+        assert!(at(&failed).unwrap() < closed_at, "the running transfer must report its end BEFORE the session is reported closed: {:?}", events.seen);
         sender.join().unwrap();
         assert!(!has(&events, |e| matches!(e, Event::FileWritten { .. })));
         assert!(!client.file_finish(key, Ok(())), "nothing waits for a finish any more");
@@ -809,7 +816,7 @@ mod files {
             send.write_all(&[0x02, 1, 2, 3]).await.unwrap(); // the screen channel, not a file
             tokio::time::timeout(Duration::from_secs(3), send.stopped()).await
         });
-        assert!(matches!(stopped, Ok(Ok(Some(_)))), "the client must stop a stream it does not serve: {stopped:?}");
+        assert!(matches!(stopped, Ok(Ok(Some(code))) if u64::from(code) == 1), "the client must stop a stream it does not serve with its own code: {stopped:?}");
         events.wait(Duration::from_millis(300), |e| matches!(e, Event::FileOffer { .. }));
         assert!(!has(&events, |e| matches!(e, Event::FileOffer { .. })), "{:?}", events.seen);
         client.close(0);

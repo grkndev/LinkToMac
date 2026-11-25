@@ -194,15 +194,13 @@ impl Client {
     /// Answers a [`Event::FileOffer`]. False when nobody waits for `key` any more (too late, or the connection is gone): the file inside an
     /// `Accept` is then closed, never leaked. Callable from any thread.
     pub fn file_decide(&self, key: u64, decision: FileDecision) -> bool {
-        let Some(waiting) = self.gate.offers.lock().ok().and_then(|mut offers| offers.remove(&key)) else { return false };
-        waiting.send(decision).is_ok()
+        answer(&self.gate.offers, key, decision)
     }
 
     /// Answers a [`Event::FileWritten`]: `Ok` once the file is in its final place (the Mac then hears `ok`), `Err(code)` otherwise (the Mac
     /// hears that code and keeps what it sent resumable). False when nobody waits for `key` any more.
     pub fn file_finish(&self, key: u64, result: Result<(), WireError>) -> bool {
-        let Some(waiting) = self.gate.finishes.lock().ok().and_then(|mut finishes| finishes.remove(&key)) else { return false };
-        waiting.send(result).is_ok()
+        answer(&self.gate.finishes, key, result)
     }
 
     /// Closes the connection and waits for the client thread (which gives the CONNECTION_CLOSE time to leave).
@@ -213,6 +211,13 @@ impl Client {
             let _ = handle.join();
         }
     }
+}
+
+/// Hands `value` to whoever waits under `key`. False when nobody waits or the waiter has just given up (its receiver is gone): the value is
+/// then dropped here, which for a [`FileDecision::Accept`] closes the file instead of leaking the descriptor.
+fn answer<T>(waiting: &Mutex<HashMap<u64, oneshot::Sender<T>>>, key: u64, value: T) -> bool {
+    let Some(sender) = waiting.lock().ok().and_then(|mut map| map.remove(&key)) else { return false };
+    sender.send(value).is_ok()
 }
 
 impl Drop for Client {
@@ -599,5 +604,39 @@ async fn serve_file_stream(
             };
             sink.event(Event::FileFailed { key, code });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn an_answer_that_arrives_after_the_waiter_gave_up_closes_its_file() {
+        // The waiter timed out between the lookup and the send: its receiver is gone while the entry was still in the map.
+        let map: Mutex<HashMap<u64, oneshot::Sender<FileDecision>>> = Mutex::new(HashMap::new());
+        let (sender, receiver) = oneshot::channel();
+        map.lock().unwrap().insert(7, sender);
+        drop(receiver);
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let file = std::fs::File::from(OwnedFd::from(ours));
+        assert!(!answer(&map, 7, FileDecision::Accept { have: 0, file }), "nobody got it, so it must not say delivered");
+        let mut byte = [0u8; 1];
+        assert_eq!(theirs.read(&mut byte).unwrap(), 0, "the descriptor of an undelivered answer must be closed, not leaked");
+    }
+
+    #[test]
+    fn an_answer_nobody_waits_for_is_not_delivered() {
+        let map: Mutex<HashMap<u64, oneshot::Sender<Result<(), WireError>>>> = Mutex::new(HashMap::new());
+        assert!(!answer(&map, 1, Ok(())));
+        let (sender, mut receiver) = oneshot::channel();
+        map.lock().unwrap().insert(1, sender);
+        assert!(answer(&map, 1, Err(WireError::Write)));
+        assert_eq!(receiver.try_recv().unwrap(), Err(WireError::Write));
+        assert!(!answer(&map, 1, Ok(())), "an answer is taken once");
     }
 }

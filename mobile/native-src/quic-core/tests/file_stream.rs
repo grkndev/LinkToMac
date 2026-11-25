@@ -198,6 +198,15 @@ async fn a_refusal_reaches_the_sender_and_nothing_is_written_or_finalised() {
 }
 
 #[tokio::test]
+async fn an_owner_that_claims_to_hold_more_than_the_size_is_a_write_refusal() {
+    let data = pattern(10_000);
+    let (sent, received, outcome) = transfer(data.clone(), header_for(&data), 10_001, None, Duration::ZERO).await;
+    assert_eq!(sent.unwrap_err(), SendError::Refused(Refusal::Known(WireError::Write)), "a `have` beyond the size is never sent to the Mac");
+    assert_eq!(received.unwrap_err(), ReceiveError::Refused(WireError::Write));
+    assert!(outcome.body.lock().unwrap().is_empty() && !outcome.finalized.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn a_bad_id_is_refused_before_the_receiver_is_even_asked() {
     let data = pattern(1_000);
     let mut header = header_for(&data);
