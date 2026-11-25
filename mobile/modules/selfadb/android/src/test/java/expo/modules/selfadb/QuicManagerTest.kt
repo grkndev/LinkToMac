@@ -45,6 +45,9 @@ class QuicManagerTest {
     override fun openUni(handle: Long, channel: QuicChannel): Long? { calls += "openUni:$handle:${channel.typeId}"; return 11L }
     override fun streamWrite(handle: Long, id: Long, bytes: ByteArray): Boolean { calls += "streamWrite:$handle:$id"; return true }
     override fun streamFinish(handle: Long, id: Long): Boolean { calls += "streamFinish:$handle:$id"; return true }
+    var fileDecideResult = true
+    override fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean { calls += "fileDecide:$handle:$key:$have:$fd:$err"; return fileDecideResult }
+    override fun fileFinish(handle: Long, key: Long, err: Int): Boolean { calls += "fileFinish:$handle:$key:$err"; return true }
     override fun close(handle: Long, code: Int) { calls += "close:$handle:$code" }
   }
 
@@ -129,6 +132,45 @@ class QuicManagerTest {
     assertFalse(rig.manager.sendSessionLine("x"))
     assertFalse(rig.manager.sendDatagram(byteArrayOf(1)))
     assertEquals(null, rig.manager.openUni(QuicChannel.FILE))
+    assertTrue(rig.transport.calls.isEmpty())
+  }
+
+  // ---- files the Mac pushes (stage 2.3) ----
+
+  private class RecordingFiles : expo.modules.selfadb.quic.QuicFileEvents {
+    val seen = mutableListOf<String>()
+    override fun onFileOffer(key: Long, id: String, name: String, dir: String?, mime: String, size: Long, mtime: Long) { seen += "offer:$key:$id:$name:$dir:$mime:$size:$mtime" }
+    override fun onFileWritten(key: Long) { seen += "written:$key" }
+    override fun onFileFailed(key: Long, code: Int) { seen += "failed:$key:$code" }
+  }
+
+  @Test fun fileEventsReachTheFilesTargetAndAreDroppedWithoutOne() {
+    val rig = connected()
+    rig.manager.onFileOffer(1, "0a1b2c3d", "a.bin", null, "x/y", 5, 6) // nobody listens yet: nothing happens, nothing throws
+    val files = RecordingFiles()
+    rig.manager.files = files
+    rig.manager.onFileOffer(2, "0a1b2c3d", "a.bin", "Dir", "x/y", 5, 6)
+    rig.manager.onFileWritten(2)
+    rig.manager.onFileFailed(3, 4)
+    assertEquals(listOf("offer:2:0a1b2c3d:a.bin:Dir:x/y:5:6", "written:2", "failed:3:4"), files.seen)
+  }
+
+  @Test fun anAnswerReachesTheCoreOfTheCurrentSessionAndSaysWhetherItWasInTime() {
+    val rig = connected()
+    assertEquals(expo.modules.selfadb.quic.FileAnswer.DELIVERED, rig.manager.decide(5, 1_048_576, 33, 0))
+    rig.transport.fileDecideResult = false
+    assertEquals(expo.modules.selfadb.quic.FileAnswer.LATE, rig.manager.decide(6, 0, -1, 2))
+    assertTrue(rig.manager.finish(5, 0))
+    assertEquals(
+      listOf("connect", "fileDecide:7:5:1048576:33:0", "fileDecide:7:6:0:-1:2", "fileFinish:7:5:0"),
+      rig.transport.calls,
+    )
+  }
+
+  @Test fun withoutASessionAnAnswerNeverReachesTheCoreSoTheCallerKeepsItsDescriptor() {
+    val rig = Rig()
+    assertEquals(expo.modules.selfadb.quic.FileAnswer.NO_LINK, rig.manager.decide(5, 0, 33, 0))
+    assertFalse(rig.manager.finish(5, 0))
     assertTrue(rig.transport.calls.isEmpty())
   }
 

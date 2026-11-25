@@ -12,6 +12,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -144,6 +145,23 @@ class QuicFileStreamVectorTest {
       val want = if (c.getString("expect") == "ok") QuicFileStream.Verdict.OK else QuicFileStream.Verdict.SIZE_MISMATCH
       assertEquals(name(c), want, QuicFileStream.finishVerdict(c.getLong("expected"), c.getLong("received")))
     }
+  }
+
+  @Test fun wireErrorNumbersAreFixedBecauseTheyCrossTheJniBoundary() {
+    // The Rust twin is `WireError::number` (quic-core/src/jni_api.rs pins the same list): never reorder.
+    assertEquals(
+      listOf("space" to 1, "busy" to 2, "bad-id" to 3, "write" to 4, "too-many" to 5, "bad-header" to 6, "size" to 7),
+      QuicFileStream.WireError.values().map { it.wire to it.number },
+    )
+    for (e in QuicFileStream.WireError.values()) assertEquals(e, QuicFileStream.WireError.fromNumber(e.number))
+    assertNull(QuicFileStream.WireError.fromNumber(0))
+    assertNull(QuicFileStream.WireError.fromNumber(8))
+    assertNull(QuicFileStream.WireError.fromNumber(-1))
+  }
+
+  @Test fun anIdIsEightLowerCaseHexDigits() {
+    assertTrue(QuicFileStream.isId("0a1b2c3d"))
+    for (bad in listOf("", "0a1b2c3", "0a1b2c3d4", "0A1B2C3D", "0a1b2c3g", "0a1b2c3 ")) assertFalse("'$bad'", QuicFileStream.isId(bad))
   }
 
   @Test fun aMessageIsTwoLengthBytesPlusItsBody() {

@@ -13,6 +13,8 @@ interface QuicTransport {
   fun openUni(handle: Long, channel: QuicChannel): Long?
   fun streamWrite(handle: Long, id: Long, bytes: ByteArray): Boolean
   fun streamFinish(handle: Long, id: Long): Boolean
+  fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean
+  fun fileFinish(handle: Long, key: Long, err: Int): Boolean
   fun close(handle: Long, code: Int)
 }
 
@@ -23,6 +25,8 @@ object QuicCoreTransport : QuicTransport {
   override fun openUni(handle: Long, channel: QuicChannel) = QuicCore.openUni(handle, channel)
   override fun streamWrite(handle: Long, id: Long, bytes: ByteArray) = QuicCore.streamWrite(handle, id, bytes)
   override fun streamFinish(handle: Long, id: Long) = QuicCore.streamFinish(handle, id)
+  override fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int) = QuicCore.fileDecide(handle, key, have, fd, err)
+  override fun fileFinish(handle: Long, key: Long, err: Int) = QuicCore.fileFinish(handle, key, err)
   override fun close(handle: Long, code: Int) = QuicCore.close(handle, code)
 }
 
@@ -46,7 +50,7 @@ class QuicManager(
   private val post: (Runnable) -> Unit,
   private val ticker: Ticker,
   private val now: () -> Long,
-) : QuicEvents {
+) : QuicEvents, QuicFileEvents, FileLink {
   interface Ticker {
     fun schedule(delayMs: Long, task: Runnable)
     fun cancel()
@@ -59,6 +63,9 @@ class QuicManager(
 
   /** Sees every client event after the manager did (the debug self-test listens here). Called on the manager's thread. */
   @Volatile var tap: QuicEvents? = null
+
+  /** Where the file streams the Mac starts go (stage 2.3). Called on the Rust client's thread: the target hands the work to its own executor. */
+  @Volatile var files: QuicFileEvents? = null
 
   /** Told, on the manager's thread, when a request FROM THE MAC was accepted (and which kind): the debug echo check starts from here. */
   @Volatile var onMacRequestAccepted: ((QuicKind) -> Unit)? = null
@@ -128,6 +135,28 @@ class QuicManager(
   fun streamWrite(id: Long, bytes: ByteArray): Boolean = handle != 0L && transport.streamWrite(handle, id, bytes)
 
   fun streamFinish(id: Long): Boolean = handle != 0L && transport.streamFinish(handle, id)
+
+  // ---- files the Mac pushes (stage 2.3): the events go straight to `files`, the answers go to the core ----
+
+  override fun onFileOffer(key: Long, id: String, name: String, dir: String?, mime: String, size: Long, mtime: Long) {
+    files?.onFileOffer(key, id, name, dir, mime, size, mtime)
+  }
+
+  override fun onFileWritten(key: Long) {
+    files?.onFileWritten(key)
+  }
+
+  override fun onFileFailed(key: Long, code: Int) {
+    files?.onFileFailed(key, code)
+  }
+
+  override fun decide(key: Long, have: Long, fd: Int, err: Int): FileAnswer {
+    val current = handle
+    if (current == 0L) return FileAnswer.NO_LINK // never reached the core: the caller still owns the descriptor
+    return if (transport.fileDecide(current, key, have, fd, err)) FileAnswer.DELIVERED else FileAnswer.LATE
+  }
+
+  override fun finish(key: Long, err: Int): Boolean = handle != 0L && transport.fileFinish(handle, key, err)
 
   // ---- carrying the effects out ----
 

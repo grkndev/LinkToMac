@@ -30,8 +30,13 @@ object QuicFileStream {
   data class Header(val dir: String?, val id: String, val mime: String, val mtime: Long, val name: String, val size: Long)
 
   /** The refusal codes on the wire. */
-  enum class WireError(val wire: String) {
-    SPACE("space"), BUSY("busy"), BAD_ID("bad-id"), WRITE("write"), TOO_MANY("too-many"), BAD_HEADER("bad-header"), SIZE("size"),
+  enum class WireError(val wire: String, val number: Int) {
+    SPACE("space", 1), BUSY("busy", 2), BAD_ID("bad-id", 3), WRITE("write", 4), TOO_MANY("too-many", 5), BAD_HEADER("bad-header", 6), SIZE("size", 7);
+
+    companion object {
+      /** The number that crosses the JNI boundary (0 = no error there); the Rust `WireError::number` is the twin, both pinned by tests. */
+      fun fromNumber(number: Int): WireError? = values().firstOrNull { it.number == number }
+    }
   }
 
   /** A refusal the peer sent: a code we know, or one a newer peer invented (or none at all). */
@@ -118,7 +123,8 @@ object QuicFileStream {
     return Header(dir, id, mime, mtime, name, size)
   }
 
-  private fun isId(s: String): Boolean = s.length == 8 && s.all { it in '0'..'9' || it in 'a'..'f' }
+  /** `^[0-9a-f]{8}$`: the transfer id, which is also the key of the receiver's register. */
+  fun isId(s: String): Boolean = s.length == 8 && s.all { it in '0'..'9' || it in 'a'..'f' }
 
   // ---- answers ------------------------------------------------------------------------------
 

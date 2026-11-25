@@ -1,0 +1,219 @@
+package expo.modules.selfadb.quic
+
+import expo.modules.selfadb.quic.QuicFileStream.Header
+import expo.modules.selfadb.quic.QuicFileStream.WireError
+
+/**
+ * The phone's rules for a file the Mac pushes over QUIC (stage 2.3 of `docs/plans/2026-11-14-quic-data-plane.md`): yes or no, where the file
+ * lives, where to resume, and when it may be called done. The bytes are moved by the Rust core into the descriptor [offer] hands back.
+ *
+ * **Why the data goes straight into a pending MediaStore row** (stage 0.10): the old path wrote a private temporary file and copied it into
+ * Downloads at the end: twice the disk during the transfer and, at 10 GiB, 25 more seconds after the last byte. A row with `IS_PENDING=1`
+ * is invisible to every other app, can be written through an `"rw"` descriptor and is published by flipping one column.
+ *
+ * **Resume.** The register ([PendingJournal]) says which row belongs to which id. A row is only trusted when it still exists, is still
+ * pending, is ours and was meant for a file of this size; then the transfer continues after the last whole MiB of what is really in the
+ * file (`have` is rounded DOWN: the last block may be torn, and writing it again is cheaper than checking it).
+ *
+ * **Nothing this class logs contains a name, an id, a folder or a URI** (`QuicFileReceiverTest` checks): counts and fixed words only.
+ * Plain Kotlin, no Android types: the MediaStore is behind [PendingStore].
+ */
+class QuicFileReceiver(
+  private val store: PendingStore,
+  private val journal: PendingJournal,
+  /** Free bytes on the volume Downloads lives on. */
+  private val freeBytes: () -> Long,
+  private val now: () -> Long,
+  /** `Download/Link to Mac[/<dir>]` for an untrusted `dir` (the production value sanitises it). */
+  private val relativePath: (String?) -> String,
+  /** The final file name for an untrusted name (production: `FileSink.sanitize`). */
+  private val sanitizeName: (String?, String) -> String,
+  private val log: (String) -> Unit,
+) {
+  sealed class Offer {
+    /** Write the body after the first [have] bytes of [fd] (an open, detached descriptor: the core owns it from here on). */
+    data class Accept(val have: Long, val fd: Int) : Offer()
+
+    data class Refuse(val code: WireError) : Offer()
+  }
+
+  sealed class Written {
+    /** The file is in its final place, visible as [uri]. */
+    data class Ok(val uri: String, val header: Header) : Written()
+
+    data class Failed(val code: WireError) : Written()
+  }
+
+  private class Active(val id: String, val row: Long, val header: Header)
+
+  private val active = HashMap<Long, Active>()
+
+  /** Decides on a header the Mac sent under [key] (the core's number for that stream). Never throws: a failing MediaStore is a `write` refusal. */
+  @Synchronized
+  fun offer(key: Long, header: Header): Offer {
+    var row: Long? = null
+    var created = false
+    var fd: Int? = null
+    try {
+      if (!QuicFileStream.isId(header.id)) return refused(WireError.BAD_ID, "bad id")
+      if (active.size >= MAX_ACTIVE) return refused(WireError.TOO_MANY, "too many at once")
+      if (active.values.any { it.id == header.id }) return refused(WireError.BUSY, "already running")
+
+      var have = 0L
+      var startedMs = now()
+      val entry = journal.get(header.id)
+      if (entry != null) {
+        val info = store.inspect(entry.row)
+        val usable = info != null && info.pending && info.ours && entry.size == header.size
+        val length = if (usable) store.length(entry.row) else null
+        if (usable && length != null && length <= header.size) {
+          row = entry.row
+          have = length / BLOCK * BLOCK
+          startedMs = entry.startedMs
+        } else {
+          // Only a row that is positively ours and still pending is ours to throw away; a finished or foreign one is nobody's business here.
+          if (info != null && info.pending && info.ours) store.delete(entry.row)
+          journal.remove(header.id)
+          log("quic file: an old partial was not usable")
+        }
+      }
+
+      if (freeBytes() < (header.size - have) + SPACE_MARGIN) return refused(WireError.SPACE, "not enough space")
+
+      val displayName = sanitizeName(header.name, header.mime)
+      if (row == null) {
+        row = store.create(displayName, header.mime, relativePath(header.dir))
+        if (row == null) return refused(WireError.WRITE, "could not create the file")
+        created = true
+      }
+      fd = store.openRw(row)
+      if (fd == null) {
+        if (created) store.delete(row)
+        return refused(WireError.WRITE, "could not open the file")
+      }
+      if (!journal.put(PendingJournal.Entry(header.id, row, displayName, header.dir, header.size, startedMs, now()))) {
+        log("quic file: the register could not be written")
+      }
+      active[key] = Active(header.id, row, header)
+      log("quic file: accepted, ${header.size} B, resume at $have")
+      return Offer.Accept(have, fd)
+    } catch (e: Exception) {
+      log("quic file: refused (${e.javaClass.simpleName})")
+      fd?.let { runCatching { store.closeFd(it) } }
+      if (created) row?.let { runCatching { store.delete(it) } }
+      active.remove(key)
+      return Offer.Refuse(WireError.WRITE)
+    }
+  }
+
+  /**
+   * Every byte of [key] is in the file. Publishes it (`IS_PENDING=0`) and forgets it; only a [Written.Ok] may become the Mac's `ok`. A file of
+   * the wrong length or a publish that fails keeps the row and the register entry: the Mac is told `write` and can resume.
+   */
+  @Synchronized
+  fun written(key: Long): Written {
+    val a = active[key] ?: return Written.Failed(WireError.WRITE)
+    active.remove(key)
+    return try {
+      val length = store.length(a.row)
+      if (length != a.header.size) {
+        log("quic file: the file is $length B, not ${a.header.size} B")
+        journal.touch(a.id, now())
+        return Written.Failed(WireError.WRITE)
+      }
+      if (!store.publish(a.row)) {
+        log("quic file: publishing failed")
+        journal.touch(a.id, now())
+        return Written.Failed(WireError.WRITE)
+      }
+      journal.remove(a.id)
+      log("quic file: published, ${a.header.size} B")
+      Written.Ok(store.uri(a.row), a.header)
+    } catch (e: Exception) {
+      log("quic file: finishing failed (${e.javaClass.simpleName})")
+      Written.Failed(WireError.WRITE)
+    }
+  }
+
+  /** The header of a running transfer, or null. */
+  @Synchronized
+  fun header(key: Long): Header? = active[key]?.header
+
+  /**
+   * [key] ended without [written]. Its row stays for a resume (its register entry only gets a fresh time) and the janitor runs, because an
+   * abandoned row should not wait for the next start. Returns the header, or null when this key was not running (so a second report is nothing).
+   */
+  @Synchronized
+  fun failed(key: Long): Header? {
+    val a = active.remove(key) ?: return null
+    journal.touch(a.id, now())
+    runCatching { sweepLocked() }
+    return a.header
+  }
+
+  /** The core never took the descriptor of [key] (no session any more): close it ourselves and end the transfer. */
+  @Synchronized
+  fun abandon(key: Long, fd: Int): Header? {
+    runCatching { store.closeFd(fd) }
+    return failed(key)
+  }
+
+  /**
+   * The janitor (stage 0.10 findings 88–90: MediaStore's own expiry cannot be set on this device, so a forgotten pending row would sit there for
+   * seven days). Deletes only OUR pending rows under our folder that are not running: ones in the register that have been quiet for more than
+   * six hours, and ones that are not in the register at all but were added more than an hour ago (a younger one may be a WebSocket save that is
+   * still in progress). Register entries whose row is gone go too. Anybody else's rows and every finished file are never touched.
+   */
+  @Synchronized
+  fun sweep() {
+    try {
+      sweepLocked()
+    } catch (e: Exception) {
+      log("quic file: the janitor failed (${e.javaClass.simpleName})")
+    }
+  }
+
+  private fun sweepLocked() {
+    val nowMs = now()
+    val running = active.values.map { it.row }.toSet()
+    val rows = store.ownPending()
+    val known = journal.all().associateBy { it.row }
+    var deleted = 0
+    for (r in rows) {
+      if (r.id in running) continue
+      val entry = known[r.id]
+      val stale = if (entry != null) nowMs - entry.lastMs > STALE_MS else nowMs - r.addedSec * 1000 > ORPHAN_GRACE_MS
+      if (!stale) continue
+      store.delete(r.id)
+      if (entry != null) journal.remove(entry.id)
+      deleted++
+    }
+    val live = rows.map { it.id }.toSet()
+    for (entry in journal.all()) {
+      if (entry.row !in live && entry.row !in running) journal.remove(entry.id)
+    }
+    if (deleted > 0) log("quic file: the janitor removed $deleted abandoned partial(s)")
+  }
+
+  private fun refused(code: WireError, why: String): Offer {
+    log("quic file: refused ($why)")
+    return Offer.Refuse(code)
+  }
+
+  companion object {
+    /** Resume is rounded down to this: the last block of an interrupted write may be torn. */
+    const val BLOCK = 1024L * 1024
+
+    /** Kept free on top of what the file still needs (0.10: writing 10 GiB took exactly 10.7 GB of free space, no hidden overhead). */
+    const val SPACE_MARGIN = 64L * 1024 * 1024
+
+    /** Transfers that may run at once. */
+    const val MAX_ACTIVE = 2
+
+    /** A partial whose transfer has been quiet this long is deleted (the QUIC half-file lifetime of stage 2.6). */
+    const val STALE_MS = 6L * 60 * 60 * 1000
+
+    /** A pending row that is not in the register must be at least this old before the janitor believes nobody is writing it. */
+    const val ORPHAN_GRACE_MS = 60L * 60 * 1000
+  }
+}

@@ -45,6 +45,21 @@ interface QuicEvents {
   fun onClosed(code: Int)
 }
 
+/**
+ * The file streams the Mac starts (stage 2.3), called on the client's own thread like [QuicEvents] (hand the work over and return at once).
+ * The Rust side calls these by name on the same `events` object it was given at connect, so the host implements both interfaces.
+ */
+interface QuicFileEvents {
+  /** A valid file header arrived; answer through [QuicCore.fileDecide] (within 10 s, else the Mac hears `busy`). [dir] is null for a loose file. */
+  fun onFileOffer(key: Long, id: String, name: String, dir: String?, mime: String, size: Long, mtime: Long)
+
+  /** Every byte of that offer is in the file and synced; answer through [QuicCore.fileFinish] (within 30 s, else the Mac hears `write`). */
+  fun onFileWritten(key: Long)
+
+  /** The offer ended without [onFileWritten]: [code] is a [QuicFileStream.WireError] number the Mac was sent, or 0 when the stream or link broke. */
+  fun onFileFailed(key: Long, code: Int)
+}
+
 /** Why [QuicCore.connect] did not start a client (the Rust side validated what Kotlin handed over). */
 enum class ConnectRefusal { Host, Port, Fingerprint, Token, Internal, Unavailable }
 
@@ -115,6 +130,16 @@ object QuicCore {
 
   fun streamFinish(handle: Long, id: Long): Boolean = guarded(false) { nativeStreamFinish(handle, id) }
 
+  /**
+   * Answers an [QuicFileEvents.onFileOffer]. [err] 0 = accept: [fd] is the file to write (detached, it is the core's from this call on: it
+   * is closed even when the answer is too late) and [have] the bytes it already holds; otherwise a [QuicFileStream.WireError] number and
+   * no file ([fd] -1). False = too late or no such session.
+   */
+  fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean = guarded(false) { nativeFileDecide(handle, key, have, fd, err) }
+
+  /** Answers an [QuicFileEvents.onFileWritten]: [err] 0 = the file is in its final place (the Mac hears `ok`), else a WireError number. */
+  fun fileFinish(handle: Long, key: Long, err: Int): Boolean = guarded(false) { nativeFileFinish(handle, key, err) }
+
   /** Closes and forgets [handle]. Waits (a few seconds at most) for the close to leave the socket, so call it off the main thread. */
   fun close(handle: Long, code: Int = 0) {
     guarded(Unit) { nativeClose(handle, code) }
@@ -156,6 +181,10 @@ object QuicCore {
   @JvmStatic private external fun nativeStreamWrite(handle: Long, id: Long, bytes: ByteArray): Boolean
 
   @JvmStatic private external fun nativeStreamFinish(handle: Long, id: Long): Boolean
+
+  @JvmStatic private external fun nativeFileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean
+
+  @JvmStatic private external fun nativeFileFinish(handle: Long, key: Long, err: Int): Boolean
 
   @JvmStatic private external fun nativeClose(handle: Long, code: Int)
 }
