@@ -67,6 +67,24 @@ impl WireError {
     pub fn from_wire(s: &str) -> Option<Self> {
         [Self::Space, Self::Busy, Self::BadId, Self::Write, Self::TooMany, Self::BadHeader, Self::Size].into_iter().find(|e| e.wire() == s)
     }
+
+    /// The number that crosses the JNI boundary (0 is "no error" there). Kotlin's `QuicFileStream.WireError.number` mirrors it:
+    /// both are pinned by a test, never reorder.
+    pub fn number(self) -> i32 {
+        match self {
+            Self::Space => 1,
+            Self::Busy => 2,
+            Self::BadId => 3,
+            Self::Write => 4,
+            Self::TooMany => 5,
+            Self::BadHeader => 6,
+            Self::Size => 7,
+        }
+    }
+
+    pub fn from_number(n: i32) -> Option<Self> {
+        [Self::Space, Self::Busy, Self::BadId, Self::Write, Self::TooMany, Self::BadHeader, Self::Size].into_iter().find(|e| e.number() == n)
+    }
 }
 
 /// A refusal the peer sent: a code we know, or one a newer peer invented (or none at all).

@@ -19,8 +19,9 @@ use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 
 use crate::channel::QuicChannel;
-use crate::client::{Client, Event, EventSink, Stats, Timeouts};
+use crate::client::{Client, Event, EventSink, FileDecision, Stats, Timeouts};
 use crate::error::ErrorCode;
+use crate::file::WireError;
 use crate::params::{ConnectParams, ParamError};
 
 /// Why `nativeConnect` returned no handle (negative values).
@@ -171,6 +172,33 @@ impl JniSink {
                     JValueOwned::Long(congestion_events as jlong),
                 ])
             }),
+            Event::FileOffer { key, header } => self.call(
+                "onFileOffer",
+                "(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JJ)V",
+                |env| {
+                    let id = env.new_string(&header.id).ok()?;
+                    let name = env.new_string(&header.name).ok()?;
+                    let dir = match &header.dir {
+                        Some(dir) => JObject::from(env.new_string(dir).ok()?),
+                        None => JObject::null(),
+                    };
+                    let mime = env.new_string(&header.mime).ok()?;
+                    Some(vec![
+                        JValueOwned::Long(key as jlong),
+                        JValueOwned::Object(id.into()),
+                        JValueOwned::Object(name.into()),
+                        JValueOwned::Object(dir),
+                        JValueOwned::Object(mime.into()),
+                        JValueOwned::Long(header.size as jlong),
+                        JValueOwned::Long(header.mtime as jlong),
+                    ])
+                },
+            ),
+            Event::FileWritten { key } => self.call("onFileWritten", "(J)V", |_| Some(vec![JValueOwned::Long(key as jlong)])),
+            // 0 = the stream or the connection broke; otherwise the `WireError` number the Mac was sent.
+            Event::FileFailed { key, code } => self.call("onFileFailed", "(JI)V", |_| {
+                Some(vec![JValueOwned::Long(key as jlong), JValueOwned::Int(code.map_or(0, WireError::number))])
+            }),
             // 0 = ended cleanly (we or the peer); otherwise the error code number.
             Event::Closed(code) => self.call("onClosed", "(I)V", |_| Some(vec![JValueOwned::Int(code.map_or(0, ErrorCode::as_i32))])),
         }
@@ -289,9 +317,97 @@ pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeClose(_env:
     }));
 }
 
+/// What Kotlin's `nativeFileDecide(have, fd, err)` means. `err != 0` refuses (an unknown number is read as `write`); otherwise the
+/// descriptor is the file to write. The descriptor is OURS from the moment it arrives, so every way out that does not hand it on closes it.
+pub fn decision_from_jni(have: i64, fd: i32, err: i32) -> Option<FileDecision> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: Kotlin passes a descriptor it detached (`ParcelFileDescriptor.detachFd`) and never touches again; -1 means none.
+    let file = (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) });
+    if err != 0 {
+        return Some(FileDecision::Refuse(WireError::from_number(err).unwrap_or(WireError::Write)));
+    }
+    let have = u64::try_from(have).ok()?;
+    Some(FileDecision::Accept { have, file: file? })
+}
+
+/// JNI: `QuicCore.nativeFileDecide(handle, key, have, fd, err): Boolean`: answers an `onFileOffer`. False when it was too late.
+#[no_mangle]
+pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeFileDecide(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    key: jlong,
+    have: jlong,
+    fd: jint,
+    err: jint,
+) -> jboolean {
+    let Some(decision) = decision_from_jni(have, fd, err) else { return JNI_FALSE };
+    flag(with_client(handle, false, move |client| client.file_decide(key as u64, decision)))
+}
+
+/// JNI: `QuicCore.nativeFileFinish(handle, key, err): Boolean`: answers an `onFileWritten` (`err` 0 = the file is in its final place).
+#[no_mangle]
+pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeFileFinish(_env: JNIEnv, _class: JClass, handle: jlong, key: jlong, err: jint) -> jboolean {
+    let result = if err == 0 { Ok(()) } else { Err(WireError::from_number(err).unwrap_or(WireError::Write)) };
+    flag(with_client(handle, false, |client| client.file_finish(key as u64, result)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::IntoRawFd;
+
+    fn open_fd() -> i32 {
+        std::fs::File::open("/dev/null").unwrap().into_raw_fd()
+    }
+
+    fn is_open(fd: i32) -> bool {
+        // SAFETY: only asks the kernel about a number; a closed one answers EBADF.
+        extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        unsafe { fcntl(fd, 1 /* F_GETFD */) != -1 }
+    }
+
+    #[test]
+    fn an_error_number_refuses_and_an_unknown_one_reads_as_write() {
+        for (n, code) in [(1, WireError::Space), (2, WireError::Busy), (3, WireError::BadId), (4, WireError::Write), (5, WireError::TooMany), (6, WireError::BadHeader), (7, WireError::Size)] {
+            assert!(matches!(decision_from_jni(0, -1, n), Some(FileDecision::Refuse(c)) if c == code), "{n}");
+        }
+        assert!(matches!(decision_from_jni(0, -1, 99), Some(FileDecision::Refuse(WireError::Write))));
+        assert!(matches!(decision_from_jni(0, -1, -3), Some(FileDecision::Refuse(WireError::Write))));
+    }
+
+    #[test]
+    fn the_error_numbers_are_fixed() {
+        // Kotlin's QuicFileStream.WireError.number mirrors these: they may not drift.
+        let all = [WireError::Space, WireError::Busy, WireError::BadId, WireError::Write, WireError::TooMany, WireError::BadHeader, WireError::Size];
+        assert_eq!(all.map(WireError::number), [1, 2, 3, 4, 5, 6, 7]);
+        assert!(all.into_iter().all(|e| WireError::from_number(e.number()) == Some(e)));
+        assert_eq!(WireError::from_number(0), None);
+        assert_eq!(WireError::from_number(8), None);
+    }
+
+    #[test]
+    fn a_descriptor_and_no_error_is_an_acceptance_that_owns_the_file() {
+        let fd = open_fd();
+        let Some(FileDecision::Accept { have, file }) = decision_from_jni(1_048_576, fd, 0) else { panic!("not accepted") };
+        assert_eq!(have, 1_048_576);
+        assert!(is_open(fd));
+        drop(file);
+        assert!(!is_open(fd), "dropping the accepted file closes the descriptor");
+    }
+
+    #[test]
+    fn a_descriptor_that_is_not_used_is_closed() {
+        let refused = open_fd();
+        assert!(matches!(decision_from_jni(0, refused, 2), Some(FileDecision::Refuse(WireError::Busy))));
+        assert!(!is_open(refused), "a refusal that came with a descriptor must close it");
+        let negative_have = open_fd();
+        assert!(decision_from_jni(-1, negative_have, 0).is_none());
+        assert!(!is_open(negative_have), "an invalid answer must close the descriptor too");
+        assert!(decision_from_jni(0, -1, 0).is_none(), "an acceptance without a file is nothing");
+    }
 
     #[test]
     fn handles_are_positive_unique_and_forgotten_when_removed() {

@@ -9,6 +9,7 @@
 //! Nothing here formats an address, port, fingerprint, token or line into an error or a log: failures are an [`ErrorCode`].
 
 use std::collections::HashMap;
+use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
@@ -16,12 +17,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::mpsc;
+use tokio::io::AsyncSeekExt;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use crate::batch::{ChunkBatcher, StreamMode};
 use crate::channel::{ChannelParse, QuicChannel};
 use crate::error::ErrorCode;
+use crate::file::{classify_incoming, receive_file, Header, Incoming, ReceiveError, WireError, FIRST_BYTE_TIMEOUT_MS};
 use crate::params::ConnectParams;
 use crate::pin::{client_config_with_flag, SERVER_NAME};
 
@@ -32,6 +35,9 @@ const CLOSE_REFUSED: u32 = 1;
 const STOP_UNKNOWN_CHANNEL: u32 = 1;
 /// How many parts one `read_chunks` call may take (stage 0.6 finding 20).
 const READ_PARTS: usize = 64;
+/// How many file offers may wait for Kotlin's answer at once; more are refused `too-many` without asking (the Mac is one peer, so this is
+/// only a bound on what a misbehaving one can make the phone hold).
+const MAX_OPEN_OFFERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
@@ -56,6 +62,15 @@ pub enum Event {
     UniStream { id: u64, channel: QuicChannel },
     /// Bytes of that stream; `fin` marks the end. File streams arrive in big pieces, media streams as they come.
     StreamData { id: u64, bytes: Vec<u8>, fin: bool },
+    /// The Mac started a file stream and its header is valid (stage 2.3). The owner answers with [`Client::file_decide`] within
+    /// [`Timeouts::file_decide`] (else the Mac is told `busy`). **Every offer ends with exactly one `FileWritten` or `FileFailed`.**
+    FileOffer { key: u64, header: Header },
+    /// Every byte of that offer is in the file we were given and synced; the Mac hears `ok` only once [`Client::file_finish`] says `Ok`
+    /// (within [`Timeouts::file_finish`], else it hears `write`). The file's owner publishes it between the two.
+    FileWritten { key: u64 },
+    /// An offer ended without a `FileWritten`: we or Kotlin refused it (`Some(code)`, the code the Mac was sent) or the stream / connection
+    /// broke (`None`). Whatever bytes arrived stay in the file: a retry resumes after them.
+    FileFailed { key: u64, code: Option<WireError> },
     Stats(Stats),
     /// The end. `None`: we or the peer ended it. `Some(LinkLost)`: an open connection was lost.
     Closed(Option<ErrorCode>),
@@ -75,6 +90,10 @@ pub struct Timeouts {
     pub stats_every: Duration,
     /// How long `close` waits for the CONNECTION_CLOSE to leave the socket.
     pub close_wait: Duration,
+    /// How long a file offer waits for [`Client::file_decide`] (the answer opens a MediaStore row, so it is not instant).
+    pub file_decide: Duration,
+    /// How long a written file waits for [`Client::file_finish`] (the answer makes the file visible).
+    pub file_finish: Duration,
 }
 
 impl Default for Timeouts {
@@ -84,6 +103,8 @@ impl Default for Timeouts {
             token_reply: Duration::from_secs(6),
             stats_every: Duration::from_millis(500),
             close_wait: Duration::from_secs(2),
+            file_decide: Duration::from_secs(10),
+            file_finish: Duration::from_secs(30),
         }
     }
 }
@@ -97,10 +118,27 @@ enum Command {
     Close(u32),
 }
 
+/// The answer to a [`Event::FileOffer`].
+#[derive(Debug)]
+pub enum FileDecision {
+    /// Write the body into `file` (already open for writing) after the first `have` bytes: the client seeks to `have` itself. The client
+    /// owns the file from here on and closes it when the transfer ends (or at once when the answer is too late).
+    Accept { have: u64, file: std::fs::File },
+    Refuse(WireError),
+}
+
+/// Who waits for what: the file tasks park a sender here and the owner's answer finds it by key (from any thread).
+#[derive(Default)]
+struct FileGate {
+    offers: Mutex<HashMap<u64, oneshot::Sender<FileDecision>>>,
+    finishes: Mutex<HashMap<u64, oneshot::Sender<Result<(), WireError>>>>,
+}
+
 /// One session toward the Mac. Dropping it closes the connection (without waiting); [`Client::close`] waits for the thread.
 pub struct Client {
     tx: mpsc::UnboundedSender<Command>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    gate: Arc<FileGate>,
 }
 
 impl Client {
@@ -108,12 +146,14 @@ impl Client {
     pub fn connect(params: ConnectParams, sink: Arc<dyn EventSink>, timeouts: Timeouts) -> Client {
         let (tx, rx) = mpsc::unbounded_channel();
         let failed_sink = Arc::clone(&sink);
+        let gate = Arc::new(FileGate::default());
+        let run_gate = Arc::clone(&gate);
         let thread = std::thread::Builder::new().name("quic-core".into()).spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
                 sink.event(Event::Failed(ErrorCode::Internal));
                 return;
             };
-            runtime.block_on(run(params, sink, timeouts, rx));
+            runtime.block_on(run(params, sink, timeouts, rx, run_gate));
         });
         let thread = match thread {
             Ok(handle) => Some(handle),
@@ -122,7 +162,7 @@ impl Client {
                 None
             }
         };
-        Client { tx, thread: Mutex::new(thread) }
+        Client { tx, thread: Mutex::new(thread), gate }
     }
 
     /// A line on the session stream (the newline is added). False when the client is gone.
@@ -149,6 +189,20 @@ impl Client {
 
     pub fn stream_finish(&self, id: u64) -> bool {
         self.tx.send(Command::StreamFinish(id)).is_ok()
+    }
+
+    /// Answers a [`Event::FileOffer`]. False when nobody waits for `key` any more (too late, or the connection is gone): the file inside an
+    /// `Accept` is then closed, never leaked. Callable from any thread.
+    pub fn file_decide(&self, key: u64, decision: FileDecision) -> bool {
+        let Some(waiting) = self.gate.offers.lock().ok().and_then(|mut offers| offers.remove(&key)) else { return false };
+        waiting.send(decision).is_ok()
+    }
+
+    /// Answers a [`Event::FileWritten`]: `Ok` once the file is in its final place (the Mac then hears `ok`), `Err(code)` otherwise (the Mac
+    /// hears that code and keeps what it sent resumable). False when nobody waits for `key` any more.
+    pub fn file_finish(&self, key: u64, result: Result<(), WireError>) -> bool {
+        let Some(waiting) = self.gate.finishes.lock().ok().and_then(|mut finishes| finishes.remove(&key)) else { return false };
+        waiting.send(result).is_ok()
     }
 
     /// Closes the connection and waits for the client thread (which gives the CONNECTION_CLOSE time to leave).
@@ -209,7 +263,7 @@ async fn finish_connection(conn: &quinn::Connection, endpoint: &quinn::Endpoint,
     let _ = timeout(wait, endpoint.wait_idle()).await;
 }
 
-async fn run(params: ConnectParams, sink: Arc<dyn EventSink>, timeouts: Timeouts, mut rx: mpsc::UnboundedReceiver<Command>) {
+async fn run(params: ConnectParams, sink: Arc<dyn EventSink>, timeouts: Timeouts, mut rx: mpsc::UnboundedReceiver<Command>, gate: Arc<FileGate>) {
     let Ok((config, mismatch)) = client_config_with_flag(&params.fp) else {
         sink.event(Event::Failed(ErrorCode::Internal));
         return;
@@ -266,6 +320,7 @@ async fn run(params: ConnectParams, sink: Arc<dyn EventSink>, timeouts: Timeouts
     spawn_session_reader(lines, Arc::clone(&sink), ended_tx);
     spawn_datagram_reader(conn.clone(), Arc::clone(&sink));
     spawn_uni_acceptor(conn.clone(), Arc::clone(&sink), Arc::clone(&next_id));
+    spawn_bi_acceptor(conn.clone(), Arc::clone(&sink), Arc::clone(&next_id), gate, timeouts);
     spawn_stats(conn.clone(), Arc::clone(&sink), timeouts.stats_every);
 
     let mut streams: HashMap<u64, quinn::SendStream> = HashMap::new();
@@ -431,6 +486,99 @@ async fn read_uni(mut recv: quinn::RecvStream, id: u64, sink: Arc<dyn EventSink>
             }
             // The end of the stream releases what is left, together with the end marker.
             sink.event(Event::StreamData { id, bytes: batcher.finish().unwrap_or_default(), fin: true });
+        }
+    }
+}
+
+/// Streams the Mac starts toward us (the session stream is ours, so it never comes through here). Each is judged by its first byte, in its
+/// own task: one that never says anything must not hold up a real one (stage 2.2 item 7).
+fn spawn_bi_acceptor(conn: quinn::Connection, sink: Arc<dyn EventSink>, next_id: Arc<AtomicU64>, gate: Arc<FileGate>, timeouts: Timeouts) {
+    tokio::spawn(async move {
+        while let Ok((send, recv)) = conn.accept_bi().await {
+            let key = next_id.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(serve_file_stream(send, recv, key, Arc::clone(&sink), Arc::clone(&gate), timeouts));
+        }
+    });
+}
+
+/// One incoming bidirectional stream: if it is a file, offer it to the owner and write it where the owner says.
+async fn serve_file_stream(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    key: u64,
+    sink: Arc<dyn EventSink>,
+    gate: Arc<FileGate>,
+    timeouts: Timeouts,
+) {
+    let seed = match classify_incoming(&mut recv, Duration::from_millis(FIRST_BYTE_TIMEOUT_MS)).await {
+        Incoming::File(seed) => seed,
+        Incoming::Other(_) => {
+            let _ = recv.stop(STOP_UNKNOWN_CHANNEL.into());
+            return;
+        }
+        Incoming::Ignored => return,
+    };
+    let offered = Arc::new(AtomicBool::new(false));
+    let written = Arc::new(AtomicBool::new(false));
+
+    let accept = {
+        let (sink, gate, offered) = (Arc::clone(&sink), Arc::clone(&gate), Arc::clone(&offered));
+        move |header: Header| async move {
+            let (answer, waiting) = oneshot::channel();
+            {
+                let mut offers = gate.offers.lock().map_err(|_| WireError::Busy)?;
+                if offers.len() >= MAX_OPEN_OFFERS {
+                    return Err(WireError::TooMany);
+                }
+                offers.insert(key, answer);
+            }
+            offered.store(true, Ordering::SeqCst);
+            sink.event(Event::FileOffer { key, header });
+            let decision = timeout(timeouts.file_decide, waiting).await;
+            if let Ok(mut offers) = gate.offers.lock() {
+                offers.remove(&key); // a decision that arrives from now on finds nobody and its file is closed by the caller
+            }
+            match decision {
+                Ok(Ok(FileDecision::Accept { have, file })) => {
+                    let mut file = tokio::fs::File::from_std(file);
+                    file.seek(SeekFrom::Start(have)).await.map_err(|_| WireError::Write)?;
+                    Ok((have, file))
+                }
+                Ok(Ok(FileDecision::Refuse(code))) => Err(code),
+                _ => Err(WireError::Busy),
+            }
+        }
+    };
+    let finalize = {
+        let (sink, gate, written) = (Arc::clone(&sink), Arc::clone(&gate), Arc::clone(&written));
+        move |file: tokio::fs::File, _header: Header| async move {
+            // The Kotlin `force(false)`: what the file holds is on disk before anybody is told it is complete.
+            file.sync_data().await.map_err(|_| WireError::Write)?;
+            drop(file);
+            let (answer, waiting) = oneshot::channel();
+            gate.finishes.lock().map_err(|_| WireError::Write)?.insert(key, answer);
+            written.store(true, Ordering::SeqCst);
+            sink.event(Event::FileWritten { key });
+            let result = timeout(timeouts.file_finish, waiting).await;
+            if let Ok(mut finishes) = gate.finishes.lock() {
+                finishes.remove(&key);
+            }
+            match result {
+                Ok(Ok(result)) => result,
+                _ => Err(WireError::Write),
+            }
+        }
+    };
+
+    let result = receive_file(&mut recv, &mut send, &seed, accept, finalize).await;
+    // One terminal event per offer: `FileWritten` already was one, so only an offer that never got there ends here.
+    if let Err(error) = result {
+        if offered.load(Ordering::SeqCst) && !written.load(Ordering::SeqCst) {
+            let code = match error {
+                ReceiveError::Refused(code) => Some(code),
+                ReceiveError::NotFile | ReceiveError::Io(_) => None,
+            };
+            sink.event(Event::FileFailed { key, code });
         }
     }
 }

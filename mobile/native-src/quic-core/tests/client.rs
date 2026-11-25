@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use quic_core::channel::QuicChannel;
-use quic_core::client::{Client, Event, EventSink, Timeouts};
+use quic_core::client::{Client, Event, EventSink, FileDecision, Timeouts};
 use quic_core::error::ErrorCode;
+use quic_core::file::{encode_header, parse_result, send_file, FinalResult, Header, Refusal, SendError, Sent, WireError};
 use quic_core::params::{encode_token, ConnectParams};
 use quic_core::pin::{fingerprint_hex, ALPN};
 
@@ -29,6 +30,8 @@ enum Behavior {
     FinSessionAfterOk,
     /// `OK`, then opens three uni streams toward the client: screen (3 parts), file (2.1 MB) and an unknown channel.
     SendUni,
+    /// `OK`, then hands the connection to the test (`TestServer::conn`), which drives it from its own thread (file streams, stage 2.3).
+    HandOver,
 }
 
 #[derive(Debug)]
@@ -42,6 +45,7 @@ struct TestServer {
     fp: String,
     token: [u8; 32],
     reports: Receiver<Report>,
+    conn: Receiver<quinn::Connection>,
 }
 
 const TOKEN: [u8; 32] = {
@@ -76,6 +80,7 @@ fn start_server(behavior: Behavior) -> TestServer {
 
     let (addr_tx, addr_rx) = mpsc::channel();
     let (report_tx, reports) = mpsc::channel();
+    let (conn_tx, conn) = mpsc::channel();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async move {
@@ -83,14 +88,14 @@ fn start_server(behavior: Behavior) -> TestServer {
             addr_tx.send(endpoint.local_addr().unwrap()).unwrap();
             if let Some(incoming) = endpoint.accept().await {
                 if let Ok(conn) = incoming.await {
-                    serve(conn, behavior, report_tx).await;
+                    serve(conn, behavior, report_tx, conn_tx).await;
                 }
             }
             // Without this the endpoint is dropped with the CONNECTION_CLOSE still queued and the client never hears it.
             let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
         });
     });
-    TestServer { addr: addr_rx.recv().unwrap(), fp, token: TOKEN, reports }
+    TestServer { addr: addr_rx.recv().unwrap(), fp, token: TOKEN, reports, conn }
 }
 
 async fn read_line(recv: &mut quinn::RecvStream, buf: &mut Vec<u8>) -> Option<String> {
@@ -106,7 +111,7 @@ async fn read_line(recv: &mut quinn::RecvStream, buf: &mut Vec<u8>) -> Option<St
     }
 }
 
-async fn serve(conn: quinn::Connection, behavior: Behavior, report: Sender<Report>) {
+async fn serve(conn: quinn::Connection, behavior: Behavior, report: Sender<Report>, handover: Sender<quinn::Connection>) {
     let Ok((mut send, mut recv)) = conn.accept_bi().await else { return };
     let mut token = [0u8; 32];
     if recv.read_exact(&mut token).await.is_err() {
@@ -143,6 +148,11 @@ async fn serve(conn: quinn::Connection, behavior: Behavior, report: Sender<Repor
         }
         Behavior::SendUni => {
             send_uni_streams(&conn, &report).await;
+        }
+        Behavior::HandOver => {
+            let _ = handover.send(conn.clone());
+            conn.closed().await;
+            return;
         }
         Behavior::FinSessionAfterOk => {
             let _ = send.finish();
@@ -251,7 +261,13 @@ impl Events {
 }
 
 fn fast() -> Timeouts {
-    Timeouts { connect: Duration::from_secs(3), token_reply: Duration::from_secs(2), stats_every: Duration::from_millis(150), close_wait: Duration::from_secs(2) }
+    Timeouts {
+        connect: Duration::from_secs(3),
+        token_reply: Duration::from_secs(2),
+        stats_every: Duration::from_millis(150),
+        close_wait: Duration::from_secs(2),
+        ..Timeouts::default()
+    }
 }
 
 fn start_client(addr: SocketAddr, fp: &str, token: &[u8; 32], timeouts: Timeouts) -> (Client, Events) {
@@ -474,4 +490,285 @@ fn a_session_stream_that_ends_while_the_connection_lives_is_not_the_end_of_the_s
     assert!(client.send_datagram(&[9, 9]));
     assert!(events.wait(WAIT, |e| *e == Event::Datagram(vec![9, 9])).is_some(), "the connection died with its session stream");
     client.close(0);
+}
+
+// ---------------------------------------------------------------- files the server starts (stage 2.3)
+
+mod files {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::fs::{File, OpenOptions};
+    use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::thread::JoinHandle;
+
+    const MIB: usize = 1024 * 1024;
+
+    fn header(len: usize) -> Header {
+        Header { dir: None, id: "0a1b2c3d".into(), mime: "application/octet-stream".into(), mtime: 1_700_000_000, name: "pushed.bin".into(), size: len as u64 }
+    }
+
+    fn digest(bytes: &[u8]) -> [u8; 32] {
+        Sha256::digest(bytes).into()
+    }
+
+    /// A scratch file the test owns (removed when dropped).
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static N: AtomicU32 = AtomicU32::new(0);
+            Self(std::env::temp_dir().join(format!("quic-core-files-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst))))
+        }
+        fn open(&self) -> File {
+            OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&self.0).unwrap()
+        }
+        fn bytes(&self) -> Vec<u8> {
+            std::fs::read(&self.0).unwrap()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// The server side of a transfer: opens a bidirectional stream toward the client and sends `data` with the file protocol.
+    fn push(conn: quinn::Connection, header: Header, data: Vec<u8>) -> JoinHandle<Result<Sent, SendError>> {
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                send_file(&mut send, &mut recv, &header, &mut Cursor::new(data)).await
+            })
+        })
+    }
+
+    /// Runs `body` with a connected client whose server hands the connection over.
+    fn session(timeouts: Timeouts) -> (Client, Events, quinn::Connection, TestServer) {
+        let server = start_server(Behavior::HandOver);
+        let (client, mut events) = start_client(server.addr, &server.fp, &server.token, timeouts);
+        assert_eq!(events.wait(WAIT, |e| *e == Event::Connected), Some(Event::Connected));
+        let conn = server.conn.recv_timeout(WAIT).expect("the server never handed the connection over");
+        (client, events, conn, server)
+    }
+
+    fn offer_key(events: &mut Events) -> (u64, Header) {
+        match events.wait(WAIT, |e| matches!(e, Event::FileOffer { .. })) {
+            Some(Event::FileOffer { key, header }) => (key, header),
+            other => panic!("no offer: {other:?}"),
+        }
+    }
+
+    fn has(events: &Events, wanted: impl Fn(&Event) -> bool) -> bool {
+        events.seen.iter().any(wanted)
+    }
+
+    #[test]
+    fn an_offered_file_is_written_where_we_say_and_acknowledged_only_after_finish() {
+        let (client, mut events, conn, _server) = session(fast());
+        let data = file_pattern(3 * MIB + 777);
+        let pusher = push(conn, header(data.len()), data.clone());
+        let (key, offered) = offer_key(&mut events);
+        assert_eq!((offered.id.as_str(), offered.name.as_str(), offered.size), ("0a1b2c3d", "pushed.bin", data.len() as u64));
+        let scratch = Scratch::new();
+        assert!(client.file_decide(key, FileDecision::Accept { have: 0, file: scratch.open() }));
+        assert_eq!(events.wait(WAIT, |e| *e == Event::FileWritten { key }), Some(Event::FileWritten { key }));
+        assert_eq!(digest(&scratch.bytes()), digest(&data), "the bytes are in the file before the finish decision");
+        // The sender must not hear `ok` while Kotlin has not said the file is in its final place.
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!pusher.is_finished(), "the receipt came before the finish decision");
+        assert!(client.file_finish(key, Ok(())));
+        let sent = pusher.join().unwrap().expect("delivered");
+        assert_eq!((sent.have, sent.bytes_written), (0, data.len() as u64));
+        assert!(!has(&events, |e| matches!(e, Event::FileFailed { .. })), "{:?}", events.seen);
+        client.close(0);
+    }
+
+    #[test]
+    fn a_failed_finish_is_a_write_refusal_for_the_sender_and_no_failure_event() {
+        let (client, mut events, conn, _server) = session(fast());
+        let data = file_pattern(50_000);
+        let pusher = push(conn, header(data.len()), data);
+        let (key, _) = offer_key(&mut events);
+        let scratch = Scratch::new();
+        assert!(client.file_decide(key, FileDecision::Accept { have: 0, file: scratch.open() }));
+        events.wait(WAIT, |e| *e == Event::FileWritten { key }).expect("written");
+        assert!(client.file_finish(key, Err(WireError::Write)));
+        assert_eq!(pusher.join().unwrap().unwrap_err(), SendError::Refused(Refusal::Known(WireError::Write)));
+        // FileWritten already told Kotlin everything it needs: one terminal event per offer, never two.
+        std::thread::sleep(Duration::from_millis(200));
+        events.wait(Duration::from_millis(100), |_| false);
+        assert!(!has(&events, |e| matches!(e, Event::FileFailed { .. })), "{:?}", events.seen);
+        client.close(0);
+    }
+
+    #[test]
+    fn a_have_resumes_after_the_bytes_already_in_the_file() {
+        let (client, mut events, conn, _server) = session(fast());
+        let data = file_pattern(3 * MIB + 5);
+        let pusher = push(conn, header(data.len()), data.clone());
+        let (key, _) = offer_key(&mut events);
+        let scratch = Scratch::new();
+        let mut file = scratch.open();
+        file.write_all(&data[..MIB]).unwrap(); // what an earlier attempt left
+        file.seek(SeekFrom::Start(0)).unwrap(); // the position is the receiver's job: it must seek to `have` itself
+        assert!(client.file_decide(key, FileDecision::Accept { have: MIB as u64, file }));
+        events.wait(WAIT, |e| *e == Event::FileWritten { key }).expect("written");
+        assert!(client.file_finish(key, Ok(())));
+        let sent = pusher.join().unwrap().unwrap();
+        assert_eq!((sent.have, sent.bytes_written), (MIB as u64, (data.len() - MIB) as u64), "only the rest crossed the wire");
+        assert_eq!(digest(&scratch.bytes()), digest(&data));
+        client.close(0);
+    }
+
+    #[test]
+    fn a_refused_offer_reaches_the_sender_and_ends_with_one_failure_event() {
+        let (client, mut events, conn, _server) = session(fast());
+        let pusher = push(conn, header(10_000), file_pattern(10_000));
+        let (key, _) = offer_key(&mut events);
+        assert!(client.file_decide(key, FileDecision::Refuse(WireError::Space)));
+        assert_eq!(pusher.join().unwrap().unwrap_err(), SendError::Refused(Refusal::Known(WireError::Space)));
+        let failed = Event::FileFailed { key, code: Some(WireError::Space) };
+        assert_eq!(events.wait(WAIT, |e| *e == failed), Some(failed));
+        assert!(!has(&events, |e| matches!(e, Event::FileWritten { .. })));
+        client.close(0);
+    }
+
+    #[test]
+    fn an_offer_nobody_decides_is_refused_busy_and_a_late_file_is_closed_not_leaked() {
+        let mut timeouts = fast();
+        timeouts.file_decide = Duration::from_millis(400);
+        let (client, mut events, conn, _server) = session(timeouts);
+        let pusher = push(conn, header(10_000), file_pattern(10_000));
+        let (key, _) = offer_key(&mut events);
+        assert_eq!(pusher.join().unwrap().unwrap_err(), SendError::Refused(Refusal::Known(WireError::Busy)));
+        let failed = Event::FileFailed { key, code: Some(WireError::Busy) };
+        assert_eq!(events.wait(WAIT, |e| *e == failed), Some(failed));
+        // Too late: the answer is refused and the file we handed over is closed (the other end of the pair then reads end-of-file).
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let file = File::from(OwnedFd::from(ours));
+        assert!(!client.file_decide(key, FileDecision::Accept { have: 0, file }));
+        let mut byte = [0u8; 1];
+        assert_eq!(theirs.read(&mut byte).unwrap(), 0, "the late file descriptor was not closed");
+        client.close(0);
+    }
+
+    #[test]
+    fn an_empty_server_stream_next_to_a_real_one_is_ignored() {
+        let (client, mut events, conn, _server) = session(fast());
+        let data = file_pattern(30_000);
+        // The empty stream first (what Network.framework's reserved stream looks like once it is announced), then the real file.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (mut empty, _recv) = conn.open_bi().await.unwrap();
+            empty.finish().unwrap();
+        });
+        let pusher = push(conn, header(data.len()), data.clone());
+        let (key, _) = offer_key(&mut events);
+        let scratch = Scratch::new();
+        assert!(client.file_decide(key, FileDecision::Accept { have: 0, file: scratch.open() }));
+        events.wait(WAIT, |e| *e == Event::FileWritten { key }).expect("written");
+        assert!(client.file_finish(key, Ok(())));
+        pusher.join().unwrap().unwrap();
+        assert_eq!(digest(&scratch.bytes()), digest(&data));
+        let offers = events.seen.iter().filter(|e| matches!(e, Event::FileOffer { .. })).count();
+        assert_eq!(offers, 1, "the empty stream must not become an offer");
+        client.close(0);
+    }
+
+    /// A raw server-side stream: writes `bytes` and, when `read_reply`, reads the one answer message back.
+    fn raw_stream(conn: quinn::Connection, bytes: Vec<u8>, body_after_have: Option<Vec<u8>>) -> JoinHandle<Option<FinalResult>> {
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                send.write_all(&bytes).await.unwrap();
+                if let Some(body) = body_after_have {
+                    let mut have = [0u8; 2];
+                    recv.read_exact(&mut have).await.ok()?;
+                    let mut message = vec![0u8; usize::from(u16::from_be_bytes(have))];
+                    recv.read_exact(&mut message).await.ok()?;
+                    send.write_all(&body).await.unwrap();
+                    send.finish().unwrap();
+                }
+                let mut answer = Vec::new();
+                let mut chunk = [0u8; 256];
+                while let Ok(Some(n)) = recv.read(&mut chunk).await {
+                    answer.extend_from_slice(&chunk[..n]);
+                }
+                Some(parse_result(&answer))
+            })
+        })
+    }
+
+    #[test]
+    fn a_stream_that_ends_short_is_a_size_failure_and_never_written() {
+        let (client, mut events, conn, _server) = session(fast());
+        let mut bytes = encode_header(&header(10_000));
+        bytes.shrink_to_fit();
+        let raw = raw_stream(conn, bytes, Some(file_pattern(4_000)));
+        let (key, _) = offer_key(&mut events);
+        let scratch = Scratch::new();
+        assert!(client.file_decide(key, FileDecision::Accept { have: 0, file: scratch.open() }));
+        let failed = Event::FileFailed { key, code: Some(WireError::Size) };
+        assert_eq!(events.wait(WAIT, |e| *e == failed), Some(failed));
+        assert_eq!(raw.join().unwrap(), Some(FinalResult::Refused(Refusal::Known(WireError::Size))));
+        assert!(!has(&events, |e| matches!(e, Event::FileWritten { .. })));
+        assert_eq!(scratch.bytes().len(), 4_000, "the bytes that did arrive are in the file: a retry resumes after them");
+        client.close(0);
+    }
+
+    #[test]
+    fn a_bad_header_is_refused_without_an_offer() {
+        let (client, mut events, conn, _server) = session(fast());
+        let raw = raw_stream(conn, vec![0x01, 0x00, 0x05, b'[', b'1', b',', b'2', b']'], None);
+        assert_eq!(raw.join().unwrap(), Some(FinalResult::Refused(Refusal::Known(WireError::BadHeader))));
+        events.wait(Duration::from_millis(300), |e| matches!(e, Event::FileOffer { .. }));
+        assert!(!has(&events, |e| matches!(e, Event::FileOffer { .. })), "{:?}", events.seen);
+        client.close(0);
+    }
+
+    #[test]
+    fn a_connection_that_dies_in_the_middle_is_a_failure_without_a_code() {
+        let (client, mut events, conn, _server) = session(fast());
+        let data = file_pattern(16 * MIB);
+        let killer = conn.clone();
+        let pusher = push(conn, header(data.len()), data);
+        let (key, _) = offer_key(&mut events);
+        let scratch = Scratch::new();
+        assert!(client.file_decide(key, FileDecision::Accept { have: 0, file: scratch.open() }));
+        std::thread::sleep(Duration::from_millis(30));
+        killer.close(9u32.into(), b"");
+        let failed = Event::FileFailed { key, code: None };
+        assert_eq!(events.wait(WAIT, |e| *e == failed), Some(failed));
+        assert!(pusher.join().unwrap().is_err());
+        assert!(!has(&events, |e| matches!(e, Event::FileWritten { .. })));
+        assert!(!client.file_finish(key, Ok(())), "nothing waits for a finish any more");
+    }
+
+    #[test]
+    fn more_offers_than_the_client_will_hold_open_are_refused_too_many() {
+        let mut timeouts = fast();
+        timeouts.file_decide = Duration::from_millis(800); // nobody decides here: the open offers end by themselves
+        let (client, mut events, conn, _server) = session(timeouts);
+        let mut pushers = Vec::new();
+        for i in 0..9 {
+            let mut h = header(1_000);
+            h.id = format!("0000000{i}");
+            pushers.push(push(conn.clone(), h, file_pattern(1_000)));
+        }
+        // Nobody decides: eight stay open, the ninth is refused by the client itself, at once.
+        let refused = pushers.into_iter().map(|p| p.join().unwrap().unwrap_err()).filter(|e| *e == SendError::Refused(Refusal::Known(WireError::TooMany))).count();
+        assert!(refused >= 1, "no offer was refused as too-many");
+        events.wait(Duration::from_millis(200), |_| false);
+        let offers = events.seen.iter().filter(|e| matches!(e, Event::FileOffer { .. })).count();
+        assert!(offers <= 8, "{offers} offers were let through");
+        client.close(0);
+    }
 }
