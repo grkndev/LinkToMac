@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -31,6 +31,16 @@
 #   fileresume (stage 2.3) pushes RESUME_MB (default 1024) megabytes, kills the app (SIGKILL) once 200 MB are on the phone, restarts
 #             the service (through the debug receiver: no screen, no Metro), pushes the same file again: the transfer must resume (`have` > 0,
 #             a multiple of 1 MiB, not more than was there) and the SHA-256 must be right.
+#   macfile   (stage 2.4) the phone's debug sender PUSHES test files TO THE MAC (QUIC_FILE_PUSH) over a held session and the Mac's real receiver
+#             writes them: 64 MB arrives with the right SHA-256 in the Mac's save folder, the `.qpart` is gone, the inbox folder is excluded from
+#             Time Machine; a 100 TB request is refused `space` and leaves no `.qpart`; a malformed id is refused `bad-id`. Fast (about a minute).
+#   macfilebig (stage 2.4) the same with FILE_MB (default 2048) megabytes: SHA-256 right, speed reported, nothing left in the inbox folder.
+#   macfileext (stage 2.4) macfilebig into a save folder on ANOTHER volume (MAC_SAVE=/Volumes/<disk>/<folder>): the final move is a copy, the
+#             session must not go idle during it, SHA-256 right. The Mac Debug app must have been started with `-downloadFolder "$MAC_SAVE"`
+#             (an argument-domain default: nothing in the user's real settings changes).
+#   macfileresume (stage 2.4) pushes RESUME_MB (default 1024) megabytes, kills the Mac Debug app (SIGKILL) once 200 MB are in its inbox, starts it
+#             again with the same command line, pushes the same file again: `have` must be a positive multiple of 1 MiB, not more than was
+#             there, and the SHA-256 must be right.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
 #
@@ -431,6 +441,156 @@ scenario_fileresume() {
   end_file_session
 }
 
+# ---- stage 2.4: files the phone pushes to the Mac over QUIC ----
+
+MAC_BUNDLE="${MAC_BUNDLE:-dev.grkn.LinkToMac}"
+# The Mac's save folder: MAC_SAVE, else what the running Debug app was started with (`-downloadFolder`, an argument-domain default), else the
+# app's setting, else the default.
+mac_save() {
+  if [[ -n "${MAC_SAVE:-}" ]]; then echo "$MAC_SAVE"; return; fi
+  local pid arg; pid="$(mac_debug_pid)"
+  arg="$(ps -o command= -p "$pid" 2>/dev/null | sed -n 's/.* -downloadFolder \(.*\)$/\1/p')"
+  if [[ -n "$arg" ]]; then echo "$arg"; return; fi
+  defaults read "$MAC_BUNDLE" downloadFolder 2>/dev/null || echo "$HOME/Downloads/Link to Mac"
+}
+MAC_INBOX="${MAC_INBOX:-$HOME/Library/Application Support/LinkToMac/inbox}"
+push() { debug_broadcast expo.modules.selfadb.QUIC_FILE_PUSH --el size "$1" --es id "$2"; }
+sent_line() { phone_log | grep -o 'quic-file-push: SENT .*' | tail -1; }
+wait_sent() { # seconds; prints the verdict line
+  local v=""
+  for _ in $(seq 1 $(($1 * 2))); do sleep 0.5; v="$(sent_line)"; [[ -n "$v" ]] && break; done
+  echo "$v"
+}
+mac_sha() { shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'; }
+mac_size() { stat -f %z "$1" 2>/dev/null; }
+qparts() { ls -A "$MAC_INBOX" 2>/dev/null | grep -c '\.qpart$' || true; }
+
+check_mac_file() { # id, size, label: the file the Mac saved for this id
+  local id="$1" size="$2" label="$3" save file want got have
+  save="$(mac_save)"; file="$save/push-$id.bin"
+  have="$(mac_size "$file")"
+  if [[ "$have" == "$size" ]]; then ok "$label: the Mac's file is $size bytes ($file)"; else bad "$label: the Mac's file is '${have:-missing}' bytes, expected $size"; return; fi
+  want="$(pattern_sha "$size")"; got="$(mac_sha "$file")"
+  if [[ -n "$got" && "$got" == "$want" ]]; then ok "$label: SHA-256 matches the pattern"; else bad "$label: SHA-256 is '${got:-none}', expected $want"; fi
+  if [[ ! -e "$MAC_INBOX/$id.qpart" ]]; then ok "$label: no .qpart is left in the inbox folder"; else bad "$label: $id.qpart is still in the inbox folder"; fi
+}
+# Removes only this run's files (ids start with $RUN). Every variable is guarded: an empty one stops the script instead of widening the glob.
+mac_clean() {
+  local save; save="$(mac_save)"
+  rm -f "${save:?}"/push-"${RUN:?}"*.bin
+  rm -f "${MAC_INBOX:?}"/"${RUN:?}"*.qpart
+}
+
+scenario_macfile() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  mac_clean
+  hold_file_session || { bad "the session did not open (no HOLDING)"; keep_log; return; }
+  local v size=$((64 * 1000 * 1000)) id=${RUN}5
+  "${ADB[@]}" logcat -c
+  push "$size" "$id"
+  v="$(wait_sent 90)"; echo "   64 MB:    ${v:-no verdict}"
+  keep_log
+  if [[ "$v" == "quic-file-push: SENT ok have=0 "* ]]; then ok "the phone heard ok for 64 MB"; else bad "64 MB: '${v:-no verdict}'"; fi
+  check_mac_file "$id" "$size" "64 MB"
+  if tmutil isexcluded "$MAC_INBOX" 2>/dev/null | grep -q '\[Excluded\]'; then ok "the inbox folder is excluded from Time Machine"; else bad "the inbox folder is NOT excluded: $(tmutil isexcluded "$MAC_INBOX" 2>&1 | head -1)"; fi
+
+  # nobody can satisfy 100 TB: refused with `space`, nothing left behind
+  "${ADB[@]}" logcat -c
+  push 100000000000000 "${RUN}6"
+  v="$(wait_sent 30)"; echo "   100 TB:   ${v:-no verdict}"
+  keep_log
+  if [[ "$v" == "quic-file-push: SENT err space" ]]; then ok "100 TB was refused with 'space'"; else bad "100 TB: '${v:-no verdict}' (expected 'SENT err space')"; fi
+  [[ ! -e "$MAC_INBOX/${RUN}6.qpart" ]] && ok "no .qpart was created for the refusal" || bad "a .qpart exists for the refused request"
+
+  # an id that is not 8 lower-case hex: the Mac answers bad-id before it touches any file
+  "${ADB[@]}" logcat -c
+  push 1000 NOT-AN-ID
+  v="$(wait_sent 15)"; echo "   bad id:   ${v:-no verdict}"
+  keep_log
+  if [[ "$v" == "quic-file-push: SENT err bad-id" ]]; then ok "a malformed id was refused with 'bad-id'"; else bad "bad id: '${v:-no verdict}'"; fi
+  mac_clean
+  end_file_session
+}
+
+scenario_macfilebig() {
+  need_debug_mac
+  local mb="${FILE_MB:-2048}" size id=${RUN}7 v ms
+  size=$((mb * 1000 * 1000))
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  mac_clean
+  hold_file_session || { bad "the session did not open (no HOLDING)"; keep_log; return; }
+  echo "   saving into: $(mac_save)"
+  "${ADB[@]}" logcat -c
+  push "$size" "$id"
+  local waited=0
+  while [[ -z "$(sent_line)" && $waited -lt 900 ]]; do sleep 2; waited=$((waited + 2)); done
+  v="$(sent_line)"; echo "   verdict: ${v:-none}"
+  keep_log
+  [[ "$v" == "quic-file-push: SENT ok have=0 "* ]] || { bad "$mb MB: '${v:-no verdict}'"; return; }
+  ok "the phone heard ok for $mb MB"
+  ms="$(echo "$v" | sed -n 's/.* ms=\([0-9]*\)$/\1/p')"
+  echo "   $mb MB in ${ms} ms = $(python3 -c "print(round($size / 1e6 / ($ms / 1000), 1))") MB/s (the whole transfer, including the move into the save folder)"
+  check_mac_file "$id" "$size" "$mb MB"
+  [[ "$(qparts)" == "0" ]] && ok "the inbox folder holds no .qpart at all" || bad "$(qparts) .qpart file(s) are left in the inbox folder"
+  mac_clean
+  end_file_session
+}
+
+scenario_macfileext() {
+  [[ -n "${MAC_SAVE:-}" ]] || { echo "set MAC_SAVE=/Volumes/<disk>/<folder> (a folder on another volume) and start the Mac Debug app with -downloadFolder \"\$MAC_SAVE\""; exit 2; }
+  mkdir -p "$MAC_SAVE" || { echo "cannot create $MAC_SAVE"; exit 2; }
+  local pid cmd; pid="$(mac_debug_pid)"; cmd="$(ps -o command= -p "$pid" 2>/dev/null)"
+  [[ "$cmd" == *"-downloadFolder $MAC_SAVE"* ]] || { echo "the running Mac Debug app was not started with -downloadFolder \"$MAC_SAVE\" (its command line: ${cmd:-none})"; exit 2; }
+  # The save folder must really be on another volume than the inbox folder, or this tests nothing.
+  [[ "$(stat -f %d "$MAC_SAVE")" != "$(stat -f %d "$HOME/Library")" ]] || { echo "$MAC_SAVE is on the same volume as the inbox folder"; exit 2; }
+  ok "the save folder is on another volume than the inbox folder"
+  scenario_macfilebig
+}
+
+scenario_macfileresume() {
+  need_debug_mac
+  local mb="${RESUME_MB:-1024}" size id=${RUN}8 got=0 v have pid cmd
+  size=$((mb * 1000 * 1000))
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  mac_clean
+  hold_file_session || { bad "the session did not open (no HOLDING)"; keep_log; return; }
+  "${ADB[@]}" logcat -c
+  push "$size" "$id"
+  # wait until at least 200 MB are in the Mac's inbox, then kill the Mac app the hard way
+  for _ in $(seq 1 240); do
+    sleep 0.5
+    got="$(mac_size "$MAC_INBOX/$id.qpart")"
+    [[ "${got:-0}" -ge 200000000 ]] && break
+  done
+  [[ "${got:-0}" -ge 200000000 ]] || { bad "the transfer never reached 200 MB in the inbox (${got:-0} B)"; keep_log; return; }
+  pid="$(mac_debug_pid)"; cmd="$(ps -o command= -p "$pid" 2>/dev/null)"
+  kill -9 "$pid"; sleep 2
+  got="$(mac_size "$MAC_INBOX/$id.qpart")"
+  echo "   killed the Mac app at about $((got / 1000000)) MB in its inbox; starting it again"
+  if [[ -n "$got" ]]; then ok "the .qpart survived the kill ($((got / 1000000)) MB)"; else bad "the .qpart is gone after the kill"; return; fi
+  # A Mac that died without a goodbye leaves the phone's LAN socket half open: the phone only notices when its LAN ping goes unanswered
+  # (60 s), and a request sent before that goes into the dead socket. An OLD `lan authenticated` line in the log proves nothing, so the log
+  # is cleared first and the NEW authentication is what is waited for.
+  "${ADB[@]}" logcat -c
+  nohup bash -c "exec $cmd" >>"$MAC_LOG" 2>&1 &
+  local fresh=0
+  for _ in $(seq 1 300); do phone_log | grep -q 'lan authenticated' && { fresh=1; break; }; sleep 0.5; done
+  [[ $fresh == 1 ]] || { bad "the LAN link did not authenticate again within 150 s of the Mac restarting"; keep_log; return; }
+  echo "   the phone re-authenticated to the restarted Mac"
+  hold_file_session || { bad "the second session did not open (no HOLDING)"; keep_log; return; }
+  "${ADB[@]}" logcat -c
+  push "$size" "$id"
+  v="$(wait_sent 300)"; echo "   second try: ${v:-no verdict}"
+  keep_log
+  if [[ "$v" == "quic-file-push: SENT ok have="* ]]; then ok "the phone heard ok"; else bad "'${v:-no verdict}'"; return; fi
+  have="$(echo "$v" | sed -n 's/.*have=\([0-9]*\) .*/\1/p')"
+  if [[ "${have:-0}" -gt 0 && $((have % 1048576)) -eq 0 && "$have" -le "$got" ]]; then ok "resumed after $((have / 1048576)) MiB (the .qpart held $((got / 1000000)) MB when the Mac was killed)"; else bad "have=$have is not a resume point (a positive multiple of 1 MiB, at most $got)"; fi
+  check_mac_file "$id" "$size" "$mb MB resumed"
+  mac_clean
+  end_file_session
+}
+
 scenario_oldmac() {
   [[ -z "$(mac_debug_pid)" ]] || { echo "quit the Mac Debug app first: this scenario needs the installed (old) app instead"; exit 2; }
   pgrep -f "/Applications/LinkToMac.app/Contents/MacOS" >/dev/null || { echo "the installed Link to Mac app is not running"; exit 2; }
@@ -453,6 +613,10 @@ case "$SCENARIO" in
   file) scenario_file ;;
   filebig) scenario_filebig ;;
   fileresume) scenario_fileresume ;;
+  macfile) scenario_macfile ;;
+  macfilebig) scenario_macfilebig ;;
+  macfileext) scenario_macfileext ;;
+  macfileresume) scenario_macfileresume ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;
   *) echo "unknown scenario '$SCENARIO'"; exit 2 ;;

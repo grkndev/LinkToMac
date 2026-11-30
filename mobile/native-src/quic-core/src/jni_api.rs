@@ -199,6 +199,15 @@ impl JniSink {
             Event::FileFailed { key, code } => self.call("onFileFailed", "(JI)V", |_| {
                 Some(vec![JValueOwned::Long(key as jlong), JValueOwned::Int(code.map_or(0, WireError::number))])
             }),
+            // The debug test sender's verdict (stage 2.4). `code` 0 = none known (a success, or a broken stream).
+            Event::TestFileSent { ok, have, ms, code } => self.call("onTestFileSent", "(ZJJI)V", |_| {
+                Some(vec![
+                    JValueOwned::Bool(if ok { JNI_TRUE } else { JNI_FALSE }),
+                    JValueOwned::Long(have as jlong),
+                    JValueOwned::Long(ms as jlong),
+                    JValueOwned::Int(code.map_or(0, WireError::number)),
+                ])
+            }),
             // 0 = ended cleanly (we or the peer); otherwise the error code number.
             Event::Closed(code) => self.call("onClosed", "(I)V", |_| Some(vec![JValueOwned::Int(code.map_or(0, ErrorCode::as_i32))])),
         }
@@ -343,6 +352,22 @@ pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeFileDecide(
 ) -> jboolean {
     let Some(decision) = decision_from_jni(have, fd, err) else { return JNI_FALSE };
     flag(with_client(handle, false, move |client| client.file_decide(key as u64, decision)))
+}
+
+/// JNI: `QuicCore.nativeSendTestFile(handle, size, id, name): Boolean`: DEBUG AID (stage 2.4), see [`quic_core::client::Client::send_test_file`]. The
+/// outcome comes back as `onTestFileSent`. Only the debug broadcast receiver reaches the Kotlin side of this.
+#[no_mangle]
+pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeSendTestFile(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    size: jlong,
+    id: JString,
+    name: JString,
+) -> jboolean {
+    let (Some(id), Some(name)) = (read_string(&mut env, &id), read_string(&mut env, &name)) else { return JNI_FALSE };
+    let Ok(size) = u64::try_from(size) else { return JNI_FALSE };
+    flag(with_client(handle, false, |client| client.send_test_file(size, &id, &name)))
 }
 
 /// JNI: `QuicCore.nativeFileFinish(handle, key, err): Boolean`: answers an `onFileWritten` (`err` 0 = the file is in its final place).

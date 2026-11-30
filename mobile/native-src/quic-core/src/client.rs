@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::io::AsyncSeekExt;
@@ -24,7 +24,7 @@ use tokio::time::timeout;
 use crate::batch::{ChunkBatcher, StreamMode};
 use crate::channel::{ChannelParse, QuicChannel};
 use crate::error::ErrorCode;
-use crate::file::{classify_incoming, receive_file, Header, Incoming, ReceiveError, WireError, FIRST_BYTE_TIMEOUT_MS};
+use crate::file::{classify_incoming, receive_file, send_file, Header, Incoming, PatternReader, ReceiveError, Refusal, SendError, WireError, FIRST_BYTE_TIMEOUT_MS};
 use crate::params::ConnectParams;
 use crate::pin::{client_config_with_flag, SERVER_NAME};
 
@@ -71,6 +71,9 @@ pub enum Event {
     /// An offer ended without a `FileWritten`: we or Kotlin refused it (`Some(code)`, the code the Mac was sent) or the stream / connection
     /// broke (`None`). Whatever bytes arrived stay in the file: a retry resumes after them.
     FileFailed { key: u64, code: Option<WireError> },
+    /// The debug test sender finished ([`Client::send_test_file`], stage 2.4): `ok` = the Mac said the file is in its final place; `have` = how
+    /// many bytes it already held (a resume); `ms` = from opening the stream to the verdict; `code` = the Mac's refusal when it sent one we know.
+    TestFileSent { ok: bool, have: u64, ms: u64, code: Option<WireError> },
     Stats(Stats),
     /// The end. `None`: we or the peer ended it. `Some(LinkLost)`: an open connection was lost.
     Closed(Option<ErrorCode>),
@@ -115,6 +118,7 @@ enum Command {
     OpenUni(QuicChannel, std_mpsc::Sender<Result<u64, ErrorCode>>),
     StreamWrite(u64, Vec<u8>),
     StreamFinish(u64),
+    SendTestFile(Header),
     Close(u32),
 }
 
@@ -189,6 +193,15 @@ impl Client {
 
     pub fn stream_finish(&self, id: u64) -> bool {
         self.tx.send(Command::StreamFinish(id)).is_ok()
+    }
+
+    /// DEBUG AID (stage 2.4): sends the Mac a file of `size` bytes of the test pattern ([`PatternReader`]) over a new bidirectional stream, so the
+    /// Mac's receiver can be tried on a real device before the real sender exists (stage 2.5). The outcome is one [`Event::TestFileSent`].
+    /// Nothing in the shipped app calls this; the only caller is the debug-only broadcast receiver. False when the client is gone or `id` /
+    /// `name` are not usable (they are checked by the Mac as well: a bad id is exactly what some tests send on purpose).
+    pub fn send_test_file(&self, size: u64, id: &str, name: &str) -> bool {
+        let header = Header { dir: None, id: id.to_owned(), mime: "application/octet-stream".into(), mtime: 1_700_000_000, name: name.to_owned(), size };
+        self.tx.send(Command::SendTestFile(header)).is_ok()
     }
 
     /// Answers a [`Event::FileOffer`]. False when nobody waits for `key` any more (too late, or the connection is gone): the file inside an
@@ -329,6 +342,7 @@ async fn run(params: ConnectParams, sink: Arc<dyn EventSink>, timeouts: Timeouts
     spawn_stats(conn.clone(), Arc::clone(&sink), timeouts.stats_every);
 
     let mut streams: HashMap<u64, quinn::SendStream> = HashMap::new();
+    let mut test_sends = tokio::task::JoinSet::new();
     let mut close_code = CLOSE_NORMAL;
     let outcome = loop {
         tokio::select! {
@@ -354,6 +368,9 @@ async fn run(params: ConnectParams, sink: Arc<dyn EventSink>, timeouts: Timeouts
                 Some(Command::StreamFinish(id)) => {
                     if let Some(mut stream) = streams.remove(&id) { let _ = stream.finish(); }
                 }
+                Some(Command::SendTestFile(header)) => {
+                    test_sends.spawn(send_test_file_task(conn.clone(), Arc::clone(&sink), header));
+                }
             },
             // Only a real END ends the session cleanly. The reader task also drops its sender when the connection dies; that closed channel
             // must not look like an END (the pattern disables this branch then, and `conn.closed()` reports the loss).
@@ -367,7 +384,25 @@ async fn run(params: ConnectParams, sink: Arc<dyn EventSink>, timeouts: Timeouts
     // The connection is over, so every file task fails on its next read. They must be allowed to SAY so (their `FileFailed` events come before
     // `Closed`): dropping the runtime now would cancel them silently and the owner would count those transfers as running forever.
     let _ = timeout(Duration::from_secs(2), file_tasks).await;
+    // The same for a debug test send that was still running: it must report (its transfer failed) before `Closed`.
+    let _ = timeout(Duration::from_secs(2), async { while test_sends.join_next().await.is_some() {} }).await;
     sink.event(Event::Closed(outcome));
+}
+
+/// One debug test send: a new bidirectional stream, the file protocol with a pattern source, one event with the verdict.
+async fn send_test_file_task(conn: quinn::Connection, sink: Arc<dyn EventSink>, header: Header) {
+    let started = Instant::now();
+    let outcome = async {
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| SendError::Io(e.to_string()))?;
+        send_file(&mut send, &mut recv, &header, &mut PatternReader::new(header.size)).await
+    }
+    .await;
+    let ms = started.elapsed().as_millis() as u64;
+    sink.event(match outcome {
+        Ok(sent) => Event::TestFileSent { ok: true, have: sent.have, ms, code: None },
+        Err(SendError::Refused(Refusal::Known(code))) => Event::TestFileSent { ok: false, have: 0, ms, code: Some(code) },
+        Err(_) => Event::TestFileSent { ok: false, have: 0, ms, code: None },
+    });
 }
 
 async fn open_uni(

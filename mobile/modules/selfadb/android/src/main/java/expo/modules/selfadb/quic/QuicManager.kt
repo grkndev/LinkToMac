@@ -15,6 +15,7 @@ interface QuicTransport {
   fun streamFinish(handle: Long, id: Long): Boolean
   fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean
   fun fileFinish(handle: Long, key: Long, err: Int): Boolean
+  fun sendTestFile(handle: Long, size: Long, id: String, name: String): Boolean
   fun close(handle: Long, code: Int)
 }
 
@@ -27,6 +28,7 @@ object QuicCoreTransport : QuicTransport {
   override fun streamFinish(handle: Long, id: Long) = QuicCore.streamFinish(handle, id)
   override fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int) = QuicCore.fileDecide(handle, key, have, fd, err)
   override fun fileFinish(handle: Long, key: Long, err: Int) = QuicCore.fileFinish(handle, key, err)
+  override fun sendTestFile(handle: Long, size: Long, id: String, name: String) = QuicCore.sendTestFile(handle, size, id, name)
   override fun close(handle: Long, code: Int) = QuicCore.close(handle, code)
 }
 
@@ -135,6 +137,25 @@ class QuicManager(
   fun streamWrite(id: Long, bytes: ByteArray): Boolean = handle != 0L && transport.streamWrite(handle, id, bytes)
 
   fun streamFinish(id: Long): Boolean = handle != 0L && transport.streamFinish(handle, id)
+
+  // ---- the debug test sender (stage 2.4): the phone pushes a pattern file to the Mac ----
+
+  /**
+   * DEBUG AID: sends the Mac a test file over the open session (see [QuicCore.sendTestFile]). The verdict is logged by [onTestFileSent] as fixed
+   * words and numbers (`quic-file-push: SENT ok have=… ms=…` / `SENT err <code>`); neither the id nor the name is ever logged.
+   */
+  fun debugSendTestFile(size: Long, id: String): Boolean = handle != 0L && transport.sendTestFile(handle, size, id, "push-$id.bin")
+
+  override fun onTestFileSent(ok: Boolean, have: Long, ms: Long, code: Int) {
+    val word = QuicFileStream.WireError.values().firstOrNull { it.number == code }?.wire
+    log(
+      when {
+        ok -> "quic-file-push: SENT ok have=$have ms=$ms"
+        word != null -> "quic-file-push: SENT err $word"
+        else -> "quic-file-push: SENT err broken"
+      },
+    )
+  }
 
   // ---- files the Mac pushes (stage 2.3): the events go straight to `files`, the answers go to the core ----
 

@@ -19,6 +19,15 @@
 //!   hold         authenticate and wait up to --wait SECS (default 15) for `END` (the Mac ended the session)
 //!   linger       authenticate, then stay connected and never read the session stream for --wait SECS (default 8), then close
 //!   second-conn  a second connection with the SAME token must not get `OK`
+//!   file         (stage 2.4) sends the Mac ONE file over a new bidirectional stream: --size N bytes (default 1 MiB) of the test pattern
+//!                `(i*31+7)%251`, --id (default 0a1b2c3d), --name (default test.bin), --expect ok|<code> (default ok; a code is one of
+//!                space busy bad-id write too-many bad-header size: the Mac must refuse with exactly that). Prints `have=<n> bytes=<n>` on ok.
+//!   file-many    (stage 2.4) three files at once: the first two headers get a `have`, the third is refused `too-many`; the first two then finish `ok`
+//!   file-cut     (stage 2.4) sends half of --size N (default 8 MiB) and then closes the CONNECTION (not the stream): the Mac must keep what it got
+//!                (a `.qpart` to resume from), free its slot and save nothing
+//!   file-stall   (stage 2.4) --size N (default 1 MiB): header, a third of the body, then NOTHING for --wait SECS (default 5), then the rest: the
+//!                transfer must finish ok even when the session's idle limit is shorter than the pause (a transfer in progress is not idle)
+//!   file-short   (stage 2.4) the header says --size N (default 100000) but only N-1 bytes follow before the stream is closed: the Mac must answer `size`
 //!
 //! Not part of the Android library: an example, built only with `cargo build --example echo_client`.
 
@@ -26,6 +35,9 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use quic_core::file::{
+    encode_header, message_length, parse_have, parse_result, pattern_byte, send_file, FinalResult, HaveResult, Header, PatternReader, Refusal, SendError, WireError,
+};
 use quic_core::params::decode_token;
 use quic_core::pin::{client_config, parse_fingerprint_hex, FINGERPRINT_LEN, SERVER_NAME};
 use tokio::time::timeout;
@@ -41,6 +53,10 @@ struct Args {
     count: u32,
     wait: Option<u64>,
     expect_block: bool,
+    size: Option<u64>,
+    id: Option<String>,
+    name: Option<String>,
+    expect: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -59,6 +75,10 @@ fn parse_args() -> Result<Args, String> {
             "--scenario" => args.scenario = value,
             "--count" => args.count = value.parse().map_err(|e| format!("--count: {e}"))?,
             "--wait" => args.wait = Some(value.parse().map_err(|e| format!("--wait: {e}"))?),
+            "--size" => args.size = Some(value.parse().map_err(|e| format!("--size: {e}"))?),
+            "--id" => args.id = Some(value),
+            "--name" => args.name = Some(value),
+            "--expect" => args.expect = Some(value),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -330,6 +350,158 @@ async fn second_conn(args: &Args) -> Res<String> {
     outcome
 }
 
+// ---------------------------------------------------------------- files (stage 2.4)
+
+fn file_header(args: &Args, size: u64) -> Header {
+    Header {
+        dir: None,
+        id: args.id.clone().unwrap_or_else(|| "0a1b2c3d".into()),
+        mime: "application/octet-stream".into(),
+        mtime: 1_700_000_000,
+        name: args.name.clone().unwrap_or_else(|| "test.bin".into()),
+        size,
+    }
+}
+
+/// One complete `u16 BE length ‖ JSON` message.
+async fn read_msg(recv: &mut quinn::RecvStream) -> Res<Vec<u8>> {
+    let mut length = [0u8; 2];
+    recv.read_exact(&mut length).await?;
+    let total = message_length(&length).ok_or("no length")?;
+    let mut message = length.to_vec();
+    message.resize(total, 0);
+    recv.read_exact(&mut message[2..]).await?;
+    Ok(message)
+}
+
+fn code_word(code: WireError) -> &'static str {
+    code.wire()
+}
+
+/// The `--expect` check shared by the scenarios: `ok`, or the refusal the Mac must have sent.
+fn matches_expectation(expect: &str, result: &Result<quic_core::file::Sent, SendError>) -> bool {
+    match (expect, result) {
+        ("ok", Ok(_)) => true,
+        (word, Err(SendError::Refused(Refusal::Known(code)))) => code_word(*code) == word,
+        _ => false,
+    }
+}
+
+async fn file(args: &Args) -> Res<String> {
+    let (addr, fp, tok) = need(args)?;
+    let size = args.size.unwrap_or(1_048_576);
+    let expect = args.expect.clone().unwrap_or_else(|| "ok".into());
+    let s = authenticate(addr, &fp, &tok).await?;
+    let (mut send, mut recv) = s.conn.open_bi().await?;
+    let header = file_header(args, size);
+    let result = send_file(&mut send, &mut recv, &header, &mut PatternReader::new(size)).await;
+    shutdown(&s.conn, &s.endpoint, 0, b"done").await;
+    if !matches_expectation(&expect, &result) {
+        return Err(format!("expected {expect}, got {result:?}").into());
+    }
+    Ok(match result {
+        Ok(sent) => format!("ok have={} bytes={}", sent.have, sent.bytes_written),
+        Err(_) => format!("refused as expected ({expect})"),
+    })
+}
+
+async fn file_many(args: &Args) -> Res<String> {
+    let (addr, fp, tok) = need(args)?;
+    let s = authenticate(addr, &fp, &tok).await?;
+    let size = 5_000u64;
+    let mut streams = Vec::new();
+    for i in 0..3 {
+        let (mut send, mut recv) = s.conn.open_bi().await?;
+        let mut header = file_header(args, size);
+        header.id = format!("0000000{i}");
+        header.name = format!("many-{i}.bin");
+        send.write_all(&encode_header(&header)).await?;
+        let answer = timeout(Duration::from_secs(5), read_msg(&mut recv)).await??;
+        streams.push((send, recv, parse_have(&answer, size)));
+    }
+    let first_two_ok = streams[..2].iter().all(|(_, _, a)| *a == HaveResult::Have(0));
+    let third_refused = streams[2].2 == HaveResult::Refused(Refusal::Known(WireError::TooMany));
+    if !first_two_ok || !third_refused {
+        let answers: Vec<_> = streams.iter().map(|(_, _, a)| a.clone()).collect();
+        return Err(format!("expected have, have, too-many; got {answers:?}").into());
+    }
+    for (mut send, mut recv, _) in streams.into_iter().take(2) {
+        let body: Vec<u8> = (0..size).map(pattern_byte).collect();
+        send.write_all(&body).await?;
+        send.finish()?;
+        let result = timeout(Duration::from_secs(10), read_msg(&mut recv)).await??;
+        if parse_result(&result) != FinalResult::Ok {
+            return Err(format!("a transfer that was accepted did not finish ok: {:?}", parse_result(&result)).into());
+        }
+    }
+    shutdown(&s.conn, &s.endpoint, 0, b"done").await;
+    Ok("two accepted and finished, the third refused too-many".into())
+}
+
+async fn file_cut(args: &Args) -> Res<String> {
+    let (addr, fp, tok) = need(args)?;
+    let size = args.size.unwrap_or(8 * 1_048_576);
+    let s = authenticate(addr, &fp, &tok).await?;
+    let (mut send, mut recv) = s.conn.open_bi().await?;
+    send.write_all(&encode_header(&file_header(args, size))).await?;
+    let have = match parse_have(&timeout(Duration::from_secs(5), read_msg(&mut recv)).await??, size) {
+        HaveResult::Have(n) => n,
+        other => return Err(format!("the header was not accepted: {other:?}").into()),
+    };
+    let cut = size / 2;
+    let body: Vec<u8> = (have..cut.max(have)).map(pattern_byte).collect();
+    send.write_all(&body).await?;
+    tokio::time::sleep(Duration::from_millis(500)).await; // let it cross the wire; the close discards whatever is still queued
+    shutdown(&s.conn, &s.endpoint, 9, b"cut").await;
+    Ok(format!("cut after {cut} bytes (have={have})"))
+}
+
+async fn file_stall(args: &Args) -> Res<String> {
+    let (addr, fp, tok) = need(args)?;
+    let size = args.size.unwrap_or(1_048_576);
+    let pause = Duration::from_secs(args.wait.unwrap_or(5));
+    let s = authenticate(addr, &fp, &tok).await?;
+    let (mut send, mut recv) = s.conn.open_bi().await?;
+    send.write_all(&encode_header(&file_header(args, size))).await?;
+    let have = parse_have(&timeout(Duration::from_secs(5), read_msg(&mut recv)).await??, size);
+    if have != HaveResult::Have(0) {
+        return Err(format!("the header was not accepted: {have:?}").into());
+    }
+    let first = size / 3;
+    send.write_all(&(0..first).map(pattern_byte).collect::<Vec<u8>>()).await?;
+    tokio::time::sleep(pause).await;
+    send.write_all(&(first..size).map(pattern_byte).collect::<Vec<u8>>()).await?;
+    send.finish()?;
+    let verdict = parse_result(&timeout(Duration::from_secs(10), read_msg(&mut recv)).await??);
+    shutdown(&s.conn, &s.endpoint, 0, b"done").await;
+    if verdict == FinalResult::Ok {
+        Ok(format!("ok after a pause of {} s", pause.as_secs()))
+    } else {
+        Err(format!("expected ok, got {verdict:?}").into())
+    }
+}
+
+async fn file_short(args: &Args) -> Res<String> {
+    let (addr, fp, tok) = need(args)?;
+    let size = args.size.unwrap_or(100_000);
+    let s = authenticate(addr, &fp, &tok).await?;
+    let (mut send, mut recv) = s.conn.open_bi().await?;
+    send.write_all(&encode_header(&file_header(args, size))).await?;
+    let have = parse_have(&timeout(Duration::from_secs(5), read_msg(&mut recv)).await??, size);
+    if have != HaveResult::Have(0) {
+        return Err(format!("the header was not accepted: {have:?}").into());
+    }
+    let body: Vec<u8> = (0..size - 1).map(pattern_byte).collect();
+    send.write_all(&body).await?;
+    send.finish()?;
+    let verdict = parse_result(&timeout(Duration::from_secs(10), read_msg(&mut recv)).await??);
+    shutdown(&s.conn, &s.endpoint, 0, b"done").await;
+    match verdict {
+        FinalResult::Refused(Refusal::Known(WireError::Size)) => Ok("a short body was answered size".into()),
+        other => Err(format!("expected size, got {other:?}").into()),
+    }
+}
+
 fn need(args: &Args) -> Res<(SocketAddr, [u8; FINGERPRINT_LEN], [u8; 32])> {
     match (args.addr, args.fp, args.tok) {
         (Some(a), Some(f), Some(t)) => Ok((a, f, t)),
@@ -359,6 +531,11 @@ fn main() -> ExitCode {
             "hold" => hold(&args).await,
             "linger" => linger(&args).await,
             "second-conn" => second_conn(&args).await,
+            "file" => file(&args).await,
+            "file-many" => file_many(&args).await,
+            "file-short" => file_short(&args).await,
+            "file-cut" => file_cut(&args).await,
+            "file-stall" => file_stall(&args).await,
             other => Err(format!("unknown scenario {other}").into()),
         }
     });

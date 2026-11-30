@@ -58,6 +58,13 @@ interface QuicFileEvents {
 
   /** The offer ended without [onFileWritten]: [code] is a [QuicFileStream.WireError] number the Mac was sent, or 0 when the stream or link broke. */
   fun onFileFailed(key: Long, code: Int)
+
+  /**
+   * DEBUG AID (stage 2.4): the verdict of [QuicCore.sendTestFile]. [ok] = the Mac said the file is in its final place; [have] = the bytes it
+   * already held (a resume); [ms] = the whole transfer; [code] = a [QuicFileStream.WireError] number the Mac refused with, else 0 (a success or a
+   * stream that broke). Has a body so the receivers of the file events that never send (the inbound glue, test doubles) need not implement it.
+   */
+  fun onTestFileSent(ok: Boolean, have: Long, ms: Long, code: Int) {}
 }
 
 /** Why [QuicCore.connect] did not start a client (the Rust side validated what Kotlin handed over). */
@@ -140,6 +147,13 @@ object QuicCore {
   /** Answers an [QuicFileEvents.onFileWritten]: [err] 0 = the file is in its final place (the Mac hears `ok`), else a WireError number. */
   fun fileFinish(handle: Long, key: Long, err: Int): Boolean = guarded(false) { nativeFileFinish(handle, key, err) }
 
+  /**
+   * DEBUG AID (stage 2.4): the Mac is sent a file of [size] bytes of the test pattern `(i*31+7)%251` under [id] / [name] over a new bidirectional
+   * stream; the verdict arrives as [QuicFileEvents.onTestFileSent]. Only the debug broadcast receiver reaches this (the real sender is stage 2.5).
+   * False = no such session or the arguments were unusable.
+   */
+  fun sendTestFile(handle: Long, size: Long, id: String, name: String): Boolean = guarded(false) { nativeSendTestFile(handle, size, id, name) }
+
   /** Closes and forgets [handle]. Waits (a few seconds at most) for the close to leave the socket, so call it off the main thread. */
   fun close(handle: Long, code: Int = 0) {
     guarded(Unit) { nativeClose(handle, code) }
@@ -185,6 +199,8 @@ object QuicCore {
   @JvmStatic private external fun nativeFileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean
 
   @JvmStatic private external fun nativeFileFinish(handle: Long, key: Long, err: Int): Boolean
+
+  @JvmStatic private external fun nativeSendTestFile(handle: Long, size: Long, id: String, name: String): Boolean
 
   @JvmStatic private external fun nativeClose(handle: Long, code: Int)
 }

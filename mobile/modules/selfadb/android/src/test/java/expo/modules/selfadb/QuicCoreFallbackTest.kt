@@ -24,6 +24,11 @@ class QuicCoreFallbackTest {
   }
 
   @Test
+  fun theDebugTestSenderIsFalseWithoutTheLibraryInsteadOfThrowing() {
+    assertFalse(QuicCore.sendTestFile(1L, 1_000L, "0a1b2c3d", "push-0a1b2c3d.bin"))
+  }
+
+  @Test
   fun failureIsRecordedAsAClassNameOnly() {
     QuicCore.isAvailable()
     val failure = QuicCore.loadFailure

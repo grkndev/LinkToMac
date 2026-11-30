@@ -48,6 +48,7 @@ class QuicManagerTest {
     var fileDecideResult = true
     override fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean { calls += "fileDecide:$handle:$key:$have:$fd:$err"; return fileDecideResult }
     override fun fileFinish(handle: Long, key: Long, err: Int): Boolean { calls += "fileFinish:$handle:$key:$err"; return true }
+    override fun sendTestFile(handle: Long, size: Long, id: String, name: String): Boolean { calls += "sendTestFile:$handle:$size:$id:$name"; return true }
     override fun close(handle: Long, code: Int) { calls += "close:$handle:$code" }
   }
 
@@ -172,6 +173,38 @@ class QuicManagerTest {
     assertEquals(expo.modules.selfadb.quic.FileAnswer.NO_LINK, rig.manager.decide(5, 0, 33, 0))
     assertFalse(rig.manager.finish(5, 0))
     assertTrue(rig.transport.calls.isEmpty())
+  }
+
+  // ---- the debug test sender (stage 2.4) ----
+
+  @Test fun theDebugTestSenderNeedsAnOpenSessionAndNamesTheFileAfterItsId() {
+    val none = Rig()
+    assertFalse(none.manager.debugSendTestFile(1_000, "0a1b2c3d"))
+    assertTrue(none.transport.calls.isEmpty())
+
+    val rig = connected()
+    assertTrue(rig.manager.debugSendTestFile(3_145_728, "0a1b2c3d"))
+    assertEquals(listOf("connect", "sendTestFile:7:3145728:0a1b2c3d:push-0a1b2c3d.bin"), rig.transport.calls)
+  }
+
+  @Test fun theVerdictOfTheDebugTestSenderIsLoggedAsFixedWordsAndNumbers() {
+    val rig = connected()
+    rig.logs.clear()
+    rig.manager.onTestFileSent(true, 3_145_728, 900, 0)
+    rig.manager.onTestFileSent(false, 0, 12, expo.modules.selfadb.quic.QuicFileStream.WireError.SPACE.number)
+    rig.manager.onTestFileSent(false, 0, 12, expo.modules.selfadb.quic.QuicFileStream.WireError.BAD_ID.number)
+    rig.manager.onTestFileSent(false, 0, 12, 0)    // the stream broke: no code
+    rig.manager.onTestFileSent(false, 0, 12, 99)   // a number nobody knows reads as a broken stream, never as text
+    assertEquals(
+      listOf(
+        "quic-file-push: SENT ok have=3145728 ms=900",
+        "quic-file-push: SENT err space",
+        "quic-file-push: SENT err bad-id",
+        "quic-file-push: SENT err broken",
+        "quic-file-push: SENT err broken",
+      ),
+      rig.logs,
+    )
   }
 
   // ---- the refusals ----

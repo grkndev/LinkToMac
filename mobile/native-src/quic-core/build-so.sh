@@ -59,7 +59,7 @@ echo "built in $((SECONDS - START)) s"
 # Every JNI entry point must be exported, or QuicCore.kt would fail at the first call of that one (UnsatisfiedLinkError).
 NM="$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-nm | head -1)"
 SYMS="$("$NM" -D --defined-only "$SO")"
-ENTRIES=(nativePing nativeProbe nativeConnect nativeSessionWrite nativeSendDatagram nativeOpenUni nativeStreamWrite nativeStreamFinish nativeFileDecide nativeFileFinish nativeClose)
+ENTRIES=(nativePing nativeProbe nativeConnect nativeSessionWrite nativeSendDatagram nativeOpenUni nativeStreamWrite nativeStreamFinish nativeFileDecide nativeFileFinish nativeSendTestFile nativeClose)
 for entry in "${ENTRIES[@]}"; do
   sym="Java_expo_modules_selfadb_quic_QuicCore_$entry"
   grep -q "$sym" <<<"$SYMS" || { echo "ERROR: $sym not exported by $SO" >&2; exit 1; }

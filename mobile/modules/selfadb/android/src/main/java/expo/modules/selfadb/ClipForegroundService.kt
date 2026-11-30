@@ -1340,6 +1340,16 @@ class ClipForegroundService : Service() {
     ClipBus.log(if (sent) "quic-file-pull: requested ${size / 1_000_000} MB" else "quic-file-pull: FAIL no session (start one with the file self-test)")
   }
 
+  /**
+   * Debug builds only (stage 2.4): pushes a test file (`size` bytes of the fixed pattern) TO THE MAC over the QUIC session that `runQuicSelfTest("file")`
+   * holds open. The Mac's receiver writes it; the verdict is logged as `quic-file-push: SENT …` (fixed words and numbers).
+   */
+  fun debugPushFile(size: Long, id: String) {
+    if (!debuggable) return
+    val sent = quicManager?.debugSendTestFile(size, id) == true
+    ClipBus.log(if (sent) "quic-file-push: sending ${size / 1_000_000} MB" else "quic-file-push: FAIL no session (start one with the file self-test)")
+  }
+
   /** Debug builds only: forget the remembered Mac address and reconnect. */
   fun debugForgetLan() {
     if (!debuggable) return

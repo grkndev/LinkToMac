@@ -841,4 +841,120 @@ mod files {
         assert!(offers <= 8, "{offers} offers were let through");
         client.close(0);
     }
+
+    // ---------------------------------------------------------------- the debug test sender (stage 2.4)
+
+    /// The Mac's side of `send_test_file`: accepts the phone's stream and receives the file with `have` bytes already held (or refuses it).
+    /// Returns the body it was given.
+    fn receive_on(conn: quinn::Connection, have: u64, refuse: Option<WireError>) -> JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let seed = match quic_core::file::classify_incoming(&mut recv, Duration::from_secs(2)).await {
+                    quic_core::file::Incoming::File(seed) => seed,
+                    _ => panic!("not a file stream"),
+                };
+                let body = Arc::new(Mutex::new(Vec::new()));
+                let kept = Arc::clone(&body);
+                let _ = quic_core::file::receive_file(
+                    &mut recv,
+                    &mut send,
+                    &seed,
+                    move |_: Header| async move { refuse.map_or(Ok((have, Vec::<u8>::new())), Err) },
+                    move |bytes: Vec<u8>, _: Header| async move {
+                        *kept.lock().unwrap() = bytes;
+                        Ok(())
+                    },
+                )
+                .await;
+                let out = body.lock().unwrap().clone();
+                out
+            })
+        })
+    }
+
+    /// What `send_test_file` sends: the shared test pattern (`(i * 31 + 7) % 251`), not the `i % 251` of `file_pattern` above.
+    fn debug_pattern(len: usize) -> Vec<u8> {
+        (0..len as u64).map(quic_core::file::pattern_byte).collect()
+    }
+
+    fn sent(events: &mut Events) -> Event {
+        events.wait(WAIT, |e| matches!(e, Event::TestFileSent { .. })).expect("the debug sender never reported")
+    }
+
+    #[test]
+    fn the_debug_sender_delivers_the_pattern_and_reports_ok_only_after_the_receipt() {
+        let (client, mut events, conn, _server) = session(fast());
+        let receiver = receive_on(conn, 0, None);
+        let size = 3 * MIB + 17;
+        assert!(client.send_test_file(size as u64, "0a1b2c3d", "t.bin"));
+        let Event::TestFileSent { ok, have, ms, code } = sent(&mut events) else { unreachable!() };
+        assert!(ok && have == 0 && code.is_none(), "{ok} {have} {code:?}");
+        assert!(ms < 10_000);
+        let got = receiver.join().unwrap();
+        assert!(got.len() == size && got == debug_pattern(size), "the receiver did not get exactly the pattern ({} bytes of {size})", got.len());
+        client.close(0);
+    }
+
+    #[test]
+    fn the_debug_sender_skips_what_the_mac_already_holds() {
+        let (client, mut events, conn, _server) = session(fast());
+        let receiver = receive_on(conn, MIB as u64, None);
+        let size = 3 * MIB + 5;
+        assert!(client.send_test_file(size as u64, "0a1b2c3d", "t.bin"));
+        let Event::TestFileSent { ok, have, .. } = sent(&mut events) else { unreachable!() };
+        assert!(ok);
+        assert_eq!(have, MIB as u64);
+        // Only the rest crossed the stream, and it lines up with the whole file: the reader skipped `have` bytes of the same pattern.
+        let got = receiver.join().unwrap();
+        assert!(got.len() == size - MIB && got == debug_pattern(size)[MIB..], "the rest did not line up ({} bytes)", got.len());
+        client.close(0);
+    }
+
+    #[test]
+    fn the_debug_sender_reports_the_macs_refusal_code() {
+        let (client, mut events, conn, _server) = session(fast());
+        let receiver = receive_on(conn, 0, Some(WireError::Space));
+        assert!(client.send_test_file(10_000, "0a1b2c3d", "t.bin"));
+        let Event::TestFileSent { ok, code, .. } = sent(&mut events) else { unreachable!() };
+        assert!(!ok);
+        assert_eq!(code, Some(WireError::Space));
+        receiver.join().unwrap();
+        client.close(0);
+    }
+
+    #[test]
+    fn a_connection_lost_during_a_debug_send_is_reported_before_closed() {
+        let (client, mut events, conn, _server) = session(fast());
+        let killer = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (_send, mut recv) = conn.accept_bi().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = recv.read(&mut buf).await; // the header has arrived
+                conn.close(7u32.into(), b"gone");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            })
+        });
+        assert!(client.send_test_file(8 * MIB as u64, "0a1b2c3d", "t.bin"));
+        let Event::TestFileSent { ok, code, .. } = sent(&mut events) else { unreachable!() };
+        assert!(!ok && code.is_none(), "a broken stream has no refusal code");
+        events.wait(WAIT, |e| matches!(e, Event::Closed(_))).expect("closed");
+        let at = |pred: &dyn Fn(&Event) -> bool| events.seen.iter().position(pred).unwrap();
+        assert!(at(&|e| matches!(e, Event::TestFileSent { .. })) < at(&|e| matches!(e, Event::Closed(_))));
+        killer.join().unwrap();
+    }
+
+    #[test]
+    fn the_debug_sender_with_a_bad_id_gets_the_macs_bad_id() {
+        let (client, mut events, conn, _server) = session(fast());
+        let receiver = receive_on(conn, 0, None);
+        assert!(client.send_test_file(1_000, "NOT-AN-ID", "t.bin"));
+        let Event::TestFileSent { ok, code, .. } = sent(&mut events) else { unreachable!() };
+        assert!(!ok);
+        assert_eq!(code, Some(WireError::BadId), "the receiver's own id check answers, whatever the sender thinks of the id");
+        receiver.join().unwrap();
+        client.close(0);
+    }
 }

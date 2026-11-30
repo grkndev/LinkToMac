@@ -529,6 +529,40 @@ where
     Ok(Received { header, have, bytes_received: got })
 }
 
+/// The byte at `offset` of the test pattern the debug senders and receivers use: `(offset * 31 + 7) % 251`. It repeats every 251 bytes, which is
+/// why a resumed transfer (the reader skips `have` bytes) still lines up, and why the expected hash of a 2 GB file can be computed anywhere.
+pub fn pattern_byte(offset: u64) -> u8 {
+    ((offset % 251 * 31 + 7) % 251) as u8
+}
+
+/// An endless-looking source of the test pattern, `len` bytes long (stage 2.4: the phone's debug sender gives the Mac a file without any file
+/// existing). Nothing in the shipped app reads from it; only the debug broadcast reaches [`crate::client::Client::send_test_file`].
+pub struct PatternReader {
+    pos: u64,
+    len: u64,
+}
+
+impl PatternReader {
+    pub fn new(len: u64) -> Self {
+        Self { pos: 0, len }
+    }
+}
+
+impl AsyncRead for PatternReader {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let left = self.len - self.pos;
+        let n = (buf.remaining() as u64).min(left) as usize;
+        let mut phase = self.pos % 251;
+        for slot in buf.initialize_unfilled_to(n) {
+            *slot = ((phase * 31 + 7) % 251) as u8;
+            phase = if phase == 250 { 0 } else { phase + 1 };
+        }
+        buf.advance(n);
+        self.pos += n as u64;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 /// Tells the sender no and closes our side.
 async fn refuse<S: AsyncWrite + Unpin, T>(send: &mut S, code: WireError) -> Result<T, ReceiveError> {
     let _ = send.write_all(&encode_result(false, Some(code))).await;
@@ -553,4 +587,50 @@ async fn read_message<Rv: AsyncRead + Unpin>(recv: &mut Rv) -> Result<Vec<u8>, S
 
 fn io(e: std::io::Error) -> SendError {
     SendError::Io(e.to_string())
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::*;
+
+    async fn read_all(len: u64, piece: usize) -> Vec<u8> {
+        let mut reader = PatternReader::new(len);
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; piece];
+        loop {
+            let n = reader.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return out;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    #[test]
+    fn the_byte_formula_is_the_pattern_every_side_uses() {
+        for offset in [0u64, 1, 2, 249, 250, 251, 252, 501, 1_048_576, 2_147_483_648, 10_737_418_240] {
+            assert_eq!(u64::from(pattern_byte(offset)), (offset * 31 + 7) % 251, "offset {offset}");
+        }
+    }
+
+    #[tokio::test]
+    async fn it_yields_exactly_len_bytes_of_the_pattern_whatever_the_read_size() {
+        for (len, piece) in [(0u64, 8usize), (1, 8), (250, 7), (251, 251), (252, 4096), (100_000, 13), (100_000, 65_536)] {
+            let bytes = read_all(len, piece).await;
+            assert_eq!(bytes.len() as u64, len, "len {len} piece {piece}");
+            assert!(bytes.iter().enumerate().all(|(i, b)| *b == pattern_byte(i as u64)), "len {len} piece {piece}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_skip_of_have_bytes_lines_the_rest_up_with_the_whole_file() {
+        // What `send_file` does on a resume: read `have` bytes and throw them away, then send the rest.
+        let whole = read_all(10_000, 4096).await;
+        let mut reader = PatternReader::new(10_000);
+        let mut skipped = vec![0u8; 3_333];
+        reader.read_exact(&mut skipped).await.unwrap();
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, whole[3_333..]);
+    }
 }
