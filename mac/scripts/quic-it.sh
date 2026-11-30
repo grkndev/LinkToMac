@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # QUIC server integration tests (plan stage 1.6): the real Mac listener against the Rust client of the phone side, over localhost.
 #
-#   mac/scripts/quic-it.sh            # build the client, regenerate the project, run QuicListenerIntegrationTests
+#   mac/scripts/quic-it.sh            # build the client, regenerate the project, run the QUIC integration suites (the listener, the shipping client, and — stage 2.4 — the file receiver)
 #   mac/scripts/quic-it.sh --release  # also prove that a Release build has no debug `echo` kind (see the end)
 #
 # The tests are skipped, not failed, when the client binary is missing, so a plain `xcodebuild test` still works without Rust.
@@ -17,7 +17,7 @@ echo "== running the integration tests"
 cd "$repo/mac"
 xcodegen generate >/dev/null
 xcodebuild -project LinkToMac.xcodeproj -scheme LinkToMac -destination 'platform=macOS' \
-  -only-testing:LinkToMacTests/QuicListenerIntegrationTests -only-testing:LinkToMacTests/QuicProductionClientIntegrationTests test 2>&1 | grep -E "error:|✘|✔|Test run with|TEST (FAILED|SUCCEEDED)" || true
+  -only-testing:LinkToMacTests/QuicListenerIntegrationTests -only-testing:LinkToMacTests/QuicProductionClientIntegrationTests -only-testing:LinkToMacTests/QuicFileReceiveIntegrationTests test 2>&1 | grep -E "error:|✘|✔|Test run with|TEST (FAILED|SUCCEEDED)" || true
 
 if [[ "${1:-}" == "--release" ]]; then
   echo "== Release build: the debug-only echo code must not be in the binary"

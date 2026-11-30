@@ -685,12 +685,8 @@ final class RelayClient {
             guard let self else { return }
             switch outcome {
             case let .success(url):
-                self.log("file saved: \(url.path)")
                 self.replyAck(frame)
-                self.announceSaved(url)
-                let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                self.record(FileTransferRecord(direction: .received, name: url.lastPathComponent, bytes: bytes,
-                                               status: .done, date: Date(), location: url))
+                self.recordReceivedFile(url)
             case let .failure(error):
                 self.log("file save failed: \(error.localizedDescription)")
                 self.replyNack(frame, "The Mac couldn't write the file")
@@ -702,6 +698,22 @@ final class RelayClient {
                 }
             }
         }
+    }
+
+    /// Everything that follows a received file being in its final place: the log line, the (burst-grouped) banner and the Files history
+    /// row. The WebSocket path (`saveIncomingFile`) and the QUIC path (`QuicService`) both end here, so a file looks the same either way.
+    func recordReceivedFile(_ url: URL) {
+        log("file saved: \(url.path)")
+        announceSaved(url)
+        let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        record(FileTransferRecord(direction: .received, name: url.lastPathComponent, bytes: bytes,
+                                  status: .done, date: Date(), location: url))
+    }
+
+    /// A file that arrived over QUIC could not be written (the phone was told). The WebSocket path posts the same banner with the name.
+    func reportReceivedFileFailure() {
+        log("file save failed")
+        Task { await MacNotifier.post(title: "Couldn't save file", body: "A file from your phone could not be written.") }
     }
 
     /// One banner for a burst of received files, updated in place: the first is named, later ones

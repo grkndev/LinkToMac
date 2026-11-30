@@ -114,7 +114,8 @@ enum QuicFileStream {
         return Header(dir: dir, id: id, mime: mime, mtime: mtime, name: name, size: size)
     }
 
-    private static func isId(_ s: String) -> Bool {
+    /// `^[0-9a-f]{8}$`: the id names a file on the receiver, so every receiver checks it itself too (stages 2.3 / 2.4).
+    static func isId(_ s: String) -> Bool {
         s.utf8.count == 8 && s.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
     }
 

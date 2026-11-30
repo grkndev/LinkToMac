@@ -12,6 +12,9 @@ import Observation
 final class QuicService {
     @ObservationIgnored private weak var client: RelayClient?
     @ObservationIgnored private var server: QuicServer?
+    /// Receives the files of the QUIC file channel (stage 2.4). One for the app's lifetime: it owns the `.qpart` folder, which survives
+    /// a new pairing (an unpaired phone simply never offers those ids again, and the six-hour purge removes them).
+    @ObservationIgnored private let files = QuicFileInbox(destination: { FileDropStore.currentFolder() })
 
     #if DEBUG
     /// What the debug "QUIC test session" (Settings ▸ General, debug builds only) shows.
@@ -32,6 +35,8 @@ final class QuicService {
         self.client = client
         // A QUIC session needs the LAN-direct link: when it goes away the session ends and the listener closes (stage 1.8).
         client.onLanPeerLost = { [weak self] in self?.server?.linkLost() }
+        // Half-received files older than six hours are not worth resuming: delete them at launch (stage 2.6 settles the rest).
+        files.purge()
     }
 
     /// A parsed `q.*` action from the phone (`RelayClient.onQuicControl`).
@@ -119,9 +124,15 @@ final class QuicService {
         guard let identity = try? QuicIdentity.loadOrCreate() else { return nil }
         var config = QuicSession.Config()
         config.supportedKinds = Self.supportedKinds
-        let created = QuicServer(identity: identity, config: config, send: { [weak self] action in
+        let created = QuicServer(identity: identity, config: config, files: files, send: { [weak self] action in
             Task { @MainActor in self?.deliver(action) }
         })
+        created.onFileSaved = { [weak self] url in
+            Task { @MainActor in self?.client?.recordReceivedFile(url) }
+        }
+        created.onFileFailed = { [weak self] in
+            Task { @MainActor in self?.client?.reportReceivedFileFailure() }
+        }
         server = created
         return created
     }

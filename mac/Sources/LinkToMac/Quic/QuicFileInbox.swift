@@ -1,0 +1,282 @@
+import Foundation
+
+/// Where one volume's numbers come from. A protocol so tests give the rules any disk they like.
+protocol QuicVolumeProbe: Sendable {
+    /// The volume holding `url` (or, when `url` does not exist yet, the nearest existing parent). Nil when it cannot be read.
+    func volume(at url: URL) -> QuicFileReceiverRules.Volume?
+}
+
+/// The real disk: `volumeIdentifierKey` says which volume, `volumeAvailableCapacityForImportantUsageKey` how much a download may use
+/// (it counts space macOS can purge, which is what "free" means to the user).
+struct SystemVolumeProbe: QuicVolumeProbe {
+    func volume(at url: URL) -> QuicFileReceiverRules.Volume? {
+        var probe = url
+        // The save folder may not exist yet (it is created with the first file): ask its nearest existing parent.
+        while !FileManager.default.fileExists(atPath: probe.path), probe.pathComponents.count > 1 {
+            probe = probe.deletingLastPathComponent()
+        }
+        guard let values = try? probe.resourceValues(forKeys: [.volumeIdentifierKey, .volumeAvailableCapacityForImportantUsageKey]),
+              let identifier = values.volumeIdentifier, let free = values.volumeAvailableCapacityForImportantUsage else { return nil }
+        return .init(id: String(describing: identifier), free: free)
+    }
+}
+
+/// The disk half of receiving a file over QUIC (stage 2.4): the `.qpart` files, the resume point, the free-space check, the final move.
+///
+/// The partial file lives in `~/Library/Application Support/LinkToMac/inbox/` (not in the temporary folder the WebSocket path uses:
+/// macOS may empty that while a transfer sleeps) and is excluded from Time Machine. Its name is `<id>.qpart`; the id is checked
+/// (`QuicFileReceiverRules`) before it is ever used as a name, which is why a peer cannot steer a path with it.
+///
+/// Everything runs on one private serial queue, so a slow disk (a copy to an external volume can take a minute) never blocks the QUIC
+/// listener's queue, and the answers come back on that queue too: callers hop where they need to be. Foundation only (compiled into
+/// `LinkToMacTests`).
+final class QuicFileInbox: @unchecked Sendable {
+    /// Identifies ONE accepted transfer. An id can be offered again after an abandon (a retry), so a late call of the old stream must not
+    /// touch the new one: every call carries the ticket, and one that does not match is ignored.
+    struct Ticket: Equatable, Sendable {
+        let id: String
+        let serial: UInt64
+    }
+
+    enum OfferResult: Equatable, Sendable {
+        case accepted(have: Int64, ticket: Ticket)
+        case refused(QuicFileStream.WireError)
+    }
+
+    enum WriteResult: Equatable, Sendable {
+        case ok
+        /// More bytes than the header promised: the transfer is dropped and its `.qpart` deleted. Answer `size`.
+        case overflow
+        /// The disk refused: the transfer is dropped, the `.qpart` is kept (it may resume). Answer `write`.
+        case failed
+    }
+
+    enum FinishResult: Equatable, Sendable {
+        /// The file is in its final place.
+        case saved(URL)
+        case failed(QuicFileStream.WireError)
+    }
+
+    private final class Active {
+        let header: QuicFileStream.Header
+        let ticket: Ticket
+        let file: URL
+        let handle: FileHandle
+        let expected: Int64
+        var received: Int64 = 0
+        init(header: QuicFileStream.Header, ticket: Ticket, file: URL, handle: FileHandle, expected: Int64) {
+            self.header = header
+            self.ticket = ticket
+            self.file = file
+            self.handle = handle
+            self.expected = expected
+        }
+    }
+
+    /// Puts the finished `.qpart` into the save folder and returns where it ended up. A parameter so a test can make it slow or failing; the
+    /// real one is `FileDropStore.moveIn` (a rename on one volume, a copy + delete across volumes).
+    typealias Mover = @Sendable (_ file: URL, _ folder: URL, _ header: QuicFileStream.Header) throws -> URL
+
+    static let systemMover: Mover = { file, folder, header in
+        try FileDropStore.moveIn(file, to: folder, preferredName: header.name, dir: header.dir, mime: header.mime)
+    }
+
+    private let directory: URL
+    private let destination: @Sendable () -> URL
+    private let probe: QuicVolumeProbe
+    private let mover: Mover
+    private let queue = DispatchQueue(label: "dev.grkn.LinkToMac.quic.files")
+    /// The move runs here, NOT on `queue`: copying 2 GB to another disk takes minutes, and the writes of a second transfer must not wait for it.
+    private let moveQueue = DispatchQueue(label: "dev.grkn.LinkToMac.quic.files.move", qos: .utility, attributes: .concurrent)
+    private var active: [String: Active] = [:]
+    private var nextSerial: UInt64 = 1
+
+    private let lock = NSLock()
+    private var activeCount = 0
+
+    /// - Parameters:
+    ///   - directory: where the `.qpart` files live; created on first use.
+    ///   - destination: the save folder, read at the moment a file is offered and again when it is moved.
+    init(directory: URL = QuicFileInbox.defaultDirectory, destination: @escaping @Sendable () -> URL,
+         probe: QuicVolumeProbe = SystemVolumeProbe(), mover: @escaping Mover = QuicFileInbox.systemMover) {
+        self.directory = directory
+        self.destination = destination
+        self.probe = probe
+        self.mover = mover
+    }
+
+    static var defaultDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("LinkToMac", isDirectory: true).appendingPathComponent("inbox", isDirectory: true)
+    }
+
+    /// True while a file is being received. The QUIC server reads it so a long move to another disk (no bytes flow meanwhile) does not
+    /// make the session look idle. Callable from any thread.
+    var hasActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeCount > 0
+    }
+
+    private func setActiveCount() {
+        lock.lock()
+        activeCount = active.count
+        lock.unlock()
+    }
+
+    // MARK: offer
+
+    /// Decides on a header and, when it is accepted, opens (or cuts) the `.qpart`. `completion` runs on the inbox's queue.
+    func offer(_ header: QuicFileStream.Header, completion: @escaping @Sendable (OfferResult) -> Void) {
+        queue.async { [self] in completion(offerNow(header)) }
+    }
+
+    private func offerNow(_ header: QuicFileStream.Header) -> OfferResult {
+        let fm = FileManager.default
+        // Checked before anything touches the disk with this id.
+        guard QuicFileStream.isId(header.id) else { return .refused(.badId) }
+        let file = directory.appendingPathComponent("\(header.id).qpart")
+        do {
+            try prepareDirectory()
+        } catch {
+            return .refused(.write)
+        }
+
+        let existing = (try? fm.attributesOfItem(atPath: file.path))?[.size] as? NSNumber
+        let partialVolume = probe.volume(at: directory) ?? .init(id: "unknown", free: .max)
+        // A volume that cannot be read is assumed to be the same one and to have room: the move itself then reports a real problem.
+        let destinationVolume = probe.volume(at: destination()) ?? partialVolume
+
+        let decision = QuicFileReceiverRules.decide(
+            header: header, activeIds: Set(active.keys), existingLength: existing?.int64Value,
+            partial: partialVolume, destination: destinationVolume)
+        guard case let .accept(have, reuse) = decision else {
+            if case let .refuse(code) = decision { return .refused(code) }
+            return .refused(.write)
+        }
+
+        do {
+            let handle: FileHandle
+            if reuse {
+                handle = try FileHandle(forUpdating: file)
+                try handle.truncate(atOffset: UInt64(have))
+                try handle.seek(toOffset: UInt64(have))
+            } else {
+                try? fm.removeItem(at: file)
+                guard fm.createFile(atPath: file.path, contents: nil) else { return .refused(.write) }
+                handle = try FileHandle(forWritingTo: file)
+            }
+            let ticket = Ticket(id: header.id, serial: nextSerial)
+            nextSerial += 1
+            active[header.id] = Active(header: header, ticket: ticket, file: file, handle: handle, expected: header.size - have)
+            setActiveCount()
+            return .accepted(have: have, ticket: ticket)
+        } catch {
+            return .refused(.write)
+        }
+    }
+
+    /// Creates the inbox folder and keeps it out of Time Machine. Done on every use: a user (or a clean-up tool) can remove the flag.
+    private func prepareDirectory() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var url = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try url.setResourceValues(values)
+    }
+
+    // MARK: body
+
+    /// Appends `data` (the listener collects at least 1 MiB per call, except for the last piece). `completion` runs on the inbox's queue.
+    func write(_ ticket: Ticket, _ data: Data, completion: @escaping @Sendable (WriteResult) -> Void) {
+        queue.async { [self] in
+            guard let transfer = active[ticket.id], transfer.ticket == ticket else { return completion(.failed) }
+            if transfer.received + Int64(data.count) > transfer.expected {
+                drop(transfer, deleteFile: true)
+                return completion(.overflow)
+            }
+            do {
+                try transfer.handle.write(contentsOf: data)
+                transfer.received += Int64(data.count)
+                completion(.ok)
+            } catch {
+                drop(transfer, deleteFile: false)
+                completion(.failed)
+            }
+        }
+    }
+
+    /// The sender closed its side: check the length, flush, move the file into the save folder. `.saved` comes only AFTER the move,
+    /// because that answer is what lets the phone say "sent".
+    func finish(_ ticket: Ticket, completion: @escaping @Sendable (FinishResult) -> Void) {
+        queue.async { [self] in
+            guard let transfer = active[ticket.id], transfer.ticket == ticket else { return completion(.failed(.write)) }
+            if QuicFileStream.finishVerdict(expected: transfer.expected, received: transfer.received) != .ok {
+                drop(transfer, deleteFile: true)
+                return completion(.failed(.size))
+            }
+            do {
+                try transfer.handle.synchronize()
+                try transfer.handle.close()
+            } catch {
+                drop(transfer, deleteFile: false)
+                return completion(.failed(.write))
+            }
+            // The slot STAYS until the move is over: a copy to another disk moves no byte over the connection for as long as it takes, and
+            // `hasActive` is what keeps the session from being ended as idle meanwhile (found on a device: a 2 GB file copied to an external
+            // disk, the session was ended 20 s after the last byte and the phone saw a broken transfer although the file was saved).
+            let header = transfer.header, file = transfer.file, folder = destination(), mover = mover
+            moveQueue.async { [self] in
+                let result: FinishResult
+                do {
+                    result = .saved(try mover(file, folder, header))
+                } catch {
+                    // The `.qpart` stays: a retry of the same file resumes from it (and finds the whole file there).
+                    result = .failed(.write)
+                }
+                queue.async { [self] in
+                    if active[ticket.id]?.ticket == ticket {
+                        active[ticket.id] = nil
+                        setActiveCount()
+                    }
+                    completion(result)
+                }
+            }
+        }
+    }
+
+    /// The stream or the connection went away: free the slot, KEEP the `.qpart` for a resume.
+    func abandon(_ ticket: Ticket) {
+        queue.async { [self] in
+            guard let transfer = active[ticket.id], transfer.ticket == ticket else { return }
+            drop(transfer, deleteFile: false)
+        }
+    }
+
+    private func drop(_ transfer: Active, deleteFile: Bool) {
+        try? transfer.handle.close()
+        if deleteFile { try? FileManager.default.removeItem(at: transfer.file) }
+        if active[transfer.ticket.id]?.ticket == transfer.ticket { active[transfer.ticket.id] = nil }
+        setActiveCount()
+    }
+
+    // MARK: clean-up
+
+    /// Deletes the `.qpart` files nobody touched for `QuicFileReceiverRules.staleAge`. Run at launch (stage 2.6 adds the scan that offers
+    /// the rest of them for resume and settles what "silently" means).
+    func purge(now: Date = Date(), completion: (@Sendable (Int) -> Void)? = nil) {
+        queue.async { [self] in
+            let fm = FileManager.default
+            let cutoff = now.addingTimeInterval(-QuicFileReceiverRules.staleAge)
+            var removed = 0
+            let items = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            for item in items where item.pathExtension == "qpart" {
+                let modified = (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                guard let modified, modified < cutoff, active[item.deletingPathExtension().lastPathComponent] == nil else { continue }
+                if (try? fm.removeItem(at: item)) != nil { removed += 1 }
+            }
+            completion?(removed)
+        }
+    }
+}

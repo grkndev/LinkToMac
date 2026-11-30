@@ -56,12 +56,13 @@ private final class Harness: @unchecked Sendable {
     let server: QuicServer
 
     init(options: QuicListener.Options = QuicListener.Options(preferredPort: 0),
-         config: QuicSession.Config = QuicSession.Config()) throws {
+         config: QuicSession.Config = QuicSession.Config(),
+         files: QuicFileInbox? = nil) throws {
         identity = try QuicIdentity.loadOrCreate(label: label, commonName: name)
         var config = config
         config.supportedKinds = [.echo]
         let box = actions
-        server = QuicServer(identity: identity, config: config, options: options, send: { box.add($0) })
+        server = QuicServer(identity: identity, config: config, options: options, files: files, send: { box.add($0) })
         let log = states
         server.onStateChange = { log.add($0) }
     }
@@ -454,5 +455,227 @@ struct QuicProductionClientIntegrationTests {
         h.server.request(.echo, onLan: true)           // busy: the first request stays the only one
         Thread.sleep(forTimeInterval: 0.3)
         #expect(h.actions.all.count == before)
+    }
+}
+
+// MARK: - files the phone sends (stage 2.4)
+
+private struct IntegrationProbe: QuicVolumeProbe {
+    let qpartDir: URL
+    var partial: QuicFileReceiverRules.Volume
+    var destination: QuicFileReceiverRules.Volume
+    func volume(at url: URL) -> QuicFileReceiverRules.Volume? { url.path.hasPrefix(qpartDir.path) ? partial : destination }
+}
+
+private final class SavedBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [URL] = []
+    private var failures = 0
+    func add(_ url: URL) { lock.lock(); items.append(url); lock.unlock() }
+    func fail() { lock.lock(); failures += 1; lock.unlock() }
+    var urls: [URL] { lock.lock(); defer { lock.unlock() }; return items }
+    var failed: Int { lock.lock(); defer { lock.unlock() }; return failures }
+}
+
+/// The real Mac listener and the real file receiver (`QuicFileInbox` on temporary folders) against the Rust sender over localhost. The disks
+/// are stand-ins (free space is set per test), everything else is real: Network.framework streams, the header decoder, the `.qpart` file, the
+/// final move.
+@Suite(.serialized, .enabled(if: echoClientURL != nil, "build the Rust client first: mac/scripts/quic-it.sh"), .timeLimit(.minutes(5)))
+struct QuicFileReceiveIntegrationTests {
+    private final class Rig: @unchecked Sendable {
+        let root: URL
+        let qpartDir: URL
+        let saveDir: URL
+        let saved = SavedBox()
+        let harness: Harness
+        let inbox: QuicFileInbox
+
+        init(partial: QuicFileReceiverRules.Volume = .init(id: "A", free: .max / 2),
+             destination: QuicFileReceiverRules.Volume = .init(id: "A", free: .max / 2),
+             reusing earlier: Rig? = nil,
+             config: QuicSession.Config = QuicSession.Config(),
+             mover: @escaping QuicFileInbox.Mover = QuicFileInbox.systemMover) throws {
+            root = earlier?.root ?? FileManager.default.temporaryDirectory.appendingPathComponent("l2m-qfile-it-\(UUID().uuidString)", isDirectory: true)
+            qpartDir = root.appendingPathComponent("inbox", isDirectory: true)
+            saveDir = root.appendingPathComponent("save", isDirectory: true)
+            let save = saveDir
+            let created = QuicFileInbox(directory: qpartDir, destination: { save },
+                                        probe: IntegrationProbe(qpartDir: qpartDir, partial: partial, destination: destination), mover: mover)
+            inbox = created
+            harness = try Harness(config: config, files: created)
+            let box = saved
+            harness.server.onFileSaved = { box.add($0) }
+            harness.server.onFileFailed = { box.fail() }
+        }
+
+        func close(keepingFiles: Bool = false) {
+            harness.close()
+            if !keepingFiles { try? FileManager.default.removeItem(at: root) }
+        }
+
+        func qpart(_ id: String) -> URL { qpartDir.appendingPathComponent("\(id).qpart") }
+
+        /// Starts a session and runs one client scenario against it.
+        func run(_ scenario: String, _ extra: [String], limit: Double = 90) -> (passed: Bool, line: String) {
+            guard let offer = harness.request() else { return (false, "no offer") }
+            return harness.run(scenario, offer, extra: extra, limit: limit)
+        }
+    }
+
+    private func pattern(_ count: Int) -> Data {
+        Data((0..<count).map { UInt8(($0 &* 31 &+ 7) % 251) })
+    }
+
+    private func leftovers(_ rig: Rig) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: rig.qpartDir.path)) ?? []).filter { $0.hasSuffix(".qpart") }
+    }
+
+    @Test func aSmallFileArrivesIntactAndIsMovedIntoTheSaveFolder() throws {
+        let rig = try Rig(); defer { rig.close() }
+        let r = rig.run("file", ["--size", "1000"])
+        #expect(r.passed, "\(r.line)")
+        #expect(r.line.contains("have=0 bytes=1000"), "\(r.line)")
+        #expect(waitFor(5) { rig.saved.urls.count == 1 })
+        let url = try #require(rig.saved.urls.first)
+        #expect(url.lastPathComponent == "test.bin")
+        #expect(try Data(contentsOf: url) == pattern(1000))
+        #expect(leftovers(rig).isEmpty, "the .qpart must be gone after the move")
+        #expect(rig.saved.failed == 0)
+    }
+
+    @Test func anEmptyFileArrives() throws {
+        let rig = try Rig(); defer { rig.close() }
+        let r = rig.run("file", ["--size", "0", "--name", "empty.txt"])
+        #expect(r.passed, "\(r.line)")
+        #expect(waitFor(5) { rig.saved.urls.count == 1 })
+        #expect(try Data(contentsOf: try #require(rig.saved.urls.first)).isEmpty)
+    }
+
+    @Test func aSixtyFourMegabyteFileArrivesByteForByte() throws {
+        let rig = try Rig(); defer { rig.close() }
+        let size = 64 * 1_048_576
+        let r = rig.run("file", ["--size", "\(size)"])
+        #expect(r.passed, "\(r.line)")
+        #expect(waitFor(10) { rig.saved.urls.count == 1 })
+        let saved = try Data(contentsOf: try #require(rig.saved.urls.first))
+        #expect(saved.count == size && saved == pattern(size))
+        #expect(leftovers(rig).isEmpty)
+    }
+
+    @Test func aPartialLeftByAnEarlierAttemptIsResumedAtItsLastWholeBlock() throws {
+        let rig = try Rig(); defer { rig.close() }
+        let size = 8 * 1_048_576 + 13
+        try FileManager.default.createDirectory(at: rig.qpartDir, withIntermediateDirectories: true)
+        try pattern(3 * 1_048_576 + 524_288).write(to: rig.qpart("0a1b2c3d"))     // 3.5 MiB of the same pattern
+        let r = rig.run("file", ["--size", "\(size)"])
+        #expect(r.passed, "\(r.line)")
+        #expect(r.line.contains("have=3145728"), "the Mac must ask for the rest from 3 MiB: \(r.line)")
+        #expect(r.line.contains("bytes=\(size - 3 * 1_048_576)"), "\(r.line)")
+        #expect(waitFor(10) { rig.saved.urls.count == 1 })
+        let saved = try Data(contentsOf: try #require(rig.saved.urls.first))
+        #expect(saved.count == size && saved == pattern(size), "the resumed file must equal the whole pattern")
+    }
+
+    @Test func aFileThatDoesNotFitIsRefusedSpaceAndLeavesNothingBehind() throws {
+        let rig = try Rig(partial: .init(id: "A", free: 10 * 1_048_576)); defer { rig.close() }
+        let r = rig.run("file", ["--size", "\(100 * 1_048_576)", "--expect", "space"])
+        #expect(r.passed, "\(r.line)")
+        #expect(leftovers(rig).isEmpty)
+        #expect(rig.saved.urls.isEmpty)
+    }
+
+    @Test func aSaveFolderOnAnotherSmallVolumeRefusesAFileThatWouldNeedTheCopy() throws {
+        let rig = try Rig(partial: .init(id: "A", free: .max / 2), destination: .init(id: "B", free: 50 * 1_048_576)); defer { rig.close() }
+        let r = rig.run("file", ["--size", "\(10 * 1_048_576)", "--expect", "space"])
+        // 10 MiB + 64 MiB margin do not fit in 50 MiB on the other volume.
+        #expect(r.passed, "\(r.line)")
+        #expect(rig.saved.urls.isEmpty)
+    }
+
+    @Test func aSaveFolderOnAnotherRoomyVolumeAccepts() throws {
+        let rig = try Rig(partial: .init(id: "A", free: .max / 2), destination: .init(id: "B", free: .max / 2)); defer { rig.close() }
+        let r = rig.run("file", ["--size", "\(2 * 1_048_576)"])
+        #expect(r.passed, "\(r.line)")
+        #expect(waitFor(5) { rig.saved.urls.count == 1 })
+    }
+
+    @Test func anIdThatIsNotEightLowerCaseHexIsRefusedBadIdAndNothingIsCreated() throws {
+        // One session serves one client (the token is single use), so every id gets its own server.
+        for id in ["NOT-AN-ID", "ABCDEF01", "abc", "../../x"] {
+            let rig = try Rig(); defer { rig.close() }
+            let r = rig.run("file", ["--size", "100", "--id", id, "--expect", "bad-id"], limit: 20)
+            #expect(r.passed, "\(id): \(r.line)")
+            #expect(leftovers(rig).isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: rig.root.appendingPathComponent("x.qpart").path))
+            #expect(rig.saved.urls.isEmpty)
+        }
+    }
+
+    @Test func aThirdFileAtOnceIsRefusedTooManyWhileTheFirstTwoFinish() throws {
+        let rig = try Rig(); defer { rig.close() }
+        let r = rig.run("file-many", [])
+        #expect(r.passed, "\(r.line)")
+        #expect(waitFor(5) { rig.saved.urls.count == 2 })
+        #expect(Set(rig.saved.urls.map(\.lastPathComponent)) == ["many-0.bin", "many-1.bin"])
+    }
+
+    @Test func aConnectionLostMidFileKeepsTheQpartFreesTheSlotAndTheNextAttemptResumes() throws {
+        let size = 8 * 1_048_576 + 3
+        let first = try Rig()
+        let r = first.run("file-cut", ["--size", "\(size)"])
+        #expect(r.passed, "\(r.line)")
+        // The Mac notices the closed connection, gives the slot back and keeps the bytes it has.
+        #expect(waitFor(10) { !first.inbox.hasActive }, "the slot of a lost transfer was never freed")
+        let qpart = first.qpart("0a1b2c3d")
+        let held = (try? FileManager.default.attributesOfItem(atPath: qpart.path)[.size] as? NSNumber)?.intValue ?? -1
+        #expect(held > 0 && held < size, "a lost transfer must keep what arrived (found \(held) bytes)")
+        #expect(first.saved.urls.isEmpty, "a lost transfer is not a saved file")
+        first.close(keepingFiles: true)
+
+        // A second attempt (a new session over the same folders) resumes at the last whole block.
+        let second = try Rig(reusing: first)
+        defer { second.close() }
+        let again = second.run("file", ["--size", "\(size)"])
+        #expect(again.passed, "\(again.line)")
+        let expectedHave = held / 1_048_576 * 1_048_576
+        #expect(again.line.contains("have=\(expectedHave) "), "expected a resume at \(expectedHave): \(again.line)")
+        #expect(waitFor(10) { second.saved.urls.count == 1 })
+        let saved = try Data(contentsOf: try #require(second.saved.urls.first))
+        #expect(saved.count == size && saved == pattern(size), "the resumed file must equal the whole pattern")
+    }
+
+    @Test func aTransferInProgressIsNotIdleEvenWhenNoByteMovesForLongerThanTheIdleLimit() throws {
+        // The session's idle limit is 2 s; the sender pauses for 5 s in the middle of the body (what a long copy to another disk looks like).
+        var config = QuicSession.Config()
+        config.idleMs = 2_000
+        let rig = try Rig(config: config); defer { rig.close() }
+        let r = rig.run("file-stall", ["--size", "\(1_048_576)", "--wait", "5"], limit: 40)
+        #expect(r.passed, "\(r.line)")
+        #expect(waitFor(5) { rig.saved.urls.count == 1 })
+        #expect(try Data(contentsOf: try #require(rig.saved.urls.first)) == pattern(1_048_576))
+    }
+
+    @Test func aSlowMoveIntoTheSaveFolderDoesNotLetTheSessionGoIdle() throws {
+        // The idle limit is 2 s and the move takes 6 s with not one byte on the connection (a copy to another disk): the session must live on and
+        // the phone must still hear ok. Found on a device with a 2 GB file and an external disk: the session was ended during the copy.
+        var config = QuicSession.Config()
+        config.idleMs = 2_000
+        let rig = try Rig(config: config, mover: { file, folder, header in
+            Thread.sleep(forTimeInterval: 6)
+            return try QuicFileInbox.systemMover(file, folder, header)
+        })
+        defer { rig.close() }
+        let r = rig.run("file", ["--size", "4000"], limit: 40)
+        #expect(r.passed, "\(r.line)")
+        #expect(waitFor(5) { rig.saved.urls.count == 1 })
+        #expect(try Data(contentsOf: try #require(rig.saved.urls.first)) == pattern(4000))
+    }
+
+    @Test func aBodyShorterThanTheHeaderIsAnsweredSizeAndTheQpartIsDeleted() throws {
+        let rig = try Rig(); defer { rig.close() }
+        let r = rig.run("file-short", [])
+        #expect(r.passed, "\(r.line)")
+        #expect(leftovers(rig).isEmpty)
+        #expect(rig.saved.urls.isEmpty)
     }
 }

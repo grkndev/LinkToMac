@@ -23,16 +23,20 @@ final class FileDropStore {
     }
 
     init() {
+        folder = Self.currentFolder()
+    }
+
+    /// The configured save folder, readable from any thread (the QUIC receiver runs off the main actor and must not wait for it).
+    nonisolated static func currentFolder() -> URL {
         if let saved = UserDefaults.standard.string(forKey: FileDropKeys.folder), !saved.isEmpty {
-            folder = URL(fileURLWithPath: saved, isDirectory: true)
-        } else {
-            folder = Self.defaultFolder
+            return URL(fileURLWithPath: saved, isDirectory: true)
         }
+        return defaultFolder
     }
 
     /// `~/Downloads/Link to Mac` — its own folder rather than Downloads itself, so a phone drop is
     /// never lost among browser downloads and the whole lot can be cleared in one go.
-    static var defaultFolder: URL {
+    nonisolated static var defaultFolder: URL {
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
         return downloads.appendingPathComponent("Link to Mac", isDirectory: true)
