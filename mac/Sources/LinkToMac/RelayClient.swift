@@ -287,6 +287,16 @@ final class RelayClient {
     /// Sends one file over a QUIC stream (stage 2.5), set by `QuicService`. Nil until it is: then every file takes the WebSocket path.
     var quicFileRoute: QuicRoute?
 
+    /// Joins the WebSocket file inbox and the QUIC inbox so one file can continue on the other path (stage 2.7): a WebSocket transfer of an id
+    /// the QUIC inbox holds a partial for continues in it, and a QUIC offer for an id the WebSocket inbox holds a partial for takes it over.
+    func connectQuicInbox(_ quic: QuicFileInbox) {
+        fileInbox.quic = quic
+        quic.setWSPartialClaim { [weak self] id in
+            // From the QUIC inbox's queue; the main actor never waits on that queue, so the hop cannot deadlock.
+            DispatchQueue.main.sync { MainActor.assumeIsolated { self?.fileInbox.release(id) ?? .none } }
+        }
+    }
+
     /// Fired when the phone's LAN-direct link goes away (it was connected, now it is not): a QUIC session needs that link (stage 1.8).
     var onLanPeerLost: (() -> Void)?
 
@@ -788,7 +798,7 @@ final class RelayClient {
         // Which path each file takes (stage 2.1's rule, acted on since stage 2.5; `FileSender` asks again per file). Fixed words only: nothing
         // about the files or the peer.
         let verdicts = plan.items.map {
-            FileTransportChoice.choose(link: lanPeerConnected ? .lan : .relay, peerCaps: peerCaps.caps, size: Int64($0.size), isClipboardImage: false)
+            FileTransportChoice.choose(link: lanIsActive ? .lan : .relay, peerCaps: peerCaps.caps, size: Int64($0.size), isClipboardImage: false)
         }
         let counted = Dictionary(grouping: verdicts, by: \.logWord).map { "\($0.key) \($0.value.count)" }.sorted().joined(separator: ", ")
         log("files -> phone: transport choice \(counted)")
@@ -802,7 +812,7 @@ final class RelayClient {
                 DispatchQueue.main.sync {
                     MainActor.assumeIsolated {
                         guard let self else { return nil }
-                        if self.lanPeerConnected {
+                        if self.lanIsActive {
                             self.onLocalFile?(payload)
                             return .lan
                         }
@@ -819,7 +829,7 @@ final class RelayClient {
                 DispatchQueue.main.sync {
                     MainActor.assumeIsolated {
                         guard let self else { return .ws }
-                        return FileTransportChoice.choose(link: self.lanPeerConnected ? .lan : .relay, peerCaps: self.peerCaps.caps, size: Int64(size), isClipboardImage: false)
+                        return FileTransportChoice.choose(link: self.lanIsActive ? .lan : .relay, peerCaps: self.peerCaps.caps, size: Int64(size), isClipboardImage: false)
                     }
                 }
             },
@@ -1579,6 +1589,10 @@ extension RelayClient {
     /// Whether the phone is reachable on *either* transport (relay peer online or a LAN peer).
     /// Drives the menu-bar icon's brightness (full when linked, dimmed when not).
     var isLinked: Bool { peerOnline || lanPeerConnected }
+
+    /// The LAN-direct link counts as the one in use only while the phone is not also online on the relay (stage 2.7): see
+    /// `FileTransportChoice.link`. Files and QUIC sessions are routed by this, not by the bare `lanPeerConnected`, which can be stale.
+    var lanIsActive: Bool { FileTransportChoice.link(lanConnected: lanPeerConnected, relayOnline: peerOnline) == .lan }
 
     /// JSON payload encoded into the pairing QR shown to the phone.
     var pairingQRPayload: String { PairingStore.qrPayload(pairing) }

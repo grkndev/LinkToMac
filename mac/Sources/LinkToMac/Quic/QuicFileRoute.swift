@@ -44,7 +44,7 @@ enum QuicFileRoute {
         switch outcome.value {
         case .delivered: return .delivered
         case .cancelled: return .cancelled
-        case .broke, nil: return .failed("Lost the connection to your phone", fatal: true)
+        case .broke, nil: return .linkLost
         case .sourceChanged: return .failed("\(item.name) changed while sending", fatal: false)
         case let .refused(code):
             switch code {

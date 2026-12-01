@@ -103,6 +103,21 @@ import Testing
         }
     }
 
+    // MARK: which link is in use (stage 2.7)
+
+    @Test func aPhoneOnTheRelayHasLeftTheLanWhateverTheLanSocketStillSays() {
+        #expect(FileTransportChoice.link(lanConnected: true, relayOnline: false) == .lan, "only the LAN: the LAN")
+        #expect(FileTransportChoice.link(lanConnected: true, relayOnline: true) == .relay, "both look up: the phone keeps one link, so the LAN socket is stale")
+        #expect(FileTransportChoice.link(lanConnected: false, relayOnline: true) == .relay)
+        #expect(FileTransportChoice.link(lanConnected: false, relayOnline: false) == .relay, "neither: nothing to route on, the relay is the default")
+    }
+
+    @Test func aStaleLanSocketNoLongerMakesAFileGoQuic() {
+        let stale = FileTransportChoice.link(lanConnected: true, relayOnline: true)
+        #expect(FileTransportChoice.choose(link: stale, peerCaps: ["q1"], size: 10_000_000, isClipboardImage: false) == .ws)
+        #expect(FileTransportChoice.choose(link: stale, peerCaps: ["q1"], size: Int64(FileFrame.maxTransferBytes) + 1, isClipboardImage: false) == .waitForLan)
+    }
+
     @Test func theLogWordsAreFixedSentencesWithNothingAboutTheFile() {
         #expect(FileTransportChoice.quic.logWord == "quic")
         #expect(FileTransportChoice.ws.logWord == "ws")

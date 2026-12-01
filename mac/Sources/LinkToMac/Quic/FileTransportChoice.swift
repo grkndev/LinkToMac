@@ -24,6 +24,14 @@ enum FileTransportChoice: Equatable, Sendable {
         case relay
     }
 
+    /// The link a file travels on right now, from what the Mac can see (stage 2.7). The phone keeps exactly ONE link joined (`ConnectionManager`:
+    /// a joined LAN link stops the relay), so a phone that is online on the RELAY has left the LAN, however long the Mac's LAN socket takes to
+    /// notice (a Wi-Fi that went away never says goodbye: it is found out by a timeout, and until then the socket still looks connected).
+    /// While both look up, the relay is the one that works: a briefly overlapping phone still hears it, a vanished one only hears that.
+    static func link(lanConnected: Bool, relayOnline: Bool) -> Link {
+        (lanConnected && !relayOnline) ? .lan : .relay
+    }
+
     /// `size` nil (or negative) = not known. The limit is the WebSocket path's own constant, so there is no second "1 GiB" to drift.
     static func choose(link: Link, peerCaps: Set<String>, size: Int64?, isClipboardImage: Bool) -> FileTransportChoice {
         if isClipboardImage { return .ws }

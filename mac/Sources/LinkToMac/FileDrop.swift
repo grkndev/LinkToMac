@@ -221,6 +221,9 @@ final class FileInbox {
         let count: Int
         let file: URL
         let handle: FileHandle
+        /// The file is a QUIC partial (`<id>.qpart`) this transfer continues in (stage 2.7): it is never deleted from here, only closed;
+        /// the QUIC inbox's six-hour rule owns it.
+        let backedByQuic: Bool
         var seen = Set<Int>()
         /// Length of the contiguous run `0..<contiguous` — what resume reports as `have`.
         var contiguous = 0
@@ -230,6 +233,8 @@ final class FileInbox {
 
     private var partials: [String: Partial] = [:]
     private let log: (String) -> Void
+    /// The QUIC inbox, when there is one (stage 2.7): a transfer of an id it holds a partial for continues in that file.
+    var quic: QuicPartialBridge?
 
     private let maxConcurrent = 2
     private let maxBytes: Int
@@ -295,7 +300,7 @@ final class FileInbox {
                 log("file: too many transfers in flight; dropping \(id)")
                 return .rejected
             }
-            guard let created = open(frame) else { return .rejected }
+            guard let created = openBacked(frame, id: id) ?? open(frame) else { return .rejected }
             // Registered at once, so every reject below can `discard` it (close + delete the temp file).
             partials[id] = created
             partial = created
@@ -347,18 +352,53 @@ final class FileInbox {
             }
             let handle = try FileHandle(forWritingTo: url)
             return Partial(mime: frame.mime, name: frame.name, dir: frame.dir, disp: frame.disp,
-                           count: frame.count, file: url, handle: handle)
+                           count: frame.count, file: url, handle: handle, backedByQuic: false)
         } catch {
             log("file: couldn't open a temp file: \(error.localizedDescription)")
             return nil
         }
     }
 
+    /// Stage 2.7, QUIC → WebSocket: when the QUIC inbox holds a partial of this id that nobody is writing, the transfer continues IN that file.
+    /// The leading chunks it already covers (`CrossResume.chunks`: the QUIC rounding first, then whole chunks, and never the last chunk, which
+    /// always comes over the wire) count as stored, the file is cut at that chunk boundary, and the rest is written at `seq × chunk`. Nil when
+    /// there is no such partial (the caller opens a fresh temp file).
+    private func openBacked(_ frame: FileFrame.Parsed, id: String) -> Partial? {
+        guard let idle = quic?.idleQpart(id: id) else { return nil }
+        let covered = max(0, min(CrossResume.chunks(fromQuicLength: idle.length), frame.count - 1))
+        do {
+            let handle = try FileHandle(forUpdating: idle.url)
+            try handle.truncate(atOffset: UInt64(CrossResume.bytes(fromChunks: covered)))
+            var partial = Partial(mime: frame.mime, name: frame.name, dir: frame.dir, disp: frame.disp,
+                                  count: frame.count, file: idle.url, handle: handle, backedByQuic: true)
+            partial.seen = Set(0..<covered)
+            partial.contiguous = covered
+            partial.bytes = Int(CrossResume.bytes(fromChunks: covered))
+            log("file: continuing a QUIC partial over the WebSocket path")
+            return partial
+        } catch {
+            log("file: couldn't open a QUIC partial: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Stage 2.7, WebSocket → QUIC: lets the QUIC inbox take over what this one holds for `id`. Not while it is being written (`quietFor`
+    /// seconds without a chunk): `busy`. A partial that is already a QUIC file is simply let go (the QUIC inbox finds it on disk). Otherwise the
+    /// temp file leaves this inbox for good and the caller owns it.
+    func release(_ id: String, quietFor: TimeInterval = 3) -> WSClaim {
+        guard let partial = partials[id] else { return .none }
+        if partial.touched > Date().addingTimeInterval(-quietFor) { return .busy }
+        partials[id] = nil
+        try? partial.handle.close()
+        return partial.backedByQuic ? .none : .released(partial.file, chunks: partial.contiguous)
+    }
+
     /// Forget a transfer and delete its temp file.
     private func discard(_ id: String) {
         guard let partial = partials.removeValue(forKey: id) else { return }
         try? partial.handle.close()
-        try? FileManager.default.removeItem(at: partial.file)
+        // A QUIC partial keeps its file: it is the QUIC inbox's, and only its own six-hour rule deletes it.
+        if !partial.backedByQuic { try? FileManager.default.removeItem(at: partial.file) }
     }
 
     /// Make room by dropping the partial that has been quiet longest — but only if it has been

@@ -79,6 +79,9 @@ enum QuicRouteResult: Equatable, Sendable {
     case failed(String, fatal: Bool)
     /// No session could be had and nothing was sent: the file may still go the WebSocket way if that way can carry it.
     case unavailable
+    /// The stream or the connection broke part way (stage 2.7): the phone keeps what it got, and the sender asks again which path the file
+    /// takes now: the WebSocket path (link now on the relay) continues from the phone's `have`.
+    case linkLost
 }
 
 /// Sends one file over a QUIC stream and returns when the phone said it is in its final place (or it could not). BLOCKS the caller (the
@@ -299,6 +302,10 @@ final class FileSender: @unchecked Sendable {
         var ackTimeout: TimeInterval = 30
         var relayChunkInterval: TimeInterval = 0.125
         var chunkBytes = FileFrame.chunkRawBytes
+        /// After a QUIC stream broke (stage 2.7): how long the rule is asked again for which path the file takes now, and how often. The link
+        /// state that decides it (the LAN peer going away, the relay taking over) arrives a little after the stream breaks.
+        var linkSettleTimeout: TimeInterval = 20
+        var linkSettleInterval: TimeInterval = 0.5
 
         init() {}
     }
@@ -518,8 +525,25 @@ final class FileSender: @unchecked Sendable {
             case .quic:
                 if let quic = batch.quic {
                     switch sendOverQuic(item, index: index, batch: batch, quic: quic) {
-                    case let .some(outcome): return outcome
-                    case .none: break   // no session could be had: the WebSocket path may still carry it
+                    case let .done(outcome): return outcome
+                    case .unavailable: break   // no session could be had: the WebSocket path may still carry it
+                    case .linkLost:
+                        // Stage 2.7: the stream broke part way. The phone keeps what it got; which path is right NOW decides what happens.
+                        switch settleAfterBreak(item, batch: batch, choose: choose) {
+                        case .ws: break   // the link is on the relay: this file continues over the WebSocket path, from the phone's `have`
+                        case .quic:
+                            // Still looks like the LAN: one more QUIC attempt (it opens a new session and resumes), then give up.
+                            switch sendOverQuic(item, index: index, batch: batch, quic: quic) {
+                            case let .done(outcome): return outcome
+                            case .unavailable, .linkLost: return .failed("Lost the connection to your phone", fatal: true)
+                            }
+                        case .waitForLan:
+                            return .failed("\(item.name) is too large to send away from home: join your phone's Wi-Fi", fatal: false)
+                        case .tooLarge:
+                            return .failed("\(item.name) is too large", fatal: false)
+                        case .cancelled:
+                            return .failed("Cancelled", fatal: false)
+                        }
                     }
                 }
                 if item.size > FileFrame.maxTransferBytes { return .failed("\(item.name) needs your phone on the same Wi-Fi", fatal: false) }
@@ -600,8 +624,34 @@ final class FileSender: @unchecked Sendable {
         }
     }
 
-    /// One file over QUIC. Nil = no session could be had and nothing was sent.
-    private func sendOverQuic(_ item: OutgoingItem, index: Int, batch: Batch, quic: QuicRoute) -> ItemOutcome? {
+    private enum QuicAttempt {
+        case done(ItemOutcome)
+        case unavailable
+        case linkLost
+    }
+
+    private enum Settled { case ws, quic, waitForLan, tooLarge, cancelled }
+
+    /// After a QUIC stream broke: asks the transport rule again, every `linkSettleInterval` for at most `linkSettleTimeout`, until it names
+    /// something other than QUIC (the link state moves a little after the stream breaks). Still QUIC when the time is up: `.quic`.
+    private func settleAfterBreak(_ item: OutgoingItem, batch: Batch, choose: @Sendable (Int) -> FileTransportChoice) -> Settled {
+        let deadline = Date().addingTimeInterval(config.linkSettleTimeout)
+        while true {
+            lock.lock(); let cancelled = batch.cancelled; lock.unlock()
+            if cancelled { return .cancelled }
+            switch choose(item.size) {
+            case .ws: return .ws
+            case .waitForLan: return .waitForLan
+            case .tooLarge: return .tooLarge
+            case .quic: break
+            }
+            if Date() >= deadline { return .quic }
+            Thread.sleep(forTimeInterval: config.linkSettleInterval)
+        }
+    }
+
+    /// One file over QUIC.
+    private func sendOverQuic(_ item: OutgoingItem, index: Int, batch: Batch, quic: QuicRoute) -> QuicAttempt {
         let id = Self.transferID(for: item)
         report(batch, item, index: index, sent: 0)
         let result = quic(
@@ -618,10 +668,11 @@ final class FileSender: @unchecked Sendable {
         switch result {
         case .delivered:
             report(batch, item, index: index, sent: item.size)
-            return .sent
-        case .cancelled: return .failed("Cancelled", fatal: false)
-        case let .failed(reason, fatal): return .failed(reason, fatal: fatal)
-        case .unavailable: return nil
+            return .done(.sent)
+        case .cancelled: return .done(.failed("Cancelled", fatal: false))
+        case let .failed(reason, fatal): return .done(.failed(reason, fatal: fatal))
+        case .unavailable: return .unavailable
+        case .linkLost: return .linkLost
         }
     }
 

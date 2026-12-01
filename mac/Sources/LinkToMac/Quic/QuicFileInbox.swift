@@ -93,6 +93,8 @@ final class QuicFileInbox: @unchecked Sendable {
 
     private let lock = NSLock()
     private var activeCount = 0
+    private var activeIds = Set<String>()
+    private var _claimWSPartial: (@Sendable (String) -> WSClaim)?
 
     /// - Parameters:
     ///   - directory: where the `.qpart` files live; created on first use.
@@ -122,7 +124,30 @@ final class QuicFileInbox: @unchecked Sendable {
     private func setActiveCount() {
         lock.lock()
         activeCount = active.count
+        activeIds = Set(active.keys)
         lock.unlock()
+    }
+
+    /// True while THIS id is being received over QUIC. Callable from any thread (the WebSocket inbox asks before it takes a partial over).
+    func isActive(_ id: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeIds.contains(id)
+    }
+
+    /// What this inbox asks the WebSocket inbox when an offer arrives (stage 2.7): is there a half-received WebSocket transfer of this id,
+    /// and may it be taken over? Set once by `RelayClient.connectQuicInbox`; the closure runs on this inbox's queue and may block briefly
+    /// (it hops to the main actor), which is fine because nothing on the main actor waits for this queue.
+    func setWSPartialClaim(_ claim: (@Sendable (String) -> WSClaim)?) {
+        lock.lock()
+        _claimWSPartial = claim
+        lock.unlock()
+    }
+
+    private var claimWSPartial: (@Sendable (String) -> WSClaim)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _claimWSPartial
     }
 
     // MARK: offer
@@ -143,6 +168,17 @@ final class QuicFileInbox: @unchecked Sendable {
             return .refused(.write)
         }
 
+        // Stage 2.7: a half-received WebSocket transfer of this id is taken over (its file becomes the `.qpart`, cut at the last whole chunk);
+        // one that is still being written right now is not ours to take, so the phone is told `busy` and retries.
+        if let claim = claimWSPartial {
+            switch claim(header.id) {
+            case .none: break
+            case .busy: return .refused(.busy)
+            case let .released(url, chunks):
+                if fm.fileExists(atPath: file.path) { try? fm.removeItem(at: url) }   // a `.qpart` already exists: it is the better partial
+                else if !adopt(url, as: file, chunks: chunks) { return .refused(.write) }
+            }
+        }
         let existing = (try? fm.attributesOfItem(atPath: file.path))?[.size] as? NSNumber
         let partialVolume = probe.volume(at: directory) ?? .init(id: "unknown", free: .max)
         // A volume that cannot be read is assumed to be the same one and to have room: the move itself then reports a real problem.
@@ -174,6 +210,22 @@ final class QuicFileInbox: @unchecked Sendable {
             return .accepted(have: have, ticket: ticket)
         } catch {
             return .refused(.write)
+        }
+    }
+
+    /// Makes a WebSocket partial the `.qpart` of the same id (a rename, a copy when the folders are on different volumes) and cuts it at the
+    /// last whole chunk the WebSocket path had in a row (`CrossResume.bytes`): whatever lies beyond may have gaps. False when it cannot be done.
+    private func adopt(_ url: URL, as file: URL, chunks: Int) -> Bool {
+        let fm = FileManager.default
+        do {
+            try fm.moveItem(at: url, to: file)
+            let handle = try FileHandle(forUpdating: file)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: UInt64(CrossResume.bytes(fromChunks: chunks)))
+            return true
+        } catch {
+            try? fm.removeItem(at: file)
+            return false
         }
     }
 
@@ -307,3 +359,31 @@ final class QuicFileInbox: @unchecked Sendable {
         }
     }
 }
+
+/// What the QUIC inbox learns when it asks the WebSocket inbox about an id (stage 2.7).
+enum WSClaim: Equatable, Sendable {
+    /// Nothing half-received over the WebSocket path for this id (or nothing to take).
+    case none
+    /// It is being written right now: not ours to take.
+    case busy
+    /// A quiet partial: this file holds `chunks` leading chunks in a row; the caller owns the file from now on.
+    case released(URL, chunks: Int)
+}
+
+/// What the WebSocket inbox asks the QUIC inbox (stage 2.7): is there a QUIC partial of this id that nobody is writing, so a WebSocket
+/// transfer may continue in it?
+protocol QuicPartialBridge: AnyObject, Sendable {
+    func idleQpart(id: String) -> (url: URL, length: Int64)?
+}
+
+extension QuicFileInbox: QuicPartialBridge {
+    /// The `<id>.qpart` of a partial that is not being received over QUIC right now, with its length; nil for an id that is not eight lower-case
+    /// hex digits (the id becomes a file name), a missing file or a running transfer.
+    func idleQpart(id: String) -> (url: URL, length: Int64)? {
+        guard QuicFileStream.isId(id), !isActive(id) else { return nil }
+        let url = directory.appendingPathComponent("\(id).qpart")
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber else { return nil }
+        return (url, size.int64Value)
+    }
+}
+

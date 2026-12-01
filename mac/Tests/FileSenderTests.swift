@@ -49,6 +49,8 @@ private func config(timeout: TimeInterval = 0.4) -> FileSender.Config {
     c.chunkBytes = 4
     c.ackTimeout = timeout
     c.relayChunkInterval = 0
+    c.linkSettleTimeout = 0.3
+    c.linkSettleInterval = 0.02
     return c
 }
 
@@ -471,6 +473,80 @@ private func runRouted(_ sender: FileSender, _ items: [OutgoingItem], _ phone: F
         let result = await runRouted(sender, [item], FakePhone(.acks), choose: { _ in .quic }, quic: { _, _, _, _, isCancelled in
             sender.cancel()
             return isCancelled() ? .cancelled : .delivered
+        })
+        #expect(result.cancelled)
+        #expect(result.sent.isEmpty)
+    }
+
+    // MARK: a stream that breaks part way (stage 2.7)
+
+    @Test func aStreamThatBreaksMidFileContinuesOverTheWebSocketPathWhenTheLinkIsOnTheRelayNow() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let item = try makeFile(10, in: dir)
+        let phone = FakePhone(.acks)
+        let asked = LockedCounter(), tried = LockedCounter()
+        let result = await runRouted(FileSender(config: config()), [item], phone,
+                                     choose: { _ in asked.next() == 0 ? .quic : .ws },       // LAN when the file starts, the relay a moment after the break
+                                     quic: { _, _, _, _, _ in _ = tried.next(); return .linkLost })
+        #expect(result.sent == ["f.bin"], "no error, no retry button: the file just arrives")
+        #expect(result.failures.isEmpty)
+        #expect(tried.next() == 1, "QUIC was tried once, not again")
+        #expect(phone.frames.count == 3, "and the file went over the WebSocket path (4 + 4 + 2 bytes)")
+    }
+
+    @Test func theWebSocketPathContinuesFromWhatThePhoneAlreadyHas() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let item = try makeFile(10, in: dir)            // chunks 0, 1, 2
+        let phone = FakePhone(.acksWithHave(2))         // the QUIC partial covers the first two chunks
+        let asked = LockedCounter()
+        let result = await runRouted(FileSender(config: config()), [item], phone,
+                                     choose: { _ in asked.next() == 0 ? .quic : .ws }, quic: { _, _, _, _, _ in .linkLost })
+        #expect(result.sent == ["f.bin"])
+        #expect(phone.frames.map(\.seq).last == 2, "the last chunk always goes: it is what completes the file")
+        #expect(phone.frames.map(\.seq).filter { $0 >= 2 }.count >= 1)
+    }
+
+    @Test func stillLookingLikeTheLanAfterTheBreakQuicIsTriedOnceMoreAndThatCanDeliver() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let item = try makeFile(10, in: dir)
+        let phone = FakePhone(.acks)
+        let tried = LockedCounter()
+        let result = await runRouted(FileSender(config: config()), [item], phone, choose: { _ in .quic },
+                                     quic: { _, _, _, _, _ in tried.next() == 0 ? .linkLost : .delivered })
+        #expect(result.sent == ["f.bin"])
+        #expect(tried.next() == 2)
+        #expect(phone.frames.isEmpty)
+    }
+
+    @Test func aSecondBreakEndsTheBatchAsALostConnectionNotAHang() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let a = try makeFile(10, name: "a.bin", in: dir), b = try makeFile(10, name: "b.bin", in: dir)
+        let tried = LockedCounter()
+        let result = await runRouted(FileSender(config: config()), [a, b], FakePhone(.acks), choose: { _ in .quic },
+                                     quic: { _, _, _, _, _ in _ = tried.next(); return .linkLost })
+        #expect(result.sent.isEmpty)
+        #expect(result.failures.first?.reason == "Lost the connection to your phone")
+        #expect(result.notSent == 1, "fatal: the second file would only wait out the same failure")
+        #expect(tried.next() == 2, "one attempt and one more, no endless loop")
+    }
+
+    @Test func aBigFileThatCannotFollowToTheRelayIsASentenceNotAWebSocketAttempt() async throws {
+        let big = OutgoingItem(url: URL(fileURLWithPath: "/nonexistent/big.bin"), name: "big.bin", dir: nil, size: FileFrame.maxTransferBytes + 1)
+        let phone = FakePhone(.acks)
+        let asked = LockedCounter()
+        let result = await runRouted(FileSender(config: config()), [big], phone,
+                                     choose: { _ in asked.next() == 0 ? .quic : .waitForLan }, quic: { _, _, _, _, _ in .linkLost })
+        #expect(result.failures.first?.reason.contains("away from home") == true)
+        #expect(phone.frames.isEmpty)
+    }
+
+    @Test func aCancelWhileWaitingForTheLinkToSettleEndsTheFileAsCancelled() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let item = try makeFile(10, in: dir)
+        let sender = FileSender(config: config())
+        let result = await runRouted(sender, [item], FakePhone(.acks), choose: { _ in .quic }, quic: { _, _, _, _, _ in
+            sender.cancel()
+            return .linkLost
         })
         #expect(result.cancelled)
         #expect(result.sent.isEmpty)

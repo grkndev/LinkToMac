@@ -110,6 +110,8 @@ targets:
       - path: Sources/LinkToMac/Quic/TokenBucket.swift
       - path: Sources/LinkToMac/Quic/QuicFileSender.swift
       - path: Sources/LinkToMac/Quic/QuicFileRoute.swift
+      # Resume across the WebSocket and QUIC paths (stage 2.7): the chunk/byte formulas. Pure Foundation.
+      - path: Sources/LinkToMac/Quic/CrossResume.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.grkn.LinkToMacTests

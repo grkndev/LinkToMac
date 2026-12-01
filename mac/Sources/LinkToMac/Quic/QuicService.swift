@@ -35,6 +35,8 @@ final class QuicService {
         self.client = client
         // A QUIC session needs the LAN-direct link: when it goes away the session ends and the listener closes (stage 1.8).
         client.onLanPeerLost = { [weak self] in self?.server?.linkLost() }
+        // One file can continue on the other path (stage 2.7): the two receivers hand a half-received file to each other.
+        client.connectQuicInbox(files)
         // At launch the inbox folder is scanned (stage 2.6): partials older than six hours are deleted, the others stay for a resume.
         files.scan { result in
             if result.removed > 0 { NSLog("[LinkToMac] quic inbox: expired partial files removed") }   // a fixed sentence: no count, no name
@@ -50,7 +52,7 @@ final class QuicService {
     /// What a file send needs: the server (made on first use) and whether the phone is on the LAN right now. Nil when there is no identity.
     private func fileEndpoint() -> (server: QuicServer, onLan: Bool)? {
         guard let client, let server = ensureServer() else { return nil }
-        return (server, client.lanPeerConnected)
+        return (server, client.lanIsActive)
     }
 
     /// A parsed `q.*` action from the phone (`RelayClient.onQuicControl`).

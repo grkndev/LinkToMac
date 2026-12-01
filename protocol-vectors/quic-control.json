@@ -1,8 +1,8 @@
 {
-  "description": "The QUIC control plane's shared vectors (plan docs/plans/2026-11-14-quic-data-plane.md). Swift (`mac/Tests/QuicControlVectorTests.swift`, `QuicCapsVectorTests.swift`) and Kotlin (`QuicControlVectorTest.kt`, `QuicCapsVectorTest.kt`) run the same cases against their own code; the Rust core checks the ALPN constant (`mobile/native-src/quic-core/tests/vectors.rs`). Sections: `constants`, `actions` (the q.* actions inside a `cmd`), `channels` (the stream type header), `stat` (the `caps` field), `handshake` (who may send what, when), `gate` (who may open a session, what the controls show), `transport` (which path a file takes: QUIC stream, the WebSocket path, wait for the LAN, or too large), `file_stream` (the bytes of the QUIC file stream).",
+  "description": "The QUIC control plane's shared vectors (plan docs/plans/2026-11-14-quic-data-plane.md). Swift (`mac/Tests/QuicControlVectorTests.swift`, `QuicCapsVectorTests.swift`) and Kotlin (`QuicControlVectorTest.kt`, `QuicCapsVectorTest.kt`) run the same cases against their own code; the Rust core checks the ALPN constant (`mobile/native-src/quic-core/tests/vectors.rs`). Sections: `constants`, `actions` (the q.* actions inside a `cmd`), `channels` (the stream type header), `stat` (the `caps` field), `handshake` (who may send what, when), `gate` (who may open a session, what the controls show), `cross_resume` (resume of one file across the two paths: stage 2.7), `transport` (which path a file takes: QUIC stream, the WebSocket path, wait for the LAN, or too large), `file_stream` (the bytes of the QUIC file stream).",
   "constants": {
     "description": "Values both sides must share byte for byte. `alpn` is the TLS ALPN protocol id of the data plane (a version change bumps the suffix); `max_action_bytes` is the largest action string (UTF-8 bytes) either side parses; `accept_timeout_ms` is how long the side that asked waits for the other side's accept (and how long the phone waits for its user). `ws_file_limit_bytes` is the largest file the WebSocket `file` path carries (1 GiB): Swift `FileFrame.maxTransferBytes` and Kotlin `FileFrame.MAX_TRANSFER_BYTES` must both equal it, and the `transport` section's thresholds are built on it. The `file_*` values are the QUIC file stream's limits (`file_header_max_bytes` the largest header message, `file_name_max_bytes` and `file_mime_max_bytes` the field limits, `file_first_byte_timeout_ms` how long a receiver waits for the first byte of a bidirectional stream before it ignores the stream, `file_size_max` the largest `size`).",
-    "values": {"alpn": "ltm/1", "max_action_bytes": 4096, "accept_timeout_ms": 60000, "ws_file_limit_bytes": 1073741824, "file_header_max_bytes": 4096, "file_name_max_bytes": 200, "file_mime_max_bytes": 255, "file_first_byte_timeout_ms": 2000, "file_size_max": 9007199254740991}
+    "values": {"alpn": "ltm/1", "max_action_bytes": 4096, "accept_timeout_ms": 60000, "ws_file_limit_bytes": 1073741824, "file_header_max_bytes": 4096, "file_name_max_bytes": 200, "file_mime_max_bytes": 255, "file_first_byte_timeout_ms": 2000, "file_size_max": 9007199254740991, "ws_chunk_bytes": 655360, "quic_block_bytes": 1048576}
   },
   "actions": {
     "description": "The q.* actions that open and close a QUIC session, as the JSON string inside a `cmd`. `kind: parse` — `text` (a `{PAD}` marker is replaced by `pad`: `{char, to_bytes}` makes the whole text exactly that many UTF-8 bytes, `{char, count}` repeats the character) parsed with `allow_echo` (default false); `expect.result` is `action` (and `encoded`, the canonical form of the parsed action: keys in alphabetical order, no whitespace, session id lower case), `unknown` (a JSON object whose `a` is missing or not one of the five: ignored quietly) or `invalid` with a short `code`. `kind: encode` — an action object and the exact canonical string it must encode to; every encoded string must also parse back to itself.",
@@ -477,6 +477,34 @@
       {"name": "finish_too_short", "kind": "finish_verdict", "expected": 600, "received": 599, "expect": "size"},
       {"name": "finish_too_long", "kind": "finish_verdict", "expected": 600, "received": 601, "expect": "size"},
       {"name": "finish_nothing_when_something_was_expected", "kind": "finish_verdict", "expected": 600, "received": 0, "expect": "size"}
+    ]
+  },
+  "cross_resume": {
+    "description": "Resume across the two paths (plan stage 2.7, Faz 2). The WebSocket path counts chunks of `constants.ws_chunk_bytes` (640 KiB); the QUIC path counts bytes and rounds a partial's length DOWN to `constants.quic_block_bytes` (1 MiB) because the last block may be torn. `quic_to_ws`: a partial of `length` bytes written over QUIC is continued over the WebSocket path: `expect_quic_have` = floor(length / 1 MiB) * 1 MiB, then `expect_ws_chunks` = floor(that / 640 KiB) leading chunks count as already stored. `ws_to_quic`: a WebSocket partial with `chunks` leading chunks is continued over QUIC: it covers `expect_bytes` = chunks * 640 KiB bytes and the QUIC receiver then answers `expect_quic_have` = floor(expect_bytes / 1 MiB) * 1 MiB. Generated from an independent oracle (plain integer arithmetic), not from either implementation. Swift `CrossResume` and Kotlin `CrossResume` both run this section.",
+    "cases": [
+      {"name": "quic length 0", "kind": "quic_to_ws", "length": 0, "expect_quic_have": 0, "expect_ws_chunks": 0},
+      {"name": "quic length 1", "kind": "quic_to_ws", "length": 1, "expect_quic_have": 0, "expect_ws_chunks": 0},
+      {"name": "quic length 655359", "kind": "quic_to_ws", "length": 655359, "expect_quic_have": 0, "expect_ws_chunks": 0},
+      {"name": "quic length 655360", "kind": "quic_to_ws", "length": 655360, "expect_quic_have": 0, "expect_ws_chunks": 0},
+      {"name": "quic length 655361", "kind": "quic_to_ws", "length": 655361, "expect_quic_have": 0, "expect_ws_chunks": 0},
+      {"name": "quic length 1048575", "kind": "quic_to_ws", "length": 1048575, "expect_quic_have": 0, "expect_ws_chunks": 0},
+      {"name": "quic length 1048576", "kind": "quic_to_ws", "length": 1048576, "expect_quic_have": 1048576, "expect_ws_chunks": 1},
+      {"name": "quic length 1048577", "kind": "quic_to_ws", "length": 1048577, "expect_quic_have": 1048576, "expect_ws_chunks": 1},
+      {"name": "quic length 2097151", "kind": "quic_to_ws", "length": 2097151, "expect_quic_have": 1048576, "expect_ws_chunks": 1},
+      {"name": "quic length 2097152", "kind": "quic_to_ws", "length": 2097152, "expect_quic_have": 2097152, "expect_ws_chunks": 3},
+      {"name": "quic length 2752512", "kind": "quic_to_ws", "length": 2752512, "expect_quic_have": 2097152, "expect_ws_chunks": 3},
+      {"name": "quic length 1073741823", "kind": "quic_to_ws", "length": 1073741823, "expect_quic_have": 1072693248, "expect_ws_chunks": 1636},
+      {"name": "quic length 1073741824", "kind": "quic_to_ws", "length": 1073741824, "expect_quic_have": 1073741824, "expect_ws_chunks": 1638},
+      {"name": "ws chunks 0", "kind": "ws_to_quic", "chunks": 0, "expect_bytes": 0, "expect_quic_have": 0},
+      {"name": "ws chunks 1", "kind": "ws_to_quic", "chunks": 1, "expect_bytes": 655360, "expect_quic_have": 0},
+      {"name": "ws chunks 2", "kind": "ws_to_quic", "chunks": 2, "expect_bytes": 1310720, "expect_quic_have": 1048576},
+      {"name": "ws chunks 3", "kind": "ws_to_quic", "chunks": 3, "expect_bytes": 1966080, "expect_quic_have": 1048576},
+      {"name": "ws chunks 4", "kind": "ws_to_quic", "chunks": 4, "expect_bytes": 2621440, "expect_quic_have": 2097152},
+      {"name": "ws chunks 10", "kind": "ws_to_quic", "chunks": 10, "expect_bytes": 6553600, "expect_quic_have": 6291456},
+      {"name": "ws chunks 1637", "kind": "ws_to_quic", "chunks": 1637, "expect_bytes": 1072824320, "expect_quic_have": 1072693248},
+      {"name": "ws chunks 1638", "kind": "ws_to_quic", "chunks": 1638, "expect_bytes": 1073479680, "expect_quic_have": 1072693248},
+      {"name": "ws chunks 1639", "kind": "ws_to_quic", "chunks": 1639, "expect_bytes": 1074135040, "expect_quic_have": 1073741824},
+      {"name": "ws chunks 1640", "kind": "ws_to_quic", "chunks": 1640, "expect_bytes": 1074790400, "expect_quic_have": 1074790400}
     ]
   }
 }
