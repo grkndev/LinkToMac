@@ -103,16 +103,6 @@ import Testing
         }
     }
 
-    /// Until the QUIC file stream exists (stage 2.5) a `.quic` verdict cannot be acted on: the call sites use `effective`, which keeps the
-    /// WebSocket path, so nothing a user sees changes in stage 2.1.
-    @Test func whileQuicFilesAreNotServedQuicEffectivelyMeansTheWebSocketPath() {
-        #expect(FileTransportChoice.quicFilesServed == false)
-        #expect(FileTransportChoice.quic.effective == .ws)
-        #expect(FileTransportChoice.ws.effective == .ws)
-        #expect(FileTransportChoice.waitForLan.effective == .waitForLan)
-        #expect(FileTransportChoice.tooLarge.effective == .tooLarge)
-    }
-
     @Test func theLogWordsAreFixedSentencesWithNothingAboutTheFile() {
         #expect(FileTransportChoice.quic.logWord == "quic")
         #expect(FileTransportChoice.ws.logWord == "ws")

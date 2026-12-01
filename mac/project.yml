@@ -106,6 +106,10 @@ targets:
       # The Mac's side of receiving a file over QUIC (stage 2.4, Faz 2): the pure rules and the disk half (.qpart, resume, move).
       - path: Sources/LinkToMac/Quic/QuicFileReceiver.swift
       - path: Sources/LinkToMac/Quic/QuicFileInbox.swift
+      # Sending a file over QUIC (stage 2.5, Faz 2): the byte-rate bucket and the per-file send rules. Pure Foundation.
+      - path: Sources/LinkToMac/Quic/TokenBucket.swift
+      - path: Sources/LinkToMac/Quic/QuicFileSender.swift
+      - path: Sources/LinkToMac/Quic/QuicFileRoute.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.grkn.LinkToMacTests

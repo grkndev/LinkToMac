@@ -22,12 +22,12 @@ final class QuicService {
     @ObservationIgnored private var reachedConnected = false
     #endif
 
-    /// Kinds this Mac serves. Stage 1.6: only the debug `echo`; the file, screen and camera stages add theirs.
+    /// Kinds this Mac serves: `file` in every build (stage 2.5); the debug `echo` in debug builds; screen and camera add theirs later.
     private static var supportedKinds: Set<QuicKind> {
         #if DEBUG
-        return [.echo]
+        return [.file, .echo]
         #else
-        return []
+        return [.file]
         #endif
     }
 
@@ -37,6 +37,18 @@ final class QuicService {
         client.onLanPeerLost = { [weak self] in self?.server?.linkLost() }
         // Half-received files older than six hours are not worth resuming: delete them at launch (stage 2.6 settles the rest).
         files.purge()
+        // Files this Mac sends to the phone go through QUIC when the rule says so (stage 2.5): the blocking send runs on the file sender's queue.
+        client.quicFileRoute = { [weak self] item, id, mime, progress, isCancelled in
+            let endpoint = DispatchQueue.main.sync { MainActor.assumeIsolated { self?.fileEndpoint() } }
+            guard let endpoint else { return .unavailable }
+            return QuicFileRoute.send(server: endpoint.server, onLan: endpoint.onLan, item: item, id: id, mime: mime, progress: progress, isCancelled: isCancelled)
+        }
+    }
+
+    /// What a file send needs: the server (made on first use) and whether the phone is on the LAN right now. Nil when there is no identity.
+    private func fileEndpoint() -> (server: QuicServer, onLan: Bool)? {
+        guard let client, let server = ensureServer() else { return nil }
+        return (server, client.lanPeerConnected)
     }
 
     /// A parsed `q.*` action from the phone (`RelayClient.onQuicControl`).

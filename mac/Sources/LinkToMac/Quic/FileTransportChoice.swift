@@ -24,9 +24,6 @@ enum FileTransportChoice: Equatable, Sendable {
         case relay
     }
 
-    /// Flipped to `true` in stage 2.5, when a QUIC file stream exists. Until then `.quic` cannot be acted on and [effective] keeps the WebSocket path.
-    static let quicFilesServed = false
-
     /// `size` nil (or negative) = not known. The limit is the WebSocket path's own constant, so there is no second "1 GiB" to drift.
     static func choose(link: Link, peerCaps: Set<String>, size: Int64?, isClipboardImage: Bool) -> FileTransportChoice {
         if isClipboardImage { return .ws }
@@ -35,11 +32,6 @@ enum FileTransportChoice: Equatable, Sendable {
         guard let size, size >= 0 else { return .ws }
         if size <= Int64(FileFrame.maxTransferBytes) { return .ws }
         return (link == .relay && peerQuic) ? .waitForLan : .tooLarge
-    }
-
-    /// What the call sites act on while QUIC files are not served yet: a `.quic` verdict still goes over the WebSocket path.
-    var effective: FileTransportChoice {
-        (self == .quic && !Self.quicFilesServed) ? .ws : self
     }
 
     /// A fixed word for the log (nothing about the file or the peer).

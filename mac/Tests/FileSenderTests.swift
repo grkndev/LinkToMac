@@ -350,3 +350,143 @@ final class Locked<T>: @unchecked Sendable {
         #expect(p.label == "x (0%)")
     }
 }
+
+// MARK: - the QUIC route (stage 2.5)
+
+private final class RouteLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _calls: [(name: String, id: String)] = []
+    private var _progress: [BatchProgress] = []
+    var calls: [(name: String, id: String)] { lock.lock(); defer { lock.unlock() }; return _calls }
+    var progress: [BatchProgress] { lock.lock(); defer { lock.unlock() }; return _progress }
+    func add(call: (String, String)) { lock.lock(); _calls.append(call); lock.unlock() }
+    func add(progress p: BatchProgress) { lock.lock(); _progress.append(p); lock.unlock() }
+}
+
+private func runRouted(_ sender: FileSender, _ items: [OutgoingItem], _ phone: FakePhone, log: RouteLog = RouteLog(),
+                       choose: @escaping @Sendable (Int) -> FileTransportChoice,
+                       quic: @escaping QuicRoute) async -> BatchResult {
+    phone.sender = sender
+    return await withCheckedContinuation { cont in
+        sender.send(items: items, transport: phone.transport, choose: choose, quic: quic,
+                    progress: { log.add(progress: $0) }, done: { cont.resume(returning: $0) })
+    }
+}
+
+@Suite struct FileSenderQuicRouteTests {
+    @Test func aFileTheRuleSendsOverQuicNeverTouchesTheWebSocketPath() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let item = try makeFile(10, in: dir)
+        let phone = FakePhone(.acks)
+        let log = RouteLog()
+        let result = await runRouted(FileSender(config: config()), [item], phone, log: log, choose: { _ in .quic }, quic: { item, id, _, progress, _ in
+            log.add(call: (item.name, id))
+            progress(Int64(item.size))
+            return .delivered
+        })
+        #expect(result.sent == ["f.bin"])
+        #expect(phone.frames.isEmpty, "no chunk went over the WebSocket")
+        #expect(log.calls.count == 1)
+        #expect(log.calls[0].id == FileSender.transferID(for: item), "the same deterministic id as the WebSocket path, which is what makes a resume possible")
+    }
+
+    @Test func theBarNeverReadsFullBeforeThePhonesReceipt() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let item = try makeFile(10, in: dir)
+        let log = RouteLog()
+        _ = await runRouted(FileSender(config: config()), [item], FakePhone(.acks), log: log, choose: { _ in .quic }, quic: { item, _, _, progress, _ in
+            progress(Int64(item.size))        // every byte handed to the stack
+            progress(Int64(item.size) + 99)   // and then some nonsense
+            return .delivered
+        })
+        let beforeTheEnd = log.progress.dropLast()   // the last report is the receipt
+        #expect(beforeTheEnd.allSatisfy { $0.currentDone < item.size }, "taken by the stack is not delivered")
+        #expect(log.progress.last?.currentDone == item.size)
+    }
+
+    @Test func withoutASessionASmallFileStillGoesTheWebSocketWay() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let item = try makeFile(10, in: dir)
+        let phone = FakePhone(.acks)
+        let result = await runRouted(FileSender(config: config()), [item], phone, choose: { _ in .quic }, quic: { _, _, _, _, _ in .unavailable })
+        #expect(result.sent == ["f.bin"])
+        #expect(phone.frames.count == 3, "4 + 4 + 2 bytes went as chunks")
+    }
+
+    @Test func withoutASessionAFileTooBigForTheWebSocketSaysItNeedsTheLan() async throws {
+        let big = OutgoingItem(url: URL(fileURLWithPath: "/nonexistent/big.bin"), name: "big.bin", dir: nil, size: FileFrame.maxTransferBytes + 1)
+        let phone = FakePhone(.acks)
+        let result = await runRouted(FileSender(config: config()), [big], phone, choose: { _ in .quic }, quic: { _, _, _, _, _ in .unavailable })
+        #expect(result.sent.isEmpty)
+        #expect(result.failures.first?.reason.contains("same Wi-Fi") == true)
+        #expect(phone.frames.isEmpty)
+    }
+
+    @Test func waitForLanAndTooLargeAreSentencesNotAttempts() async throws {
+        let big = OutgoingItem(url: URL(fileURLWithPath: "/nonexistent/big.bin"), name: "big.bin", dir: nil, size: FileFrame.maxTransferBytes + 1)
+        for verdict in [FileTransportChoice.waitForLan, .tooLarge] {
+            let log = RouteLog()
+            let result = await runRouted(FileSender(config: config()), [big], FakePhone(.acks), log: log, choose: { _ in verdict }, quic: { _, _, _, _, _ in
+                log.add(call: ("x", "x")); return .delivered
+            })
+            #expect(result.failures.count == 1)
+            #expect(log.calls.isEmpty, "the QUIC route is not even tried")
+        }
+    }
+
+    @Test func aFailureThatIsNotFatalLetsTheNextFileGo() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let a = try makeFile(10, name: "a.bin", in: dir), b = try makeFile(10, name: "b.bin", in: dir)
+        let result = await runRouted(FileSender(config: config()), [a, b], FakePhone(.acks), choose: { _ in .quic }, quic: { item, _, _, _, _ in
+            item.name == "a.bin" ? .failed("a.bin: your phone is out of space", fatal: false) : .delivered
+        })
+        #expect(result.sent == ["b.bin"])
+        #expect(result.failures.map(\.name) == ["a.bin"])
+    }
+
+    @Test func aFatalFailureStopsTheBatch() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let a = try makeFile(10, name: "a.bin", in: dir), b = try makeFile(10, name: "b.bin", in: dir)
+        let result = await runRouted(FileSender(config: config()), [a, b], FakePhone(.acks), choose: { _ in .quic }, quic: { _, _, _, _, _ in
+            .failed("Lost the connection to your phone", fatal: true)
+        })
+        #expect(result.sent.isEmpty)
+        #expect(result.notSent == 1, "the second file was never tried")
+    }
+
+    @Test func theRuleIsAskedAgainForEveryFileSoALinkChangeBetweenFilesIsHonoured() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let a = try makeFile(10, name: "a.bin", in: dir), b = try makeFile(10, name: "b.bin", in: dir)
+        let asked = LockedCounter()
+        let phone = FakePhone(.acks)
+        let result = await runRouted(FileSender(config: config()), [a, b], phone, choose: { _ in asked.next() == 0 ? .quic : .ws }, quic: { _, _, _, _, _ in .delivered })
+        #expect(result.sent == ["a.bin", "b.bin"])
+        #expect(phone.frames.allSatisfy { $0.name == "b.bin" } && !phone.frames.isEmpty, "the second file took the WebSocket path")
+    }
+
+    @Test func aCancelIsSeenByTheRouteThroughItsFlagAndEndsTheFileAsCancelled() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let item = try makeFile(10, in: dir)
+        let sender = FileSender(config: config())
+        let result = await runRouted(sender, [item], FakePhone(.acks), choose: { _ in .quic }, quic: { _, _, _, _, isCancelled in
+            sender.cancel()
+            return isCancelled() ? .cancelled : .delivered
+        })
+        #expect(result.cancelled)
+        #expect(result.sent.isEmpty)
+    }
+
+    @Test func aFileOverTheLimitOnTheWebSocketPathIsRefusedBeforeAnythingIsSent() async throws {
+        let big = OutgoingItem(url: URL(fileURLWithPath: "/nonexistent/big.bin"), name: "big.bin", dir: nil, size: FileFrame.maxTransferBytes + 1)
+        let phone = FakePhone(.acks)
+        let result = await run(FileSender(config: config()), [big], phone)
+        #expect(result.failures.first?.reason.contains("too large") == true)
+        #expect(phone.frames.isEmpty)
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var n = 0
+    func next() -> Int { lock.lock(); defer { lock.unlock() }; defer { n += 1 }; return n }
+}

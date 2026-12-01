@@ -125,6 +125,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         // Debug builds only: `open -a <Debug app> linktomac://quic-test` starts the same test session as Settings ▸ General ▸ Developer.
         if urls.contains(where: { $0.scheme == "linktomac" && $0.host == "quic-test" }) { quic.startTestSession() }
+        // Debug builds only (stage 2.5): `linktomac://send-test?size=<bytes>&name=<file name>` sends a pattern file to the phone through the REAL
+        // sender (`sendFilesToPhone`, the one a drop uses). The file is kept between calls with a fixed mtime, so asking again for the same name
+        // and size is the same transfer id (a resume). `mobile/scripts/quic-device-test.sh send2phone` drives it.
+        for url in urls where url.scheme == "linktomac" && url.host == "send-test" {
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            guard let size = items.first(where: { $0.name == "size" })?.value.flatMap(Int.init), size > 0,
+                  let name = items.first(where: { $0.name == "name" })?.value, !name.isEmpty, !name.contains("/")
+            else { NSLog("[QuicSendTest] bad send-test URL"); continue }
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LinkToMacDebugSend", isDirectory: true)
+            let file = folder.appendingPathComponent(name)
+            let existing = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int) ?? nil
+            if existing != size {
+                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                FileManager.default.createFile(atPath: file.path, contents: nil)
+                if let out = try? FileHandle(forWritingTo: file) {
+                    let period = (0..<251).map { UInt8(($0 * 31 + 7) % 251) }
+                    var block = Data(); for _ in 0..<4400 { block.append(contentsOf: period) }   // 1 103 400 bytes: any offset's pattern
+                    var written = 0
+                    while written < size {
+                        let n = min(1_048_576, size - written), start = written % 251
+                        out.write(block.subdata(in: start..<(start + n)))
+                        written += n
+                    }
+                    try? out.close()
+                }
+                try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: file.path)
+            }
+            NSLog("[QuicSendTest] sending a test file")
+            client.sendFilesToPhone([file])
+        }
         #endif
         var files: [URL] = []
         for url in urls where url.scheme == "linktomac" && url.host == "send" {

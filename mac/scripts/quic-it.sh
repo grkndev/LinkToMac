@@ -17,7 +17,7 @@ echo "== running the integration tests"
 cd "$repo/mac"
 xcodegen generate >/dev/null
 xcodebuild -project LinkToMac.xcodeproj -scheme LinkToMac -destination 'platform=macOS' \
-  -only-testing:LinkToMacTests/QuicListenerIntegrationTests -only-testing:LinkToMacTests/QuicProductionClientIntegrationTests -only-testing:LinkToMacTests/QuicFileReceiveIntegrationTests test 2>&1 | grep -E "error:|✘|✔|Test run with|TEST (FAILED|SUCCEEDED)" || true
+  -only-testing:LinkToMacTests/QuicListenerIntegrationTests -only-testing:LinkToMacTests/QuicProductionClientIntegrationTests -only-testing:LinkToMacTests/QuicFileReceiveIntegrationTests -only-testing:LinkToMacTests/QuicFileSendIntegrationTests test 2>&1 | grep -E "error:|✘|✔|Test run with|TEST (FAILED|SUCCEEDED)" || true
 
 if [[ "${1:-}" == "--release" ]]; then
   echo "== Release build: the debug-only echo code must not be in the binary"
@@ -29,10 +29,14 @@ if [[ "${1:-}" == "--release" ]]; then
   xcodebuild -project LinkToMac.xcodeproj -scheme LinkToMac -configuration Debug -derivedDataPath "$dbg" build >/dev/null
   debug_bin="$(find "$dbg" -path '*MacOS/LinkToMac*' -type f \( -name 'LinkToMac' -o -name 'LinkToMac.debug.dylib' \))"
   found=0
-  for f in $debug_bin; do if strings "$f" | grep -q "debug echo kind is enabled"; then found=1; fi; done
+  # `strings | grep -q` under pipefail is racy (grep exits at the first match, strings dies of SIGPIPE, the pipeline "fails"): count instead.
+  for f in $debug_bin; do if [[ "$(strings "$f" | grep -c "debug echo kind is enabled" || true)" -gt 0 ]]; then found=1; fi; done
   rm -rf "$dbg"
   if [[ $found -ne 1 ]]; then echo "FAIL: the marker is not in the Debug build, so this check cannot tell anything"; rm -rf "$out"; exit 1; fi
-  if strings "$app" | grep -q "debug echo kind is enabled"; then echo "FAIL: the echo code is in the Release binary"; rm -rf "$out"; exit 1; fi
-  echo "ok: the debug echo is in Debug and not in Release"
+  # The same marker, plus the other Debug-only strings of the file sender's test hooks (stage 2.5): none may be in a Release binary.
+  for marker in "debug echo kind is enabled" "PUSHED" "send-test" "QuicSendTest"; do
+    if [[ "$(strings "$app" | grep -c "$marker" || true)" -gt 0 ]]; then echo "FAIL: the debug-only string '$marker' is in the Release binary"; rm -rf "$out"; exit 1; fi
+  done
+  echo "ok: the debug echo and the debug send hooks are in Debug and not in Release"
   rm -rf "$out"
 fi

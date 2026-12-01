@@ -71,6 +71,22 @@ struct OutgoingItem: Equatable, Sendable {
     var mtime: Int = 0
 }
 
+/// How one file's QUIC attempt ended (stage 2.5), as `FileSender` needs it.
+enum QuicRouteResult: Equatable, Sendable {
+    case delivered
+    case cancelled
+    /// The attempt failed with a sentence for the user; `fatal` = the link or the phone is gone, so the rest of the batch would only repeat it.
+    case failed(String, fatal: Bool)
+    /// No session could be had and nothing was sent: the file may still go the WebSocket way if that way can carry it.
+    case unavailable
+}
+
+/// Sends one file over a QUIC stream and returns when the phone said it is in its final place (or it could not). BLOCKS the caller (the
+/// sender's own queue). `progress` gets the bytes taken so far; `isCancelled` is polled while waiting.
+typealias QuicRoute = @Sendable (_ item: OutgoingItem, _ id: String, _ mime: String,
+                                 _ progress: @escaping @Sendable (Int64) -> Void,
+                                 _ isCancelled: @escaping @Sendable () -> Bool) -> QuicRouteResult
+
 /// Turns what the user dropped (files and/or folders) into a flat, ordered list of files.
 enum FileBatchPlanner {
     /// A dropped folder is walked, and a runaway one (a home directory, `node_modules`) must not
@@ -159,11 +175,8 @@ enum FileBatchPlanner {
             plan.problems.append("\(name) is empty")
             return
         }
-        guard size <= FileFrame.maxTransferBytes else {
-            let limit = ByteCountFormatter.string(fromByteCount: Int64(FileFrame.maxTransferBytes), countStyle: .binary)
-            plan.problems.append("\(name) is larger than \(limit)")
-            return
-        }
+        // No size cap here (stage 2.5): a QUIC stream carries any size. Whether a file can go, and how, is decided per file at send time
+        // (`FileTransportChoice`), because it depends on the link at that moment.
         // The modification time is part of the transfer's identity (`FileSender.transferID`): it is
         // what keeps a different file of the same name and size from being mistaken for a half-sent
         // one and spliced onto the receiver's partial. It was never filled in, so the id was really
@@ -335,12 +348,18 @@ final class FileSender: @unchecked Sendable {
         var lastReportedIndex = 0
         var lastReportedBytes = 0
         let transport: Transport
+        /// Which path a file of a given size takes right now (asked per file: the link can change between files). Nil = always the WebSocket path.
+        let choose: (@Sendable (Int) -> FileTransportChoice)?
+        let quic: QuicRoute?
         let progress: @Sendable (BatchProgress) -> Void
         let done: @Sendable (BatchResult) -> Void
 
         init(items: [OutgoingItem], transport: @escaping Transport,
+             choose: (@Sendable (Int) -> FileTransportChoice)?, quic: QuicRoute?,
              progress: @escaping @Sendable (BatchProgress) -> Void,
              done: @escaping @Sendable (BatchResult) -> Void) {
+            self.choose = choose
+            self.quic = quic
             self.items = items
             self.totalBytes = items.reduce(0) { $0 + $1.size }
             self.transport = transport
@@ -373,6 +392,8 @@ final class FileSender: @unchecked Sendable {
     func send(
         items: [OutgoingItem],
         transport: @escaping Transport,
+        choose: (@Sendable (Int) -> FileTransportChoice)? = nil,
+        quic: QuicRoute? = nil,
         progress: @escaping @Sendable (BatchProgress) -> Void,
         done: @escaping @Sendable (BatchResult) -> Void
     ) {
@@ -384,7 +405,7 @@ final class FileSender: @unchecked Sendable {
             lock.unlock()
             return
         }
-        let batch = Batch(items: items, transport: transport, progress: progress, done: done)
+        let batch = Batch(items: items, transport: transport, choose: choose, quic: quic, progress: progress, done: done)
         active = batch
         lock.unlock()
         queue.async { [self] in run(batch) }
@@ -491,6 +512,26 @@ final class FileSender: @unchecked Sendable {
     }
 
     private func sendOne(_ item: OutgoingItem, index: Int, batch: Batch) -> ItemOutcome {
+        // Which path this file takes (stage 2.5; the rule is `FileTransportChoice`, asked now because the link can change between files).
+        if let choose = batch.choose {
+            switch choose(item.size) {
+            case .quic:
+                if let quic = batch.quic {
+                    switch sendOverQuic(item, index: index, batch: batch, quic: quic) {
+                    case let .some(outcome): return outcome
+                    case .none: break   // no session could be had: the WebSocket path may still carry it
+                    }
+                }
+                if item.size > FileFrame.maxTransferBytes { return .failed("\(item.name) needs your phone on the same Wi-Fi", fatal: false) }
+            case .waitForLan:
+                return .failed("\(item.name) is too large to send away from home: join your phone's Wi-Fi", fatal: false)
+            case .tooLarge:
+                return .failed("\(item.name) is too large", fatal: false)
+            case .ws:
+                break
+            }
+        }
+        if item.size > FileFrame.maxTransferBytes { return .failed("\(item.name) is too large", fatal: false) }
         guard let handle = try? FileHandle(forReadingFrom: item.url) else {
             return .failed("Couldn't open \(item.name)", fatal: false)
         }
@@ -556,6 +597,31 @@ final class FileSender: @unchecked Sendable {
             return .sent
         case .timeout: return .failed("Your phone stopped responding", fatal: true)
         case let .failed(reason): return .failed(reason, fatal: reason != "Cancelled" && Self.isLinkFailure(reason))
+        }
+    }
+
+    /// One file over QUIC. Nil = no session could be had and nothing was sent.
+    private func sendOverQuic(_ item: OutgoingItem, index: Int, batch: Batch, quic: QuicRoute) -> ItemOutcome? {
+        let id = Self.transferID(for: item)
+        report(batch, item, index: index, sent: 0)
+        let result = quic(
+            item, id, Self.mimeType(for: item.url),
+            { [self] bytes in
+                // What the stack has taken is not what the phone has stored: the bar never reads 100% before the phone's receipt.
+                report(batch, item, index: index, sent: Int(max(0, min(bytes, Int64(item.size) - 1))))
+            },
+            { [self] in
+                lock.lock(); defer { lock.unlock() }
+                return batch.cancelled
+            }
+        )
+        switch result {
+        case .delivered:
+            report(batch, item, index: index, sent: item.size)
+            return .sent
+        case .cancelled: return .failed("Cancelled", fatal: false)
+        case let .failed(reason, fatal): return .failed(reason, fatal: fatal)
+        case .unavailable: return nil
         }
     }
 

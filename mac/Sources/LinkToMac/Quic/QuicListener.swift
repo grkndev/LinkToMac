@@ -193,114 +193,66 @@ final class QuicListener: @unchecked Sendable {
         peer.group.cancel()
     }
 
+    // MARK: sending files (stage 2.5)
+
+    /// A new bidirectional stream to the phone on the session's (authenticated) connection, or nil when there is none. The stream is cancelled
+    /// together with the connection (`release`); a finished or cancelled one forgets itself.
+    func openFileStream() -> QuicFileStreamIO? {
+        guard let peer = peers.values.first(where: { $0.authenticated && !$0.gone }), let stream = NWConnection(from: peer.group) else { return nil }
+        let key = ObjectIdentifier(stream)
+        peer.openStreams[key] = stream
+        stream.stateUpdateHandler = { [weak peer] state in
+            switch state {
+            case .failed, .cancelled: peer?.openStreams[key] = nil
+            default: break
+            }
+        }
+        stream.start(queue: queue)
+        return NWFileStream(stream)
+    }
+
     #if DEBUG
     // MARK: debug file push (stage 2.3)
 
     /// The bytes the test file consists of: `(offset * 31 + 7) % 251`, which repeats every 251 bytes, so one buffer serves every offset.
     private static let pushPattern: [UInt8] = (0..<(1_048_576 + 251)).map { UInt8(($0 * 31 + 7) % 251) }
 
-    private final class PushRun: @unchecked Sendable {
-        var offset: Int64
+    private final class PatternSource: QuicFileSource, @unchecked Sendable {
+        let pattern: [UInt8]
         let size: Int64
-        var inFlight = 0
-        var queuedAll = false
-        var failed = false
-        init(offset: Int64, size: Int64) {
-            self.offset = offset
+        init(pattern: [UInt8], size: Int64) {
+            self.pattern = pattern
             self.size = size
+        }
+        func read(offset: Int64, count: Int, done: @escaping @Sendable (Data?) -> Void) {
+            let n = Int(min(Int64(count), size - offset))
+            let start = Int(offset % 251)
+            done(Data(pattern[start..<(start + n)]))
         }
     }
 
     /// DEBUG ONLY. The Mac starts a file stream toward the phone and sends a test file (`size` bytes of the pattern above), so the phone's
-    /// receiver can be tried on a real device before the real sender exists (stage 2.5). `report` gets one line: `PUSHED ok <have> <ms>` (the
-    /// phone said the file is in its final place) or `PUSHED err <code>` (the phone refused, or the stream broke: `write`).
+    /// receiver can be tried on a real device without a real file. It runs through the same sender as a real file (stage 2.5). `report` gets one
+    /// line: `PUSHED ok <have> <ms>` (the phone said the file is in its final place) or `PUSHED err <code>` (the phone refused, or the stream
+    /// broke: `write`).
     func pushTestFile(_ conn: Int, size: Int64, id: String, name: String, report: @escaping @Sendable (String) -> Void) {
-        guard let peer = peers[conn], peer.authenticated, let stream = NWConnection(from: peer.group) else { return report("PUSHED err write") }
-        peer.openStreams[ObjectIdentifier(stream)] = stream
+        guard let io = openFileStream() else { return report("PUSHED err write") }
         let startedNs = DispatchTime.now().uptimeNanoseconds
-        let reported = PushRun(offset: 0, size: 0)   // only its `failed` flag is used here: "the verdict has been given"
-        let finish: @Sendable (String) -> Void = { [weak peer] line in
-            guard !reported.failed else { return }
-            reported.failed = true
-            if let peer { peer.openStreams[ObjectIdentifier(stream)] = nil }
-            stream.cancel()
-            report(line)
-        }
-        stream.stateUpdateHandler = { state in
-            if case .failed = state { finish("PUSHED err write") }
-        }
-        stream.start(queue: queue)
         let header = QuicFileStream.Header(dir: nil, id: id, mime: "application/octet-stream", mtime: 1_700_000_000, name: name, size: size)
-        stream.send(content: Data(QuicFileStream.encodeHeader(header)), contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { _ in })
-        readMessage(stream) { [weak self] bytes in
-            guard let self else { return }
-            guard let bytes else { return finish("PUSHED err write") }
-            switch QuicFileStream.parseHave(bytes, size: size) {
-            case .refused(.known(let code)): finish("PUSHED err \(code.rawValue)")
-            case .refused(.unknown), .invalid: finish("PUSHED err write")
-            case .have(let have):
-                let run = PushRun(offset: have, size: size)
-                self.pushPump(run, stream) {
-                    self.readMessage(stream) { answer in
-                        guard let answer else { return finish("PUSHED err write") }
-                        switch QuicFileStream.parseResult(answer) {
-                        case .ok:
-                            let ms = (DispatchTime.now().uptimeNanoseconds - startedNs) / 1_000_000
-                            finish("PUSHED ok \(have) \(ms)")
-                        case .refused(.known(let code)): finish("PUSHED err \(code.rawValue)")
-                        case .refused(.unknown), .invalid: finish("PUSHED err write")
-                        }
-                    }
-                } failed: { finish("PUSHED err write") }
-            }
-        }
-    }
-
-    /// Keeps up to four 1 MiB sends in flight; the FIN goes out as its own empty final message after the last one (stage 0.6: a final
-    /// message that carries data left its tail undelivered). `allSent` runs once everything, FIN included, is queued.
-    private func pushPump(_ run: PushRun, _ stream: NWConnection, allSent: @escaping @Sendable () -> Void, failed: @escaping @Sendable () -> Void) {
-        let block: Int64 = 1_048_576
-        if run.offset >= run.size, !run.queuedAll {
-            run.queuedAll = true
-            stream.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
-            return allSent()
-        }
-        while run.inFlight < 4, !run.queuedAll, !run.failed {
-            let n = Int(min(block, run.size - run.offset))
-            let start = Int(run.offset % 251)
-            let data = Data(Self.pushPattern[start..<(start + n)])
-            run.offset += Int64(n)
-            let last = run.offset >= run.size
-            run.queuedAll = last
-            run.inFlight += 1
-            stream.send(content: data, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { [weak self] error in
-                run.inFlight -= 1
-                self?.delegate?.quicActivity()   // a long transfer is activity: the session must not look idle
-                if error != nil {
-                    run.failed = true
-                    return failed()
+        let sender = QuicFileSender(
+            io: io, source: PatternSource(pattern: Self.pushPattern, size: size), header: header, queue: queue,
+            progress: { [weak self] _ in self?.delegate?.quicActivity() },   // a long transfer is activity: the session must not look idle
+            completion: { outcome in
+                switch outcome {
+                case let .delivered(have): report("PUSHED ok \(have) \((DispatchTime.now().uptimeNanoseconds - startedNs) / 1_000_000)")
+                case let .refused(code?): report("PUSHED err \(code.rawValue)")
+                case .refused(nil), .cancelled, .broke, .sourceChanged: report("PUSHED err write")
                 }
-                if !last { self?.pushPump(run, stream, allSent: allSent, failed: failed) }
-            })
-            if last {
-                stream.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
-                allSent()
             }
-        }
+        )
+        sender.start()
     }
 
-    /// One complete `u16 BE length ‖ JSON` message from the stream, or nil when the stream ended or failed first.
-    private func readMessage(_ stream: NWConnection, _ buffer: Data = Data(), _ done: @escaping @Sendable ([UInt8]?) -> Void) {
-        stream.receive(minimumIncompleteLength: 1, maximumLength: QuicFileStream.headerMaxBytes + 2) { [weak self] data, _, isComplete, error in
-            var buffer = buffer
-            if let data { buffer.append(data) }
-            if let length = QuicFileStream.messageLength(prefix: [UInt8](buffer.prefix(2))), buffer.count >= length {
-                return done([UInt8](buffer.prefix(length)))
-            }
-            if isComplete || error != nil { return done(nil) }
-            self?.readMessage(stream, buffer, done)
-        }
-    }
     #endif
 
     func sendDatagram(_ conn: Int, _ data: Data) {
@@ -749,6 +701,13 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var lastReported: QuicSession.State = .idle
 
+    /// Callers of `ensureSession` still waiting for a session (stage 2.5); touched only on `queue`.
+    private var sessionWaiters: [Int: @Sendable (Bool) -> Void] = [:]
+    private var nextWaiter = 0
+    /// The files this Mac is sending right now (stage 2.5): a transfer is activity even while no byte moves, and the rate applies to all of them.
+    private var activeSenders: [UUID: QuicFileSender] = [:]
+    private var fileRate: Double = 0
+
     /// Told (on this server's queue) after every change of the session's state, once per change. The debug test session uses it.
     var onStateChange: (@Sendable (QuicSession.State) -> Void)?
 
@@ -807,6 +766,72 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
         queue.async { [self] in perform(session.linkLost(nowMs: now())) }
     }
 
+    /// Makes sure a session is open (stage 2.5): asks the phone for a `file` session when there is none, and answers `true` once it is open or
+    /// `false` when it cannot be made (the phone is not on the LAN, another kind of session is active, the phone refused or did not answer)
+    /// or `timeoutMs` passes. Several callers share one request. Never ends a session by itself.
+    func ensureSession(onLan: Bool, timeoutMs: Int64, completion: @escaping @Sendable (Bool) -> Void) {
+        queue.async { [self] in
+            if session.state == .connected { return completion(true) }
+            let id = nextWaiter
+            nextWaiter += 1
+            sessionWaiters[id] = completion
+            switch session.state {
+            case .requested, .accepted, .offered: break   // already on its way: wait for it
+            case .idle, .ended, .connected:
+                perform(session.request(.file, sid: UUID().uuidString.lowercased(), onLan: onLan, nowMs: now()))
+                switch session.state {
+                case .requested, .accepted, .offered, .connected: break
+                case .idle, .ended: resolveWaiters(false)   // refused at once: nothing is on its way
+                }
+            }
+            if sessionWaiters[id] != nil {
+                queue.asyncAfter(deadline: .now() + .milliseconds(Int(timeoutMs))) { [self] in
+                    sessionWaiters.removeValue(forKey: id)?(false)
+                }
+            }
+        }
+    }
+
+    private func resolveWaiters(_ result: Bool) {
+        let waiting = sessionWaiters
+        sessionWaiters.removeAll()
+        for completion in waiting.values { completion(result) }
+    }
+
+    /// Starts sending one file over the open session (stage 2.5) and returns the sender (to cancel it), or nil when there is no open session.
+    /// `progress` and `completion` run on this server's queue. Call from any thread but this server's queue.
+    func startFileSend(header: QuicFileStream.Header, source: QuicFileSource,
+                       progress: @escaping @Sendable (Int64) -> Void,
+                       completion: @escaping @Sendable (QuicFileSender.Outcome) -> Void) -> QuicFileSender? {
+        queue.sync { [self] in
+            guard session.state == .connected, let io = listener.openFileStream() else { return nil }
+            let key = UUID()
+            let sender = QuicFileSender(
+                io: io, source: source, header: header, queue: queue,
+                progress: { [weak self] done in
+                    self?.session.touch(nowMs: self?.now() ?? 0)   // moving bytes is activity: the session must not look idle
+                    progress(done)
+                },
+                completion: { [weak self] outcome in
+                    self?.activeSenders.removeValue(forKey: key)
+                    completion(outcome)
+                }
+            )
+            activeSenders[key] = sender
+            if fileRate > 0 { sender.setRate(fileRate) }
+            sender.start()
+            return sender
+        }
+    }
+
+    /// Bytes per second for every file being sent and for the next ones; 0 = unlimited. Faz 6.1's delay controller drives this.
+    func setFileRate(_ bytesPerSecond: Double) {
+        queue.async { [self] in
+            fileRate = max(0, bytesPerSecond)
+            for sender in activeSenders.values { sender.setRate(fileRate) }
+        }
+    }
+
     func state(_ completion: @escaping @Sendable (QuicSession.State) -> Void) {
         queue.async { [self] in completion(session.state) }
     }
@@ -826,6 +851,13 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
         }
         reschedule()
         let current = session.state
+        if !sessionWaiters.isEmpty {
+            switch current {
+            case .connected: resolveWaiters(true)
+            case .ended: resolveWaiters(false)
+            default: break
+            }
+        }
         if current != lastReported {
             lastReported = current
             onStateChange?(current)
@@ -842,7 +874,7 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
         fresh.setEventHandler { [weak self] in
             guard let self else { return }
             // A file being received counts as activity even while no byte moves (the last step can be a long copy to another disk).
-            if listener.hasActiveFileTransfers { session.touch(nowMs: now()) }
+            if listener.hasActiveFileTransfers || !activeSenders.isEmpty { session.touch(nowMs: now()) }
             perform(session.tick(nowMs: now()))
         }
         fresh.resume()
@@ -899,5 +931,34 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
         #if DEBUG
         if session.config.supportedKinds.contains(.echo) { listener.sendDatagram(conn, data) }
         #endif
+    }
+}
+
+/// A real stream toward the phone as the file sender uses it (stage 2.5): sends with the FIN as its own empty final message, one framed
+/// message per read. Created by `QuicListener.openFileStream`.
+private final class NWFileStream: QuicFileStreamIO, @unchecked Sendable {
+    private let stream: NWConnection
+
+    init(_ stream: NWConnection) { self.stream = stream }
+
+    func send(_ data: Data?, final: Bool, completion: @escaping @Sendable (Bool) -> Void) {
+        stream.send(content: data, contentContext: final ? .finalMessage : .defaultMessage, isComplete: final,
+                    completion: .contentProcessed { error in completion(error == nil) })
+    }
+
+    func receiveMessage(_ done: @escaping @Sendable ([UInt8]?) -> Void) { read(Data(), done) }
+
+    func cancel() { stream.cancel() }
+
+    private func read(_ buffer: Data, _ done: @escaping @Sendable ([UInt8]?) -> Void) {
+        stream.receive(minimumIncompleteLength: 1, maximumLength: QuicFileStream.headerMaxBytes + 2) { [weak self] data, _, isComplete, error in
+            var buffer = buffer
+            if let data { buffer.append(data) }
+            if let length = QuicFileStream.messageLength(prefix: [UInt8](buffer.prefix(2))), buffer.count >= length {
+                return done([UInt8](buffer.prefix(length)))
+            }
+            if isComplete || error != nil { return done(nil) }
+            self?.read(buffer, done)
+        }
     }
 }

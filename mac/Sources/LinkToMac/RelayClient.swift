@@ -284,6 +284,9 @@ final class RelayClient {
     /// A parsed `q.*` action from the phone (stage 1.3); `QuicService` (stage 1.6) answers it.
     var onQuicControl: ((QuicAction) -> Void)?
 
+    /// Sends one file over a QUIC stream (stage 2.5), set by `QuicService`. Nil until it is: then every file takes the WebSocket path.
+    var quicFileRoute: QuicRoute?
+
     /// Fired when the phone's LAN-direct link goes away (it was connected, now it is not): a QUIC session needs that link (stage 1.8).
     var onLanPeerLost: (() -> Void)?
 
@@ -782,13 +785,13 @@ final class RelayClient {
             return
         }
         log("files -> phone: \(plan.items.count) file(s) (\(lanPeerConnected ? "lan" : "relay"))")
-        // Which path each file WOULD take (stage 2.1: the rule exists and is logged; QUIC files do not exist yet, so `effective` keeps them on the
-        // WebSocket path and the size guards of the planner stay as they were). Fixed words only: nothing about the files or the peer.
+        // Which path each file takes (stage 2.1's rule, acted on since stage 2.5; `FileSender` asks again per file). Fixed words only: nothing
+        // about the files or the peer.
         let verdicts = plan.items.map {
             FileTransportChoice.choose(link: lanPeerConnected ? .lan : .relay, peerCaps: peerCaps.caps, size: Int64($0.size), isClipboardImage: false)
         }
         let counted = Dictionary(grouping: verdicts, by: \.logWord).map { "\($0.key) \($0.value.count)" }.sorted().joined(separator: ", ")
-        log("files -> phone: transport choice \(counted), using \(Set(verdicts.map { $0.effective.logWord }).sorted().joined(separator: "/"))")
+        log("files -> phone: transport choice \(counted)")
 
         fileSender.send(
             items: plan.items,
@@ -811,6 +814,16 @@ final class RelayClient {
                     }
                 }
             },
+            choose: { [weak self] size in
+                // Asked per file, from the sender's queue: the link and the phone's capabilities are main-actor state (like the transport's).
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated {
+                        guard let self else { return .ws }
+                        return FileTransportChoice.choose(link: self.lanPeerConnected ? .lan : .relay, peerCaps: self.peerCaps.caps, size: Int64(size), isClipboardImage: false)
+                    }
+                }
+            },
+            quic: quicFileRoute,
             progress: { [weak self] progress in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated { self?.outgoingBatch = progress }
@@ -831,6 +844,9 @@ final class RelayClient {
         for row in FileHistoryBuilder.sentRecords(items: batchItems, result: result).reversed() { record(row) }
         batchItems = []
         log("file batch done: \(result.sent.count) sent, \(result.failures.count) failed, \(result.notSent) not sent")
+        #if DEBUG
+        NSLog("[QuicSendTest] done: %d sent, %d failed, %d not sent", result.sent.count, result.failures.count, result.notSent)   // stderr is unbuffered: the device script reads it
+        #endif
 
         let total = result.sent.count + result.failures.count + result.notSent
         let title: String

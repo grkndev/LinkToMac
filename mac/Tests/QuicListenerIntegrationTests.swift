@@ -57,10 +57,11 @@ private final class Harness: @unchecked Sendable {
 
     init(options: QuicListener.Options = QuicListener.Options(preferredPort: 0),
          config: QuicSession.Config = QuicSession.Config(),
-         files: QuicFileInbox? = nil) throws {
+         files: QuicFileInbox? = nil,
+         kinds: Set<QuicKind> = [.echo]) throws {
         identity = try QuicIdentity.loadOrCreate(label: label, commonName: name)
         var config = config
-        config.supportedKinds = [.echo]
+        config.supportedKinds = kinds
         let box = actions
         server = QuicServer(identity: identity, config: config, options: options, files: files, send: { box.add($0) })
         let log = states
@@ -678,4 +679,182 @@ struct QuicFileReceiveIntegrationTests {
         #expect(leftovers(rig).isEmpty)
         #expect(rig.saved.urls.isEmpty)
     }
+}
+
+// MARK: - files the Mac sends (stage 2.5)
+
+/// The phone's side of a session the Mac asked for, played by the Rust client: it answers the Mac's `q.req` with `q.accept`, takes the offer,
+/// connects and runs the `recv` scenario (the phone receiving one file). Everything on the Mac's side is real: `QuicServer`, the listener, the
+/// Network.framework stream, `QuicFileSender`, `FileHandleSource` and `QuicFileRoute` (the blocking glue `FileSender` calls).
+private final class PhoneSim: @unchecked Sendable {
+    private let harness: Harness
+    private let arguments: [String]
+    private let lock = NSLock()
+    private var _result: (passed: Bool, line: String)?
+    private let finished = DispatchSemaphore(value: 0)
+
+    init(_ harness: Harness, _ arguments: [String]) {
+        self.harness = harness
+        self.arguments = arguments
+        Thread.detachNewThread { [self] in play() }
+    }
+
+    private func play() {
+        var sid: String?
+        _ = waitFor(10) {
+            for case let .request(requested, kind) in harness.actions.all where kind == .file { sid = requested }
+            return sid != nil
+        }
+        guard let sid else { return end((false, "the Mac never asked for a file session")) }
+        harness.server.receive(.accept(sid: sid), onLan: true)
+        var offer: QuicOffer?
+        _ = waitFor(10) {
+            for case let .offer(o) in harness.actions.all { offer = o }
+            return offer != nil
+        }
+        guard let offer else { return end((false, "no offer")) }
+        end(harness.run("recv", offer, extra: arguments, limit: 120))
+    }
+
+    private func end(_ result: (passed: Bool, line: String)) {
+        lock.lock(); _result = result; lock.unlock()
+        finished.signal()
+    }
+
+    func result(within seconds: Double = 120) -> (passed: Bool, line: String) {
+        guard finished.wait(timeout: .now() + seconds) == .success else { return (false, "the simulated phone never finished") }
+        lock.lock(); defer { lock.unlock() }
+        return _result ?? (false, "no result")
+    }
+}
+
+@Suite(.serialized, .enabled(if: echoClientURL != nil, "build the Rust client first: mac/scripts/quic-it.sh"), .timeLimit(.minutes(5)))
+struct QuicFileSendIntegrationTests {
+    private func patternFile(_ count: Int, in dir: URL, name: String = "test.bin") throws -> OutgoingItem {
+        let url = dir.appendingPathComponent(name)
+        var data = Data(count: count)
+        data.withUnsafeMutableBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for i in 0..<count { bytes[i] = UInt8((i % 251 * 31 + 7) % 251) }
+        }
+        try data.write(to: url)
+        return OutgoingItem(url: url, name: name, dir: nil, size: count, mtime: 1_700_000_000)
+    }
+
+    private func tempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("l2m-qsend-it-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func send(_ h: Harness, _ item: OutgoingItem, onLan: Bool = true, isCancelled: @escaping @Sendable () -> Bool = { false },
+                      progress: @escaping @Sendable (Int64) -> Void = { _ in }) -> QuicRouteResult {
+        QuicFileRoute.send(server: h.server, onLan: onLan, item: item, id: FileSender.transferID(for: item),
+                           mime: "application/octet-stream", progress: progress, isCancelled: isCancelled)
+    }
+
+    @Test func aSmallFileArrivesWholeAndTheSendEndsDelivered() throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let h = try Harness(kinds: [.file]); defer { h.close() }
+        let item = try patternFile(1000, in: dir)
+        let phone = PhoneSim(h, [])
+        #expect(send(h, item) == .delivered)
+        let seen = phone.result()
+        #expect(seen.passed, "\(seen.line)")
+        #expect(seen.line.contains("have=0 bytes=1000 size=1000"), "\(seen.line)")
+    }
+
+    @Test func aSixtyFourMegabyteFileArrivesByteForByteAndTheLastByteIsDelivered() throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let h = try Harness(kinds: [.file]); defer { h.close() }
+        let size = 64 * 1_048_576
+        let item = try patternFile(size, in: dir)
+        let phone = PhoneSim(h, [])
+        let reports = ProgressBox()
+        #expect(send(h, item, progress: { reports.add($0) }) == .delivered)
+        let seen = phone.result()
+        #expect(seen.passed, "\(seen.line)")   // the Rust side compared every byte with the pattern
+        #expect(seen.line.contains("bytes=\(size)"), "\(seen.line)")
+        let progress = reports.all
+        #expect(!progress.isEmpty && progress == progress.sorted(), "progress only grows")
+        #expect(progress.last.map { $0 <= Int64(size) } == true)
+    }
+
+    @Test func aResumeSendsOnlyWhatThePhoneDoesNotHold() throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let h = try Harness(kinds: [.file]); defer { h.close() }
+        let size = 8 * 1_048_576 + 13
+        let item = try patternFile(size, in: dir)
+        let phone = PhoneSim(h, ["--have", "\(3 * 1_048_576)"])
+        #expect(send(h, item) == .delivered)
+        let seen = phone.result()
+        #expect(seen.passed, "\(seen.line)")   // the body it got equals pattern[have..]
+        #expect(seen.line.contains("have=\(3 * 1_048_576) bytes=\(size - 3 * 1_048_576)"), "\(seen.line)")
+    }
+
+    @Test func thePhonesRefusalIsAnAnswerForTheUserNotALostConnection() throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let h = try Harness(kinds: [.file]); defer { h.close() }
+        let item = try patternFile(5000, in: dir)
+        let phone = PhoneSim(h, ["--expect", "space"])
+        guard case let .failed(sentence, fatal) = send(h, item) else { Issue.record("expected a failure"); return }
+        #expect(sentence.contains("out of space"), "\(sentence)")
+        #expect(!fatal, "the phone is fine: the next file may work")
+        #expect(phone.result().passed)
+    }
+
+    @Test func aCancelWhileThePhoneIsStillThinkingEndsCancelledAndTheStreamBreaks() throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let h = try Harness(kinds: [.file]); defer { h.close() }
+        let item = try patternFile(2 * 1_048_576, in: dir)
+        let phone = PhoneSim(h, ["--delay", "6", "--expect", "broken"])
+        let flag = CancelFlag()
+        Thread.detachNewThread { Thread.sleep(forTimeInterval: 1.5); flag.set() }
+        let started = Date()
+        #expect(send(h, item, isCancelled: { flag.value }) == .cancelled)
+        #expect(Date().timeIntervalSince(started) < 5, "the cancel must not wait for the phone's answer")
+        let seen = phone.result()
+        #expect(seen.passed, "the phone must see the stream break: \(seen.line)")
+    }
+
+    @Test func offTheLanThereIsNoSessionAndNothingIsSent() throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let h = try Harness(kinds: [.file]); defer { h.close() }
+        let item = try patternFile(1000, in: dir)
+        #expect(send(h, item, onLan: false) == .unavailable)
+        #expect(h.actions.all.isEmpty, "nobody is asked over the relay")
+    }
+
+    @Test func aPhoneThatNeverAnswersMeansNoSessionAfterTheWait() throws {
+        let h = try Harness(kinds: [.file]); defer { h.close() }
+        let done = DispatchSemaphore(value: 0)
+        let box = ProgressBox()
+        h.server.ensureSession(onLan: true, timeoutMs: 400) { ok in box.add(ok ? 1 : 0); done.signal() }
+        #expect(done.wait(timeout: .now() + 3) == .success)
+        #expect(box.all == [0])
+    }
+
+    @Test func aKindTheBuildDoesNotServeIsNeverAsked() throws {
+        let h = try Harness(kinds: [.echo]); defer { h.close() }
+        let done = DispatchSemaphore(value: 0)
+        let box = ProgressBox()
+        h.server.ensureSession(onLan: true, timeoutMs: 5_000) { ok in box.add(ok ? 1 : 0); done.signal() }
+        #expect(done.wait(timeout: .now() + 2) == .success, "refused at once, not after the timeout")
+        #expect(box.all == [0])
+        #expect(h.actions.all.isEmpty)
+    }
+}
+
+private final class ProgressBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [Int64] = []
+    func add(_ value: Int64) { lock.lock(); items.append(value); lock.unlock() }
+    var all: [Int64] { lock.lock(); defer { lock.unlock() }; return items }
+}
+
+private final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    func set() { lock.lock(); flag = true; lock.unlock() }
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return flag }
 }
