@@ -46,7 +46,7 @@
 #             no `.qpart`.
 #   send2phone (stage 2.5) the Mac's REAL sender (`linktomac://send-test`, the same `sendFilesToPhone` a drop uses): SEND_MB megabytes arrive in
 #             Downloads/Link to Mac with the right SHA-256, over QUIC (the phone's receiver logs `quic file: accepted`).
-#   send2macresume / send2phoneresume (stage 2.5) the same with RESUME_MB (default 1024) and a hard kill (the Mac app / the phone app) once 200 MB
+#   send2macresume / send2phoneresume (stage 2.5; KILL_MODE=am ends the phone app with `am kill` first, stage 2.6) the same with RESUME_MB (default 1024) and a hard kill (the Mac app / the phone app) once 200 MB
 #             have arrived; sending the same file again must resume at a positive multiple of 1 MiB and end with the right SHA-256.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
@@ -657,6 +657,20 @@ check_mac_named() { # file name, size, label
   [[ "$(qparts)" == "0" ]] && ok "$label: no .qpart is left in the inbox folder" || bad "$label: $(qparts) .qpart file(s) are left in the inbox folder"
 }
 
+# Ends the phone app the way a scenario wants: KILL_MODE=am asks the activity manager like an app cleaner would (`am kill` only ends a process it
+# considers safe to kill, which a process with a running foreground service is not: when it lives on, that is said and SIGKILL finishes it);
+# the default is SIGKILL.
+kill_phone_app() {
+  local pid after; pid="$("${ADB[@]}" shell pidof "$PKG" | tr -d '\r')"
+  if [[ "${KILL_MODE:-kill9}" == "am" ]]; then
+    "${ADB[@]}" shell am kill "$PKG" >/dev/null 2>&1; sleep 2
+    after="$("${ADB[@]}" shell pidof "$PKG" | tr -d '\r')"
+    if [[ "$after" == "$pid" ]]; then echo "   (am kill left the process alive, as a foreground service allows: ending it with SIGKILL)"; "${ADB[@]}" shell "run-as $PKG kill -9 $pid"; else echo "   (am kill ended the process)"; fi
+  else
+    "${ADB[@]}" shell "run-as $PKG kill -9 $pid"
+  fi
+}
+
 scenario_send2mac() {
   need_debug_mac
   local mb="${SEND_MB:-200}" size name v; size=$((mb * 1000 * 1000)); name="ltm-send-${RUN}.bin"
@@ -706,8 +720,7 @@ scenario_send2macresume() {
     [[ "${got:-0}" -ge 200000000 ]] && break
   done
   [[ "${got:-0}" -ge 200000000 ]] || { bad "the transfer never reached 200 MB in the Mac's inbox (${got:-0} B)"; keep_log; return; }
-  pid="$("${ADB[@]}" shell pidof "$PKG" | tr -d '\r')"
-  "${ADB[@]}" shell "run-as $PKG kill -9 $pid"
+  kill_phone_app
   sleep 2
   got="$(mac_size "$q")"
   echo "   killed the phone app with about $((got / 1000000)) MB in the Mac's inbox"
@@ -741,8 +754,7 @@ scenario_send2phoneresume() {
     [[ "${got:-0}" -ge 200000000 ]] && break
   done
   [[ "${got:-0}" -ge 200000000 ]] || { bad "the transfer never reached 200 MB on the phone (${got:-0} B)"; keep_log; return; }
-  pid="$("${ADB[@]}" shell pidof "$PKG" | tr -d '\r')"
-  "${ADB[@]}" shell "run-as $PKG kill -9 $pid"
+  kill_phone_app
   sleep 2
   got="$("${ADB[@]}" shell "stat -c %s '$DOWNLOADS/$pending'" 2>/dev/null | tr -d '\r')"
   echo "   killed the phone app at about $((got / 1000000)) MB; the Mac's sender must give up on its own"

@@ -195,12 +195,53 @@ class QuicFileReceiver(
     if (deleted > 0) log("quic file: the janitor removed $deleted abandoned partial(s)")
   }
 
+  /** A half-received file that can still be resumed (stage 2.6). */
+  data class Partial(
+    val id: String,
+    val name: String,
+    val dir: String?,
+    /** What the file really holds now (read from the descriptor, never from the SIZE column). */
+    val bytesHeld: Long,
+    /** The size the Mac announced. */
+    val total: Long,
+    /** The last time the transfer did anything. */
+    val lastMs: Long,
+  )
+
+  /**
+   * The partials a restart left behind, rebuilt from the register (stage 2.6; run after [sweep] at service start). A register entry is listed
+   * only when its id is eight lower-case hex digits, its transfer is not running, it has not been quiet for more than [STALE_MS] (exactly that
+   * long is still kept) and its row still exists, is still pending and is ours; anything else is left out here ([sweep] deletes the stale
+   * ones and the entries whose row is gone). Newest first, the same time by id. Nothing is deleted here and nothing is logged.
+   */
+  @Synchronized
+  fun partials(): List<Partial> {
+    return try {
+      val nowMs = now()
+      val running = active.values.map { it.row }.toSet()
+      val out = ArrayList<Partial>()
+      for (entry in journal.all()) {
+        if (!ID.matches(entry.id) || entry.row in running || nowMs - entry.lastMs > STALE_MS) continue
+        val row = store.inspect(entry.row) ?: continue
+        if (!row.pending || !row.ours) continue
+        val held = store.length(entry.row) ?: continue
+        out += Partial(entry.id, entry.name, entry.dir, held, entry.size, entry.lastMs)
+      }
+      out.sortedWith(compareByDescending<Partial> { it.lastMs }.thenBy { it.id })
+    } catch (e: Exception) {
+      log("quic file: listing the partials failed (${e.javaClass.simpleName})")
+      emptyList()
+    }
+  }
+
   private fun refused(code: WireError, why: String): Offer {
     log("quic file: refused ($why)")
     return Offer.Refuse(code)
   }
 
   companion object {
+    private val ID = Regex("^[0-9a-f]{8}$")
+
     /** Resume is rounded down to this: the last block of an interrupted write may be torn. */
     const val BLOCK = 1024L * 1024
 

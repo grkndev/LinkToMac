@@ -411,4 +411,99 @@ class QuicFileReceiverTest {
       }
     }
   }
+
+  // ---- the partials a restart leaves (stage 2.6) ----
+
+  /** A transfer that wrote [length] bytes, then "the process died": the register and the row stay, nothing is running. */
+  private fun leftBehind(rig: Rig, id: String, length: Long, lastAgoMs: Long = hour, name: String = "film.mkv", size: Long = 10 * gib): Long {
+    val row = rig.store.nextId++
+    rig.store.rows[row] = FakeStore.Row("x", length = length)
+    rig.journal.put(PendingJournal.Entry(id, row, name, null, size, rig.clock - lastAgoMs - hour, rig.clock - lastAgoMs))
+    return row
+  }
+
+  @Test
+  fun a_restarted_receiver_lists_what_the_register_and_the_rows_say() {
+    val rig = Rig()
+    leftBehind(rig, "0a1b2c3d", length = 3 * gib + 5, name = "film.mkv", size = 10 * gib)
+    val list = rig.receiver.partials()
+    assertEquals(1, list.size)
+    assertEquals("0a1b2c3d", list[0].id)
+    assertEquals("film.mkv", list[0].name)
+    assertEquals(3 * gib + 5, list[0].bytesHeld) // the file's real length, not the announced size
+    assertEquals(10 * gib, list[0].total)
+    assertEquals(rig.clock - hour, list[0].lastMs)
+  }
+
+  @Test
+  fun a_listed_partial_resumes_at_the_last_whole_mib_when_the_same_file_is_offered_again() {
+    val rig = Rig()
+    leftBehind(rig, "0a1b2c3d", length = 3 * mib + mib / 2, size = 8 * mib)
+    assertEquals(1, rig.receiver.partials().size)
+    val offer = accepted(rig.receiver.offer(1, header(size = 8 * mib)))
+    assertEquals(3 * mib, offer.have)
+  }
+
+  @Test
+  fun six_hours_exactly_is_still_listed_and_a_millisecond_more_is_not() {
+    val rig = Rig()
+    leftBehind(rig, "11111111", length = mib, lastAgoMs = 6 * hour)
+    leftBehind(rig, "22222222", length = mib, lastAgoMs = 6 * hour + 1)
+    assertEquals(listOf("11111111"), rig.receiver.partials().map { it.id })
+  }
+
+  @Test
+  fun an_entry_whose_row_is_gone_not_pending_or_not_ours_is_left_out() {
+    val rig = Rig()
+    val gone = leftBehind(rig, "aaaaaaaa", length = mib)
+    rig.store.rows.remove(gone)
+    val published = leftBehind(rig, "bbbbbbbb", length = mib)
+    rig.store.rows[published]!!.pending = false
+    val foreign = leftBehind(rig, "cccccccc", length = mib)
+    rig.store.rows[foreign]!!.ours = false
+    leftBehind(rig, "dddddddd", length = mib)
+    assertEquals(listOf("dddddddd"), rig.receiver.partials().map { it.id })
+  }
+
+  @Test
+  fun a_transfer_that_is_running_is_not_listed() {
+    val rig = Rig()
+    val a = accepted(rig.receiver.offer(1, header(size = 5 * mib)))
+    assertNotNull(a)
+    assertTrue("the running transfer's entry is its own, not a leftover", rig.receiver.partials().isEmpty())
+  }
+
+  @Test
+  fun a_row_whose_length_cannot_be_read_is_left_out() {
+    val rig = Rig()
+    val row = leftBehind(rig, "0a1b2c3d", length = mib)
+    rig.store.rows[row]!!.length = -1
+    val store = object : PendingStore by rig.store {
+      override fun length(row: Long): Long? = null
+    }
+    val receiver = QuicFileReceiver(store, rig.journal, { rig.free }, { rig.clock }, { "Download/Link to Mac" }, FileSink::sanitize, { rig.logs += it })
+    assertTrue(receiver.partials().isEmpty())
+  }
+
+  @Test
+  fun the_list_is_newest_first_the_same_time_by_id_and_listing_changes_nothing() {
+    val rig = Rig()
+    leftBehind(rig, "cccccccc", length = mib, lastAgoMs = 3 * hour)
+    leftBehind(rig, "bbbbbbbb", length = mib, lastAgoMs = hour)
+    leftBehind(rig, "aaaaaaaa", length = mib, lastAgoMs = hour)
+    val before = rig.store.rows.size to rig.journal.all().size
+    assertEquals(listOf("aaaaaaaa", "bbbbbbbb", "cccccccc"), rig.receiver.partials().map { it.id })
+    assertEquals(before, rig.store.rows.size to rig.journal.all().size)
+    assertTrue(rig.store.deleted.isEmpty() && rig.logs.isEmpty())
+  }
+
+  @Test
+  fun the_janitor_and_the_list_agree_a_stale_partial_is_deleted_and_then_not_listed() {
+    val rig = Rig()
+    val stale = leftBehind(rig, "11111111", length = mib, lastAgoMs = 7 * hour)
+    leftBehind(rig, "22222222", length = mib, lastAgoMs = hour)
+    rig.receiver.sweep()
+    assertEquals(listOf(stale), rig.store.deleted)
+    assertEquals(listOf("22222222"), rig.receiver.partials().map { it.id })
+  }
 }
