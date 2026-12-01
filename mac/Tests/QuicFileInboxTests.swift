@@ -82,7 +82,7 @@ import Testing
 
     /// Waits until everything queued so far has run.
     private func sync(_ r: Rig) async {
-        _ = await withCheckedContinuation { (c: CheckedContinuation<Int, Never>) in r.inbox.purge(now: .distantPast) { c.resume(returning: $0) } }
+        _ = await withCheckedContinuation { (c: CheckedContinuation<Int, Never>) in r.inbox.scan(now: .distantPast) { c.resume(returning: $0.removed) } }
     }
 
     private func accepted(_ result: QuicFileInbox.OfferResult) -> (have: Int64, ticket: QuicFileInbox.Ticket)? {
@@ -346,38 +346,96 @@ import Testing
         #expect(await write(r, .init(id: "0123abcd", serial: 99), bytes(1)) == .failed)
     }
 
-    // MARK: purge
+    // MARK: scan (stage 2.6)
 
-    @Test func purgeRemovesOnlyOldQpartFiles() async throws {
-        let r = rig(); defer { r.cleanUp() }
-        try FileManager.default.createDirectory(at: r.qpartDir, withIntermediateDirectories: true)
-        let now = Date()
-        let old = r.qpart("aaaaaaaa"), fresh = r.qpart("bbbbbbbb"), other = r.qpartDir.appendingPathComponent("notes.txt")
-        for url in [old, fresh, other] { try Data("x".utf8).write(to: url) }
-        let sevenHours = now.addingTimeInterval(-7 * 3600), fiveHours = now.addingTimeInterval(-5 * 3600)
-        try FileManager.default.setAttributes([.modificationDate: sevenHours], ofItemAtPath: old.path)
-        try FileManager.default.setAttributes([.modificationDate: fiveHours], ofItemAtPath: fresh.path)
-        try FileManager.default.setAttributes([.modificationDate: sevenHours], ofItemAtPath: other.path)
-        let removed = await withCheckedContinuation { (c: CheckedContinuation<Int, Never>) in r.inbox.purge(now: now) { c.resume(returning: $0) } }
-        #expect(removed == 1)
-        #expect(!FileManager.default.fileExists(atPath: old.path))
-        #expect(FileManager.default.fileExists(atPath: fresh.path))
-        #expect(FileManager.default.fileExists(atPath: other.path))
+    private func scan(_ r: Rig, now: Date = Date()) async -> QuicFileInbox.ScanResult {
+        await withCheckedContinuation { (c: CheckedContinuation<QuicFileInbox.ScanResult, Never>) in r.inbox.scan(now: now) { c.resume(returning: $0) } }
     }
 
-    @Test func purgeNeverTouchesATransferInProgress() async throws {
+    private func plant(_ r: Rig, _ name: String, bytes count: Int = 1, age hours: Double, now: Date) throws -> URL {
+        try FileManager.default.createDirectory(at: r.qpartDir, withIntermediateDirectories: true)
+        let url = r.qpartDir.appendingPathComponent(name)
+        try Data(count: count).write(to: url)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-hours * 3600)], ofItemAtPath: url.path)
+        return url
+    }
+
+    @Test func scanRemovesOnlyOldPartialsAndListsTheRest() async throws {
+        let r = rig(); defer { r.cleanUp() }
+        let now = Date()
+        let old = try plant(r, "aaaaaaaa.qpart", bytes: 5, age: 7, now: now)
+        let fresh = try plant(r, "bbbbbbbb.qpart", bytes: 3_000_000, age: 5, now: now)
+        let result = await scan(r, now: now)
+        #expect(result.removed == 1)
+        #expect(!FileManager.default.fileExists(atPath: old.path))
+        #expect(FileManager.default.fileExists(atPath: fresh.path))
+        #expect(result.partials.map(\.id) == ["bbbbbbbb"])
+        #expect(result.partials.first?.size == 3_000_000, "size is the file's length")
+        #expect(abs((result.partials.first?.lastWrite.timeIntervalSince(now.addingTimeInterval(-5 * 3600))) ?? 99) < 1, "last write is the file's mtime")
+    }
+
+    @Test func exactlySixHoursIsStillKeptAndAnInstantMoreIsNot() async throws {
+        let r = rig(); defer { r.cleanUp() }
+        let now = Date()
+        let edge = try plant(r, "11111111.qpart", age: 6, now: now)
+        let over = try plant(r, "22222222.qpart", age: 6, now: now)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-6 * 3600 - 1)], ofItemAtPath: over.path)
+        let result = await scan(r, now: now)
+        #expect(FileManager.default.fileExists(atPath: edge.path))
+        #expect(!FileManager.default.fileExists(atPath: over.path))
+        #expect(result.removed == 1 && result.partials.map(\.id) == ["11111111"])
+    }
+
+    @Test func aNameThatIsNotAnIdPlusQpartIsNeverTouchedNorListedHoweverOld() async throws {
+        let r = rig(); defer { r.cleanUp() }
+        let now = Date()
+        let names = ["notes.qpart", "1234567.qpart", "123456789.qpart", "ABCDEFAB.qpart", "0123abcd.part", "0123abcd", "0123abcd.qpart.bak", "a.b.qpart", ".qpart", "0123abcg.qpart"]
+        let urls = try names.map { try plant(r, $0, age: 100, now: now) }
+        let result = await scan(r, now: now)
+        #expect(result.removed == 0)
+        #expect(result.partials.isEmpty)
+        for url in urls { #expect(FileManager.default.fileExists(atPath: url.path), "\(url.lastPathComponent) must be left alone") }
+    }
+
+    @Test func aTransferInProgressIsNeitherDeletedNorListed() async throws {
         let r = rig(); defer { r.cleanUp() }
         let a = try #require(accepted(await offer(r, header(size: 10))))
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-9 * 3600)], ofItemAtPath: r.qpart("0123abcd").path)
-        let removed = await withCheckedContinuation { (c: CheckedContinuation<Int, Never>) in r.inbox.purge { c.resume(returning: $0) } }
-        #expect(removed == 0)
+        let result = await scan(r)
+        #expect(result.removed == 0 && result.partials.isEmpty)
         #expect(await write(r, a.ticket, bytes(10)) == .ok)
     }
 
-    @Test func purgeOfAFolderThatDoesNotExistIsHarmless() async {
+    @Test func aFolderThatDoesNotExistHasNothingToScan() async {
         let r = rig(); defer { r.cleanUp() }
-        let removed = await withCheckedContinuation { (c: CheckedContinuation<Int, Never>) in r.inbox.purge { c.resume(returning: $0) } }
-        #expect(removed == 0)
+        let result = await scan(r)
+        #expect(result == QuicFileInbox.ScanResult(removed: 0, partials: []))
+    }
+
+    @Test func thePartialsComeNewestFirstAndTheSameTimeByIdAscending() async throws {
+        let r = rig(); defer { r.cleanUp() }
+        let now = Date()
+        _ = try plant(r, "cccccccc.qpart", age: 3, now: now)
+        _ = try plant(r, "aaaaaaaa.qpart", age: 1, now: now)
+        _ = try plant(r, "bbbbbbbb.qpart", age: 1, now: now)
+        let result = await scan(r, now: now)
+        #expect(result.partials.map(\.id) == ["aaaaaaaa", "bbbbbbbb", "cccccccc"], "newest first; the same time by id, ascending")
+    }
+
+    // A restart is a new inbox over the same folder: what was written before is found again, and the next offer for that id resumes.
+    @Test func aNewInboxAfterARestartFindsThePartialAndResumesAtTheLastWholeMiB() async throws {
+        let first = rig(); defer { first.cleanUp() }
+        let now = Date()
+        _ = try plant(first, "0123abcd.qpart", bytes: 3 * 1_048_576 + 524_288, age: 1, now: now)
+        let save = first.saveDir
+        let restarted = Rig(root: first.root, inbox: QuicFileInbox(directory: first.qpartDir, destination: { save }, probe: FakeProbe(qpartDir: first.qpartDir)),
+                            qpartDir: first.qpartDir, saveDir: first.saveDir)
+        let scanned = await scan(restarted, now: now)
+        #expect(scanned.partials.map(\.id) == ["0123abcd"])
+        #expect(scanned.partials.first?.size == Int64(3 * 1_048_576 + 524_288))
+        let a = try #require(accepted(await offer(restarted, header(size: 8 * 1_048_576))))
+        #expect(a.have == Int64(3 * 1_048_576), "rounded DOWN to a whole MiB: the torn last block is written again")
+        #expect(try FileManager.default.attributesOfItem(atPath: restarted.qpart("0123abcd").path)[.size] as? Int == 3 * 1_048_576, "and the file is cut there")
     }
 
     // MARK: the real disk probe

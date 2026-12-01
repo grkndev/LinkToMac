@@ -13,7 +13,7 @@ final class QuicService {
     @ObservationIgnored private weak var client: RelayClient?
     @ObservationIgnored private var server: QuicServer?
     /// Receives the files of the QUIC file channel (stage 2.4). One for the app's lifetime: it owns the `.qpart` folder, which survives
-    /// a new pairing (an unpaired phone simply never offers those ids again, and the six-hour purge removes them).
+    /// a new pairing (an unpaired phone simply never offers those ids again, and the launch scan removes them after six hours).
     @ObservationIgnored private let files = QuicFileInbox(destination: { FileDropStore.currentFolder() })
 
     #if DEBUG
@@ -35,8 +35,10 @@ final class QuicService {
         self.client = client
         // A QUIC session needs the LAN-direct link: when it goes away the session ends and the listener closes (stage 1.8).
         client.onLanPeerLost = { [weak self] in self?.server?.linkLost() }
-        // Half-received files older than six hours are not worth resuming: delete them at launch (stage 2.6 settles the rest).
-        files.purge()
+        // At launch the inbox folder is scanned (stage 2.6): partials older than six hours are deleted, the others stay for a resume.
+        files.scan { result in
+            if result.removed > 0 { NSLog("[LinkToMac] quic inbox: expired partial files removed") }   // a fixed sentence: no count, no name
+        }
         // Files this Mac sends to the phone go through QUIC when the rule says so (stage 2.5): the blocking send runs on the file sender's queue.
         client.quicFileRoute = { [weak self] item, id, mime, progress, isCancelled in
             let endpoint = DispatchQueue.main.sync { MainActor.assumeIsolated { self?.fileEndpoint() } }

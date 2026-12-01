@@ -261,22 +261,49 @@ final class QuicFileInbox: @unchecked Sendable {
         setActiveCount()
     }
 
-    // MARK: clean-up
+    // MARK: scan (stage 2.6)
 
-    /// Deletes the `.qpart` files nobody touched for `QuicFileReceiverRules.staleAge`. Run at launch (stage 2.6 adds the scan that offers
-    /// the rest of them for resume and settles what "silently" means).
-    func purge(now: Date = Date(), completion: (@Sendable (Int) -> Void)? = nil) {
+    /// A half-received file that is still worth resuming: what the scan found on disk after a restart.
+    struct Partial: Equatable, Sendable {
+        let id: String
+        /// How many bytes the `.qpart` holds (its length: nothing else is recorded).
+        let size: Int64
+        /// Its modification time: the last time bytes were written.
+        let lastWrite: Date
+    }
+
+    struct ScanResult: Equatable, Sendable {
+        /// Expired partials that were deleted.
+        var removed: Int
+        /// The ones left, newest first. A transfer that is running right now is not in the list.
+        var partials: [Partial]
+    }
+
+    /// Looks at the inbox folder (run at launch, the one place the in-memory picture is rebuilt from the disk): only `<id>.qpart` with a real id
+    /// (`^[0-9a-f]{8}$`) is recognised, everything else in the folder is left alone (never deleted, never listed). A recognised partial nobody
+    /// wrote to for longer than `QuicFileReceiverRules.staleAge` (6 h; exactly 6 h is still kept) is deleted; the rest are returned. A transfer
+    /// that is running is neither deleted nor listed. **Nothing else deletes a partial silently**: a failed or cut-off transfer keeps its file.
+    func scan(now: Date = Date(), completion: (@Sendable (ScanResult) -> Void)? = nil) {
         queue.async { [self] in
             let fm = FileManager.default
             let cutoff = now.addingTimeInterval(-QuicFileReceiverRules.staleAge)
-            var removed = 0
-            let items = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-            for item in items where item.pathExtension == "qpart" {
-                let modified = (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-                guard let modified, modified < cutoff, active[item.deletingPathExtension().lastPathComponent] == nil else { continue }
-                if (try? fm.removeItem(at: item)) != nil { removed += 1 }
+            var result = ScanResult(removed: 0, partials: [])
+            let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+            let items = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys)) ?? []
+            for item in items {
+                let name = item.lastPathComponent
+                guard name.hasSuffix(".qpart") else { continue }
+                let id = String(name.dropLast(".qpart".count))
+                guard QuicFileStream.isId(id), active[id] == nil else { continue }
+                guard let values = try? item.resourceValues(forKeys: Set(keys)), let modified = values.contentModificationDate else { continue }
+                if modified < cutoff {
+                    if (try? fm.removeItem(at: item)) != nil { result.removed += 1 }
+                } else {
+                    result.partials.append(Partial(id: id, size: Int64(values.fileSize ?? 0), lastWrite: modified))
+                }
             }
-            completion?(removed)
+            result.partials.sort { ($0.lastWrite, $1.id) > ($1.lastWrite, $0.id) }
+            completion?(result)
         }
     }
 }
