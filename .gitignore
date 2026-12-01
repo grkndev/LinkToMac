@@ -27,3 +27,6 @@ workflow.md
 CLAUDE.md
 
 /local-assets
+
+# docs/ is local working material: new files in it are never tracked (the files already committed stay tracked)
+/docs/
