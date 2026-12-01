@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -48,6 +48,12 @@
 #             Downloads/Link to Mac with the right SHA-256, over QUIC (the phone's receiver logs `quic file: accepted`).
 #   send2macresume / send2phoneresume (stage 2.5; KILL_MODE=am ends the phone app with `am kill` first, stage 2.6) the same with RESUME_MB (default 1024) and a hard kill (the Mac app / the phone app) once 200 MB
 #             have arrived; sending the same file again must resume at a positive multiple of 1 MiB and end with the right SHA-256.
+#   cross2phone / cross2mac (stage 2.7) a CROSS_MB (default 100; CROSS_AT bytes, default 8 000 000, is where Wi-Fi is cut) megabyte file starts over QUIC (Mac -> phone / phone -> Mac), the phone's Wi-Fi is
+#             switched off once ~25 MB have arrived (the phone falls back to mobile data and the relay: THIS USES MOBILE DATA, about the rest of the
+#             file), and the sender must finish the SAME file over the WebSocket path on its own, continuing in the QUIC partial: SHA-256 right.
+#   crossback2phone / crossback2mac (stage 2.7; CROSSBACK_AT bytes, default 20 000 000, is where mobile data is cut: a phone's mobile upload can be very slow) the other way: with Wi-Fi off the file starts over the WebSocket path (relay), mobile data is cut as
+#             well so the sender gives up, Wi-Fi comes back, the same file is sent again and QUIC must take over the WebSocket partial
+#             (`resume at` a positive multiple of 1 MiB): SHA-256 right.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
 #
@@ -94,7 +100,8 @@ print((d["CGSSessionScreenIsLocked"] as? Bool) == true ? "locked" : "unlocked")'
 phone_log() { "${ADB[@]}" logcat -d -s LinkToMac:I; }
 keep_log() { phone_log >>"$LOG"; }
 wifi() { "${ADB[@]}" shell svc wifi "$1" >/dev/null 2>&1; }
-restore_wifi() { wifi enable; }
+mobile_data() { "${ADB[@]}" shell svc data "$1" >/dev/null 2>&1; }
+restore_wifi() { wifi enable; mobile_data enable; }
 trap restore_wifi EXIT
 wait_for_lan() { # up to 60 s
   for _ in $(seq 1 120); do phone_log | grep -q 'lan authenticated' && return 0; sleep 0.5; done
@@ -774,6 +781,153 @@ scenario_send2phoneresume() {
   "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name'" >/dev/null 2>&1
 }
 
+# ---- stage 2.7: one file on both paths ----
+
+MAC_WS_TMP="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)LinkToMac-inbox"
+phone_ws_partial_size() { "${ADB[@]}" shell "run-as $PKG sh -c 'stat -c %s cache/inbox/in-* 2>/dev/null | head -1'" 2>/dev/null | tr -d '\r'; }
+mac_ws_partial_size() { local f; f="$(ls "$MAC_WS_TMP"/*.part 2>/dev/null | head -1)"; [[ -n "$f" ]] && mac_size "$f"; }
+phone_pending_size() { # the QUIC partial of $1 in Downloads
+  local pending; pending="$("${ADB[@]}" shell "ls -A '$DOWNLOADS' | grep '$1'" 2>/dev/null | head -1 | tr -d '\r')"
+  [[ -n "$pending" ]] && "${ADB[@]}" shell "stat -c %s '$DOWNLOADS/$pending'" 2>/dev/null | tr -d '\r'
+}
+wait_size() { # "command args" that prints a size (word-split on purpose), bytes, seconds: waits until it reaches the number
+  local got=0
+  for _ in $(seq 1 $(($3 * 10))); do got="$($1)"; [[ "${got:-0}" -ge "$2" ]] && break; sleep 0.05; done   # polled as fast as adb answers: a LAN moves ~18 MB/s
+  echo "${got:-0}"
+}
+wait_mac_complete() { # name, size, seconds: until the Mac's file has the whole size
+  for _ in $(seq 1 $(($3 * 2))); do sleep 0.5; [[ "$(mac_size "$(mac_save)/$1")" == "$2" ]] && return 0; done
+  return 1
+}
+relay_settle() { sleep 15; }   # the phone's relay link and the Mac's view of it need a moment after Wi-Fi goes
+
+# The first QUIC connection after the Mac app (re)starts times out once (a known finding of stage 2.3, cause not found): a file sent right then
+# silently goes the WebSocket way. These scenarios must START over QUIC, so a 1 MB file is sent first (up to three times) until the phone's
+# receiver says it took one over QUIC.
+warm_quic() {
+  local i from
+  for i in 1 2 3; do
+    "${ADB[@]}" logcat -c
+    from=$(( $(MAC_LOG_LINES) + 1 ))
+    mac_send_test "ltm-warm-${RUN}-$i.bin" 1000000
+    wait_mac_done "$from" 90 >/dev/null
+    "${ADB[@]}" shell "rm -f '$DOWNLOADS'/ltm-warm-${RUN}-*.bin" >/dev/null 2>&1
+    if phone_log | grep -q 'quic file: accepted'; then echo "   (QUIC is warm after $i warm-up file(s))"; return 0; fi
+  done
+  echo "   (QUIC did not warm up: the scenario may start over the WebSocket path)"; return 1
+}   # the phone's relay link and the Mac's view of it need a moment after Wi-Fi goes
+
+scenario_cross2phone() {
+  need_debug_mac
+  local mb="${CROSS_MB:-100}" size name from v got; size=$((mb * 1000 * 1000)); name="ltm-cross-${RUN}.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  warm_quic
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name' '$DOWNLOADS'/.pending*$name" >/dev/null 2>&1
+  "${ADB[@]}" logcat -c
+  from=$(( $(MAC_LOG_LINES) + 1 ))
+  mac_send_test "$name" "$size"
+  got="$(wait_size "phone_pending_size $name" "${CROSS_AT:-8000000}" 120)"
+  [[ "${got:-0}" -ge "${CROSS_AT:-8000000}" ]] || { bad "the transfer never reached ${CROSS_AT:-8000000} B over QUIC (${got:-0} B)"; keep_log; return; }
+  wifi disable
+  echo "   Wi-Fi off with about $((got / 1000000)) MB on the phone: the file must finish over the relay on its own"
+  v="$(wait_mac_done "$from" 600)"; echo "   Mac: ${v:-no verdict}"
+  keep_log
+  [[ "$v" == "[QuicSendTest] done: 1 sent, 0 failed, 0 not sent" ]] && ok "the Mac's sender finished the file without any help" || bad "the Mac said '${v:-nothing}'"
+  phone_log | grep -q 'quic file: accepted' && ok "the file began over QUIC" || bad "no 'quic file: accepted' in the phone log"
+  phone_log | grep -q 'file: continuing a QUIC partial over the WebSocket path' && ok "the WebSocket path continued in the QUIC partial" || bad "the phone never continued the QUIC partial over the WebSocket path"
+  wifi enable; mobile_data enable
+  check_phone_named "$name" "$size" "$mb MB across both paths"
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name'" >/dev/null 2>&1
+}
+
+scenario_cross2mac() {
+  need_debug_mac
+  local mb="${CROSS_MB:-100}" size name got=0 q; size=$((mb * 1000 * 1000)); name="ltm-cross-${RUN}.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  warm_quic
+  rm -f "$(mac_save)/$name"; rm -f "${MAC_INBOX:?}"/*.qpart
+  stage_phone_file "$name" "$size" || return
+  "${ADB[@]}" logcat -c
+  phone_send_staged "$name"
+  mac_first_qpart() { q="$(ls "$MAC_INBOX"/*.qpart 2>/dev/null | head -1)"; [[ -n "$q" ]] && mac_size "$q"; }
+  got="$(wait_size mac_first_qpart "${CROSS_AT:-8000000}" 120)"
+  [[ "${got:-0}" -ge "${CROSS_AT:-8000000}" ]] || { bad "the transfer never reached ${CROSS_AT:-8000000} B over QUIC (${got:-0} B)"; keep_log; return; }
+  wifi disable
+  echo "   Wi-Fi off with about $((got / 1000000)) MB in the Mac's inbox: the file must finish over the relay on its own"
+  wait_mac_complete "$name" "$size" 600 && ok "the Mac has the whole file" || { bad "the file never completed on the Mac"; keep_log; return; }
+  sleep 3; keep_log
+  phone_log | grep -q 'files: the link moved to the relay' && ok "the phone moved the same file to the WebSocket path" || bad "no 'the link moved to the relay' line in the phone log"
+  wifi enable; mobile_data enable
+  check_mac_named "$name" "$size" "$mb MB across both paths"
+  rm -f "$(mac_save)/$name"
+  "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
+}
+
+scenario_crossback2phone() {
+  need_debug_mac
+  local mb="${CROSS_MB:-100}" size name from v got have; size=$((mb * 1000 * 1000)); name="ltm-cross-${RUN}b.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  warm_quic
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name' '$DOWNLOADS'/.pending*$name; run-as $PKG sh -c 'rm -f cache/inbox/in-*'" >/dev/null 2>&1
+  wifi disable; relay_settle
+  "${ADB[@]}" logcat -c
+  from=$(( $(MAC_LOG_LINES) + 1 ))
+  mac_send_test "$name" "$size"
+  got="$(wait_size phone_ws_partial_size "${CROSSBACK_AT:-20000000}" 120)"
+  [[ "${got:-0}" -ge "${CROSSBACK_AT:-20000000}" ]] || { bad "the WebSocket transfer never reached ${CROSSBACK_AT:-20000000} B over the relay (${got:-0} B)"; keep_log; wifi enable; mobile_data enable; return; }
+  mobile_data disable
+  echo "   mobile data cut as well at about $((got / 1000000)) MB: the Mac's sender must give up"
+  v="$(wait_mac_done "$from" 180)"; echo "   Mac: ${v:-no verdict}"
+  [[ "$v" == "[QuicSendTest] done: 0 sent, 1 failed, 0 not sent" ]] && ok "the WebSocket transfer was interrupted" || bad "the Mac said '${v:-nothing}'"
+  got="$(phone_ws_partial_size)"   # what the phone really holds now: the bound for `resume at` (the sample above was taken before the cut)
+  keep_log
+  "${ADB[@]}" logcat -c
+  wifi enable; mobile_data enable
+  wait_for_lan_up 90 || { bad "the LAN link did not come back"; return; }
+  from=$(( $(MAC_LOG_LINES) + 1 ))
+  mac_send_test "$name" "$size"
+  v="$(wait_mac_done "$from" 600)"; echo "   Mac, second try: ${v:-no verdict}"
+  keep_log
+  [[ "$v" == "[QuicSendTest] done: 1 sent, 0 failed, 0 not sent" ]] && ok "the same file went through over QUIC" || bad "the Mac said '${v:-nothing}'"
+  phone_log | grep -q 'quic file: took over a WebSocket partial' && ok "QUIC took over the WebSocket partial" || bad "no 'took over a WebSocket partial' in the phone log"
+  have="$(phone_log | grep -o 'quic file: accepted, [0-9]* B, resume at [0-9]*' | tail -1 | sed -n 's/.*resume at \([0-9]*\)$/\1/p')"
+  if [[ "${have:-0}" -gt 0 && $((have % 1048576)) -eq 0 && "$have" -le "$got" ]]; then ok "QUIC resumed at $((have / 1048576)) MiB (the WebSocket path had $((got / 1000000)) MB)"; else bad "resume at ${have:-none} is not a positive multiple of 1 MiB up to $got"; fi
+  check_phone_named "$name" "$size" "$mb MB across both paths"
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name'" >/dev/null 2>&1
+}
+
+scenario_crossback2mac() {
+  need_debug_mac
+  local mb="${CROSS_MB:-100}" size name got v have; size=$((mb * 1000 * 1000)); name="ltm-cross-${RUN}b.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  warm_quic
+  rm -f "$(mac_save)/$name" "${MAC_WS_TMP:?}"/*.part; rm -f "${MAC_INBOX:?}"/*.qpart
+  wifi disable; relay_settle
+  stage_phone_file "$name" "$size" || { wifi enable; mobile_data enable; return; }
+  "${ADB[@]}" logcat -c
+  phone_send_staged "$name"
+  got="$(wait_size mac_ws_partial_size "${CROSSBACK_AT:-20000000}" 120)"
+  [[ "${got:-0}" -ge "${CROSSBACK_AT:-20000000}" ]] || { bad "the WebSocket transfer never reached ${CROSSBACK_AT:-20000000} B over the relay (${got:-0} B)"; keep_log; wifi enable; mobile_data enable; return; }
+  mobile_data disable
+  echo "   mobile data cut as well at about $((got / 1000000)) MB: the phone's sender must give up"
+  for _ in $(seq 1 120); do sleep 0.5; phone_log | grep -q 'share: timed out waiting for ack' && break; done
+  phone_log | grep -q 'share: timed out waiting for ack' && ok "the WebSocket transfer was interrupted" || bad "the phone's sender never gave up"
+  got="$(mac_ws_partial_size)"   # what the Mac really holds now: the bound for `have` (the sample above was taken before the cut)
+  keep_log
+  "${ADB[@]}" logcat -c
+  wifi enable; mobile_data enable
+  wait_for_lan_up 90 || { bad "the LAN link did not come back"; return; }
+  stage_phone_file "$name" "$size" || return
+  phone_send_staged "$name"
+  v="$(wait_send_line 600)"; echo "   second try: ${v:-none}"
+  keep_log
+  have="$(echo "$v" | sed -n 's/.*have=\([0-9]*\)$/\1/p')"
+  if [[ "${have:-0}" -gt 0 && $((have % 1048576)) -eq 0 && "$have" -le "$got" ]]; then ok "QUIC resumed at $((have / 1048576)) MiB (the WebSocket path had $((got / 1000000)) MB on the Mac)"; else bad "have=${have:-none} is not a positive multiple of 1 MiB up to $got"; fi
+  check_mac_named "$name" "$size" "$mb MB across both paths"
+  rm -f "$(mac_save)/$name"
+  "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
+}
+
 scenario_oldmac() {
   [[ -z "$(mac_debug_pid)" ]] || { echo "quit the Mac Debug app first: this scenario needs the installed (old) app instead"; exit 2; }
   pgrep -f "/Applications/LinkToMac.app/Contents/MacOS" >/dev/null || { echo "the installed Link to Mac app is not running"; exit 2; }
@@ -804,6 +958,10 @@ case "$SCENARIO" in
   send2phone) scenario_send2phone ;;
   send2macresume) scenario_send2macresume ;;
   send2phoneresume) scenario_send2phoneresume ;;
+  cross2phone) scenario_cross2phone ;;
+  cross2mac) scenario_cross2mac ;;
+  crossback2phone) scenario_crossback2phone ;;
+  crossback2mac) scenario_crossback2mac ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;
   *) echo "unknown scenario '$SCENARIO'"; exit 2 ;;

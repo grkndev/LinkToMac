@@ -29,7 +29,10 @@ class QuicFileReceiver(
   /** The final file name for an untrusted name (production: `FileSink.sanitize`). */
   private val sanitizeName: (String?, String) -> String,
   private val log: (String) -> Unit,
-) {
+) : WsBridge {
+  /** The WebSocket inbox, so an offer can take over what it half-received (stage 2.7). Set once by the service. */
+  @Volatile var wsPartials: WsPartialSource? = null
+
   sealed class Offer {
     /** Write the body after the first [have] bytes of [fd] (an open, detached descriptor: the core owns it from here on). */
     data class Accept(val have: Long, val fd: Int) : Offer()
@@ -48,6 +51,9 @@ class QuicFileReceiver(
 
   private val active = HashMap<Long, Active>()
 
+  /** Ids a WebSocket transfer is continuing in right now (stage 2.7): refused to QUIC (`busy`), skipped by the janitor and the list. */
+  private val wsActive = HashSet<String>()
+
   /** Decides on a header the Mac sent under [key] (the core's number for that stream). Never throws: a failing MediaStore is a `write` refusal. */
   @Synchronized
   fun offer(key: Long, header: Header): Offer {
@@ -57,11 +63,19 @@ class QuicFileReceiver(
     try {
       if (!QuicFileStream.isId(header.id)) return refused(WireError.BAD_ID, "bad id")
       if (active.size >= MAX_ACTIVE) return refused(WireError.TOO_MANY, "too many at once")
-      if (active.values.any { it.id == header.id }) return refused(WireError.BUSY, "already running")
+      if (active.values.any { it.id == header.id } || header.id in wsActive) return refused(WireError.BUSY, "already running")
+
+      // Stage 2.7: a half-received WebSocket transfer of this id is taken over (copied into a pending row, cut at the last whole chunk);
+      // one that is still being written right now is not ours to take. A QUIC partial that already exists is the better one.
+      var entry = journal.get(header.id)
+      when (val released = wsPartials?.release(header.id) ?: WsRelease.None) {
+        WsRelease.None -> Unit
+        WsRelease.Busy -> return refused(WireError.BUSY, "a WebSocket transfer is running")
+        is WsRelease.Released -> if (entry == null) entry = adoptWs(header, released) else released.file.delete()
+      }
 
       var have = 0L
       var startedMs = now()
-      val entry = journal.get(header.id)
       if (entry != null) {
         val info = store.inspect(entry.row)
         val usable = info != null && info.pending && info.ours && entry.size == header.size
@@ -135,6 +149,100 @@ class QuicFileReceiver(
     }
   }
 
+  /**
+   * Copies what a WebSocket transfer had in a row ([CrossResume.bytes] of its chunks, never more than the file) into a new pending row and
+   * registers it, so the offer that follows finds an ordinary QUIC partial. The WebSocket file is deleted either way. Null when it could not
+   * be done (no space, no row): the transfer then starts from the beginning.
+   */
+  private fun adoptWs(header: Header, released: WsRelease.Released): PendingJournal.Entry? {
+    var row: Long? = null
+    try {
+      val bytes = minOf(CrossResume.bytes(released.chunks), header.size)
+      if (bytes <= 0L || freeBytes() < bytes + SPACE_MARGIN) return null
+      val displayName = sanitizeName(header.name, header.mime)
+      row = store.create(displayName, header.mime, relativePath(header.dir)) ?: return null
+      val writer = store.openWriter(row) ?: return null.also { store.delete(row) }
+      var copied = 0L
+      try {
+        released.file.inputStream().use { input ->
+          val buffer = ByteArray(BLOCK.toInt())
+          while (copied < bytes) {
+            val n = input.read(buffer, 0, minOf(buffer.size.toLong(), bytes - copied).toInt())
+            if (n <= 0) break
+            writer.write(copied, buffer, n)
+            copied += n
+          }
+        }
+      } finally {
+        writer.close()
+      }
+      if (copied != bytes) {
+        store.delete(row)
+        return null
+      }
+      val entry = PendingJournal.Entry(header.id, row, displayName, header.dir, header.size, now(), now())
+      if (!journal.put(entry)) log("quic file: the register could not be written")
+      log("quic file: took over a WebSocket partial")
+      return entry
+    } catch (e: Exception) {
+      log("quic file: taking over a WebSocket partial failed (${e.javaClass.simpleName})")
+      row?.let { runCatching { store.delete(it) } }
+      return null
+    } finally {
+      released.file.delete()
+    }
+  }
+
+  @Synchronized
+  override fun claimForWs(id: String, count: Int): WsContinuation? {
+    return try {
+      if (!ID.matches(id) || id in wsActive || active.values.any { it.id == id }) return null
+      val entry = journal.get(id) ?: return null
+      if (now() - entry.lastMs > STALE_MS) return null
+      val info = store.inspect(entry.row) ?: return null
+      if (!info.pending || !info.ours) return null
+      val length = store.length(entry.row) ?: return null
+      if (length > entry.size) return null
+      val writer = store.openWriter(entry.row) ?: return null
+      wsActive += id
+      journal.touch(id, now())
+      WsContinuation(maxOf(0, minOf(CrossResume.chunks(length), count - 1)), writer)
+    } catch (e: Exception) {
+      log("quic file: continuing over the WebSocket path failed (${e.javaClass.simpleName})")
+      null
+    }
+  }
+
+  @Synchronized
+  override fun publishFromWs(id: String): String? {
+    return try {
+      val entry = journal.get(id) ?: return null
+      val length = store.length(entry.row)
+      if (length != entry.size) {
+        log("quic file: the file is $length B, not ${entry.size} B")
+        return null
+      }
+      if (!store.publish(entry.row)) {
+        log("quic file: publishing failed")
+        return null
+      }
+      journal.remove(id)
+      log("quic file: published over the WebSocket path, ${entry.size} B")
+      store.uri(entry.row)
+    } catch (e: Exception) {
+      log("quic file: finishing failed (${e.javaClass.simpleName})")
+      null
+    } finally {
+      wsActive.remove(id)
+    }
+  }
+
+  @Synchronized
+  override fun wsDone(id: String) {
+    wsActive.remove(id)
+    journal.touch(id, now())
+  }
+
   /** The header of a running transfer, or null. */
   @Synchronized
   fun header(key: Long): Header? = active[key]?.header
@@ -175,7 +283,7 @@ class QuicFileReceiver(
 
   private fun sweepLocked() {
     val nowMs = now()
-    val running = active.values.map { it.row }.toSet()
+    val running = active.values.map { it.row }.toSet() + wsActive.mapNotNull { journal.get(it)?.row }
     val rows = store.ownPending()
     val known = journal.all().associateBy { it.row }
     var deleted = 0
@@ -221,7 +329,7 @@ class QuicFileReceiver(
       val running = active.values.map { it.row }.toSet()
       val out = ArrayList<Partial>()
       for (entry in journal.all()) {
-        if (!ID.matches(entry.id) || entry.row in running || nowMs - entry.lastMs > STALE_MS) continue
+        if (!ID.matches(entry.id) || entry.row in running || entry.id in wsActive || nowMs - entry.lastMs > STALE_MS) continue
         val row = store.inspect(entry.row) ?: continue
         if (!row.pending || !row.ours) continue
         val held = store.length(entry.row) ?: continue

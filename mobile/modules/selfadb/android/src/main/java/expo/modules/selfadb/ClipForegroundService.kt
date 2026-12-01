@@ -56,6 +56,7 @@ import expo.modules.selfadb.quic.QuicControl
 import expo.modules.selfadb.quic.QuicCore
 import expo.modules.selfadb.quic.QuicFileInbound
 import expo.modules.selfadb.quic.QuicFileReceiver
+import expo.modules.selfadb.quic.QuicFallback
 import expo.modules.selfadb.quic.QuicFileSender
 import expo.modules.selfadb.quic.QuicFileStream
 import expo.modules.selfadb.quic.QuicGate
@@ -111,7 +112,10 @@ class ClipForegroundService : Service() {
 
   /** Reassembles chunked inbound `file` transfers from the Mac (streamed to a temp file, never
    *  held whole in memory). */
-  private val fileInbox by lazy { FileInbox(File(cacheDir, INBOX_DIR)) { ClipBus.log(it) } }
+  private val fileInbox by lazy {
+    // Joined with the QUIC receiver (stage 2.7): a half-received file continues on the other path, in either direction.
+    FileInbox(File(cacheDir, INBOX_DIR), bridge = quicFileReceiver) { ClipBus.log(it) }.also { quicFileReceiver.wsPartials = it }
+  }
 
   /** Notification id for the next received file; incremented so arrivals stack. */
   private var fileNotifId = FILE_NOTIF_ID_BASE
@@ -527,6 +531,12 @@ class ClipForegroundService : Service() {
           is FileInbox.Result.Rejected -> {
             clearTransferProgress(TRANSFER_IN_NOTIF_ID)
             nackFrame(frame, "Your phone couldn't accept it")
+          }
+          is FileInbox.Result.DoneInPlace -> {
+            // The last chunk landed in a QUIC partial's own pending row, which is published: nothing to copy, nothing to delete.
+            clearTransferProgress(TRANSFER_IN_NOTIF_ID)
+            recordSavedFile(FileSink.sanitize(result.name, result.mime), Uri.parse(result.uri), result.mime, result.dir, result.size)
+            ackFrame(frame)
           }
           is FileInbox.Result.Done -> {
             clearTransferProgress(TRANSFER_IN_NOTIF_ID)
@@ -1078,6 +1088,20 @@ class ClipForegroundService : Service() {
         when (val sent = sendOverQuic(item, onChunk)) {
           is QuicSend.Done -> return sent.failure
           QuicSend.Unavailable -> Unit
+          QuicSend.LinkLost -> {
+            // Stage 2.7: the stream broke part way. The Mac keeps what it got; which path is right NOW decides what happens.
+            val now = { FileTransportChoice.choose(if (ClipBus.onLan()) FileTransportChoice.Link.LAN else FileTransportChoice.Link.RELAY, macCaps.caps, total, isClipboardImage = false) }
+            when (QuicFallback.settle(now, { shareCancelled })) {
+              QuicFallback.Settled.WS -> ClipBus.log("files: the link moved to the relay, continuing over the WebSocket path")
+              QuicFallback.Settled.QUIC -> when (val again = sendOverQuic(item, onChunk)) {
+                is QuicSend.Done -> return again.failure
+                QuicSend.Unavailable, QuicSend.LinkLost -> return MAC_STOPPED
+              }
+              QuicFallback.Settled.WAIT_FOR_LAN -> return "$name is too large to send away from home: join your Mac's Wi-Fi"
+              QuicFallback.Settled.TOO_LARGE -> return "$name is too large"
+              QuicFallback.Settled.CANCELLED -> return CANCELLED
+            }
+          }
         }
         if (total > FileFrame.MAX_TRANSFER_BYTES) return "$name needs your Mac on the same Wi-Fi"
       }
@@ -1173,7 +1197,7 @@ class ClipForegroundService : Service() {
     return when (outcome) {
       is QuicFileSender.Outcome.Delivered -> { onChunk(count, count); QuicSend.Done(null) }
       QuicFileSender.Outcome.Cancelled -> QuicSend.Done(CANCELLED)
-      QuicFileSender.Outcome.Broke -> QuicSend.Done(MAC_STOPPED)
+      QuicFileSender.Outcome.Broke -> QuicSend.LinkLost
       QuicFileSender.Outcome.Unreadable -> QuicSend.Done("Couldn't read ${item.name}")
       QuicFileSender.Outcome.NoSession -> QuicSend.Unavailable
       is QuicFileSender.Outcome.Refused -> QuicSend.Done(
@@ -1190,6 +1214,9 @@ class ClipForegroundService : Service() {
   private sealed class QuicSend {
     class Done(val failure: String?) : QuicSend()
     object Unavailable : QuicSend()
+
+    /** The stream broke part way (stage 2.7): the caller asks which path the file takes now. */
+    object LinkLost : QuicSend()
   }
 
   /** Read until [buf] is full or the stream ends — `InputStream.read` is allowed to return

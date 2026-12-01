@@ -1,6 +1,10 @@
 package expo.modules.selfadb
 
+import expo.modules.selfadb.quic.CrossResume
 import expo.modules.selfadb.quic.PendingJournal
+import expo.modules.selfadb.quic.PendingWriter
+import expo.modules.selfadb.quic.WsPartialSource
+import expo.modules.selfadb.quic.WsRelease
 import expo.modules.selfadb.quic.PendingStore
 import expo.modules.selfadb.quic.QuicFileReceiver
 import expo.modules.selfadb.quic.QuicFileStream.Header
@@ -26,7 +30,10 @@ class QuicFileReceiverTest {
 
   /** MediaStore, as far as the receiver sees it. */
   private class FakeStore : PendingStore {
-    class Row(var name: String, var pending: Boolean = true, var ours: Boolean = true, var length: Long = 0, var addedSec: Long = 0, var relPath: String = "")
+    class Row(var name: String, var pending: Boolean = true, var ours: Boolean = true, var length: Long = 0, var addedSec: Long = 0, var relPath: String = "") {
+      /** What was written through [openWriter] (the receiver's own writes go through a descriptor the fake does not model). */
+      var data = ByteArray(0)
+    }
 
     val rows = HashMap<Long, Row>()
     var nextId = 100L
@@ -65,6 +72,20 @@ class QuicFileReceiverTest {
     }
     override fun uri(row: Long) = "content://media/downloads/$row"
     override fun delete(row: Long): Boolean { deleted += row; return rows.remove(row) != null }
+    val closedWriters = mutableListOf<Long>()
+    override fun openWriter(row: Long): PendingWriter? {
+      val r = rows[row] ?: return null
+      return object : PendingWriter {
+        override fun write(offset: Long, bytes: ByteArray, length: Int) {
+          val end = (offset + length).toInt()
+          if (r.data.size < end) r.data = r.data.copyOf(end)
+          System.arraycopy(bytes, 0, r.data, offset.toInt(), length)
+          r.length = maxOf(r.length, end.toLong())
+        }
+        override fun length(): Long = r.length
+        override fun close() { closedWriters += row }
+      }
+    }
     override fun ownPending(): List<PendingStore.Row> = rows.filter { it.value.pending && it.value.ours }.map { PendingStore.Row(it.key, true, true, it.value.addedSec) }
   }
 
@@ -505,5 +526,158 @@ class QuicFileReceiverTest {
     rig.receiver.sweep()
     assertEquals(listOf(stale), rig.store.deleted)
     assertEquals(listOf("22222222"), rig.receiver.partials().map { it.id })
+  }
+
+  // ---- one file on the other path (stage 2.7): the REAL WebSocket FileInbox and the REAL receiver over the fake store ----
+
+  private val chunkBytes = FileFrame.CHUNK_RAW_BYTES
+
+  private fun piece(seq: Int, size: Int = chunkBytes) = ByteArray(size) { (seq * 31 + it).toByte() }
+
+  private fun whole(count: Int, last: Int): ByteArray = (0 until count).fold(ByteArray(0)) { acc, seq -> acc + piece(seq, if (seq == count - 1) last else chunkBytes) }
+
+  private fun wsFrame(id: String, seq: Int, count: Int, last: Int) = FileFrame(
+    op = FileFrame.OP_DATA, mime = "video/x-matroska", name = "film.mkv", dir = null, disp = FileFrame.DISP_SAVE,
+    id = id, seq = seq, count = count, bytes = piece(seq, if (seq == count - 1) last else chunkBytes), reason = null,
+  )
+
+  private fun wsInbox(rig: Rig, ttlMs: Long = 120_000L, quietReleases: Boolean = false): FileInbox {
+    val inbox = FileInbox(Files.createTempDirectory("ws").toFile(), ttlMs, bridge = rig.receiver) { }
+    rig.receiver.wsPartials = if (quietReleases) object : WsPartialSource {
+      override fun release(id: String, quietForMs: Long) = inbox.release(id, 0)
+    } else inbox
+    return inbox
+  }
+
+  private fun planted(rig: Rig, id: String, data: ByteArray, size: Long, lastAgoMs: Long = hour): Long {
+    val row = rig.store.nextId++
+    rig.store.rows[row] = FakeStore.Row("x", length = data.size.toLong()).also { it.data = data }
+    rig.journal.put(PendingJournal.Entry(id, row, "film.mkv", null, size, rig.clock - lastAgoMs - hour, rig.clock - lastAgoMs))
+    return row
+  }
+
+  @Test
+  fun a_quic_partial_is_continued_by_the_websocket_path_and_published_in_place() {
+    val rig = Rig(); val inbox = wsInbox(rig)
+    val count = 10; val last = 1234
+    val all = whole(count, last)
+    val row = planted(rig, "0a1b2c3d", all.copyOfRange(0, 4 * mib.toInt()) + ByteArray(5) { 0x7E }, all.size.toLong()) // 4 MiB, then torn garbage
+    val covered = CrossResume.chunks(4 * mib + 5)
+    assertEquals(6, covered)
+    val first = inbox.accept(wsFrame("0a1b2c3d", 9, count, last)) as FileInbox.Result.Buffered
+    assertEquals("the first ack tells the sender where to go on", covered, first.have)
+    var done: FileInbox.Result? = null
+    for (seq in covered until count - 1) done = inbox.accept(wsFrame("0a1b2c3d", seq, count, last))
+    val inPlace = done as FileInbox.Result.DoneInPlace
+    assertEquals("content://media/downloads/$row", inPlace.uri)
+    assertEquals(all.size.toLong(), inPlace.size)
+    assertTrue("every byte in place, and not the torn garbage", all.contentEquals(rig.store.rows[row]!!.data.copyOf(all.size)))
+    assertEquals(listOf(row), rig.store.published)
+    assertTrue("no copy: no other row was ever made", rig.store.created.isEmpty())
+    assertTrue("and the register forgot it", rig.journal.all().isEmpty())
+  }
+
+  @Test
+  fun the_last_chunk_always_comes_over_the_wire_even_when_the_partial_is_longer_than_the_file() {
+    val rig = Rig(); val inbox = wsInbox(rig)
+    planted(rig, "0a1b2c3d", ByteArray(13 * mib.toInt()), size = 13 * mib)   // 20.8 chunks held, the file has 20
+    val r = inbox.accept(wsFrame("0a1b2c3d", 0, 20, 700)) as FileInbox.Result.Buffered
+    assertEquals(19, r.have)
+  }
+
+  @Test
+  fun while_the_websocket_path_writes_into_a_quic_partial_quic_is_told_busy_and_nothing_sweeps_it() {
+    val rig = Rig(); val inbox = wsInbox(rig)
+    val row = planted(rig, "0a1b2c3d", whole(10, 100).copyOfRange(0, 3 * mib.toInt()), size = 10L * chunkBytes)
+    inbox.accept(wsFrame("0a1b2c3d", 9, 10, 100))
+    assertEquals(QuicFileReceiver.Offer.Refuse(WireError.BUSY), rig.receiver.offer(1, header(size = 10L * chunkBytes)))
+    assertTrue("not listed as a leftover while it is being written", rig.receiver.partials().isEmpty())
+    rig.clock += 8 * hour                                                  // far past the six hours
+    rig.receiver.sweep()
+    assertTrue("the janitor leaves a running continuation alone", rig.store.deleted.isEmpty() && rig.store.rows.containsKey(row))
+  }
+
+  @Test
+  fun the_websocket_ttl_closes_the_continuation_but_never_deletes_the_quic_row() {
+    val rig = Rig(); val inbox = wsInbox(rig, ttlMs = 1)
+    val row = planted(rig, "0a1b2c3d", whole(10, 100).copyOfRange(0, 3 * mib.toInt()), size = 10L * chunkBytes)
+    inbox.accept(wsFrame("0a1b2c3d", 9, 10, 100))
+    Thread.sleep(20)
+    inbox.accept(wsFrame("ffffffff", 0, 3, 10))               // any frame runs the sweep: the first transfer is abandoned
+    assertTrue("the row and its register entry survive the WebSocket timeout", rig.store.rows.containsKey(row) && rig.journal.get("0a1b2c3d") != null)
+    assertTrue(row in rig.store.closedWriters)
+    assertTrue("and QUIC may take the id again", rig.receiver.offer(1, header(size = 10L * chunkBytes)) is QuicFileReceiver.Offer.Accept)
+  }
+
+  @Test
+  fun a_quic_partial_that_is_not_usable_leaves_the_websocket_path_on_a_temp_file_of_its_own() {
+    for (case in listOf("stale", "published", "foreign", "too long", "bad id")) {
+      val rig = Rig(); val inbox = wsInbox(rig)
+      val id = if (case == "bad id") "../../x" else "0a1b2c3d"
+      val row = planted(rig, if (case == "bad id") "0a1b2c3d" else id, ByteArray(2 * mib.toInt()), size = 8L * mib, lastAgoMs = if (case == "stale") 7 * hour else hour)
+      when (case) {
+        "published" -> rig.store.rows[row]!!.pending = false
+        "foreign" -> rig.store.rows[row]!!.ours = false
+        "too long" -> rig.store.rows[row]!!.length = 9L * mib
+      }
+      val result = inbox.accept(wsFrame(id, 0, 3, 10)) as FileInbox.Result.Buffered
+      assertEquals(case, 1, result.have)       // a fresh temp file: one chunk, not a continuation
+      assertTrue(case, rig.store.closedWriters.isEmpty())
+    }
+  }
+
+  @Test
+  fun an_offer_takes_over_a_websocket_partial_and_continues_after_the_last_whole_mib() {
+    val rig = Rig(); val inbox = wsInbox(rig, quietReleases = true)
+    val count = 10; val last = 321
+    val all = whole(count, last)
+    for (seq in 0 until 4) inbox.accept(wsFrame("0a1b2c3d", seq, count, last))       // 4 chunks over the WebSocket path
+    val offer = accepted(rig.receiver.offer(1, header(size = all.size.toLong())))
+    assertEquals(CrossResume.quicHaveFromChunks(4), offer.have)
+    assertEquals(2 * mib, offer.have)                                                // 4 chunks = 2 560 KiB, rounded down to 2 MiB
+    val row = rig.store.created.single()
+    // The copy covers the 4 chunks the WebSocket path had in a row; the receiver then reports the last whole MiB of what the row holds.
+    assertTrue("the prefix is byte for byte what the WebSocket path stored", all.copyOfRange(0, 4 * chunkBytes).contentEquals(rig.store.rows[row]!!.data.copyOf(4 * chunkBytes)))
+    assertNotNull(rig.journal.get("0a1b2c3d"))
+    assertTrue("the WebSocket inbox forgot the transfer", inbox.release("0a1b2c3d", 0) is WsRelease.None)
+  }
+
+  @Test
+  fun a_websocket_transfer_that_is_being_written_right_now_is_not_taken_over() {
+    val rig = Rig(); val inbox = wsInbox(rig)        // the real default: a chunk less than 3 s ago is "busy"
+    for (seq in 0 until 2) inbox.accept(wsFrame("0a1b2c3d", seq, 10, 50))
+    assertEquals(QuicFileReceiver.Offer.Refuse(WireError.BUSY), rig.receiver.offer(1, header(size = 10L * chunkBytes)))
+    assertTrue("no row was made", rig.store.created.isEmpty())
+    assertTrue("and the WebSocket transfer goes on", inbox.accept(wsFrame("0a1b2c3d", 2, 10, 50)) is FileInbox.Result.Buffered)
+  }
+
+  @Test
+  fun an_existing_quic_partial_wins_over_a_websocket_one_and_the_websocket_file_is_deleted() {
+    val rig = Rig(); val inbox = wsInbox(rig, quietReleases = true)
+    val all = whole(10, 50)
+    inbox.accept(wsFrame("0a1b2c3d", 0, 10, 50))                 // a WebSocket partial first (a temp file of its own)
+    planted(rig, "0a1b2c3d", all.copyOfRange(0, 3 * mib.toInt()), size = all.size.toLong())   // then a QUIC partial that got further
+    val offer = accepted(rig.receiver.offer(1, header(size = all.size.toLong())))
+    assertEquals(3 * mib, offer.have)
+    assertTrue("no second row", rig.store.created.isEmpty())
+    assertTrue("the WebSocket inbox let go of it", inbox.release("0a1b2c3d", 0) is WsRelease.None)
+  }
+
+  @Test
+  fun a_websocket_partial_that_does_not_fit_is_dropped_and_no_row_is_left_behind() {
+    val rig = Rig(free = 10 * mib); val inbox = wsInbox(rig, quietReleases = true)
+    for (seq in 0 until 6) inbox.accept(wsFrame("0a1b2c3d", seq, 10, 50))
+    val offer = rig.receiver.offer(1, header(size = 100 * mib))
+    assertEquals(QuicFileReceiver.Offer.Refuse(WireError.SPACE), offer)
+    assertTrue("nothing half-made stays in the store", rig.store.created.isEmpty() && rig.store.rows.isEmpty())
+  }
+
+  @Test
+  fun the_logs_of_a_cross_path_transfer_hold_no_name_no_id() {
+    val rig = Rig(); val inbox = wsInbox(rig, quietReleases = true)
+    for (seq in 0 until 4) inbox.accept(wsFrame("0a1b2c3d", seq, 10, 50))
+    rig.receiver.offer(1, header(size = 10L * chunkBytes, name = "payroll.xlsx"))
+    val log = rig.logs.joinToString("\n")
+    for (secret in listOf("payroll", "xlsx", "0a1b2c3d", "film.mkv")) assertFalse("the log must not hold $secret", log.contains(secret))
   }
 }

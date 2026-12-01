@@ -35,6 +35,7 @@ class QuicFileInboundTest {
     override fun uri(row: Long) = "content://media/downloads/$row"
     override fun delete(row: Long): Boolean = rows.remove(row) != null
     override fun ownPending() = rows.keys.map { PendingStore.Row(it, true, true, 0) }
+    override fun openWriter(row: Long): expo.modules.selfadb.quic.PendingWriter? = null
   }
 
   private class Link : FileLink {

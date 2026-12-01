@@ -1,5 +1,9 @@
 package expo.modules.selfadb
 
+import expo.modules.selfadb.quic.PendingWriter
+import expo.modules.selfadb.quic.WsBridge
+import expo.modules.selfadb.quic.WsPartialSource
+import expo.modules.selfadb.quic.WsRelease
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
@@ -31,8 +35,10 @@ class FileInbox(
   private val staleMs: Long = STALE_MS,
   /** Per-transfer size cap; a parameter only so a test needn't allocate a gigabyte. */
   private val maxBytes: Long = FileFrame.MAX_TRANSFER_BYTES.toLong(),
+  /** The QUIC receiver, when there is one (stage 2.7): a transfer of an id it holds a partial for continues in that partial's pending row. */
+  private val bridge: WsBridge? = null,
   private val log: (String) -> Unit,
-) {
+) : WsPartialSource {
 
   /** A transfer whose last chunk just landed. [file] lives in [dir] and is the caller's to consume
    *  and delete. */
@@ -45,11 +51,18 @@ class FileInbox(
     /** [have] = leading chunks `[0, have)` already stored, for the ack (resume). */
     class Buffered(val received: Int, val total: Int, val have: Int) : Result()
     class Done(val completed: Completed) : Result()
+
+    /** The last chunk landed in a QUIC partial's pending row (stage 2.7) and the row is published: [uri] is the finished file, nothing to
+     *  copy or delete. */
+    class DoneInPlace(val uri: String, val size: Long, val mime: String, val name: String?, val dir: String?, val disp: String) : Result()
     object Rejected : Result()
   }
 
   private class Partial(
-    val file: File,
+    /** The temp file; null when the transfer continues in a QUIC partial ([writer]). */
+    val file: File?,
+    /** The QUIC partial's pending row (stage 2.7): never deleted from here, the QUIC side's six-hour rule owns it. */
+    val writer: PendingWriter?,
     val mime: String,
     val name: String?,
     val dir: String?,
@@ -96,7 +109,18 @@ class FileInbox(
       if (!dir.exists()) dir.mkdirs()
       // The id is peer-supplied: keep it to filename-safe characters so it can't traverse out of [dir].
       val safe = id.map { if (it.isLetterOrDigit() || it == '-' || it == '_') it else '_' }.joinToString("").take(64)
-      partial = Partial(File(dir, "in-$safe"), frame.mime, frame.name, frame.dir, frame.disp, frame.count)
+      val continuation = if (frame.disp == FileFrame.DISP_SAVE) bridge?.claimForWs(id, frame.count) else null
+      partial = if (continuation != null) {
+        // QUIC -> WebSocket: the chunks the QUIC partial already covers count as stored; the rest is written into the same row.
+        log("file: continuing a QUIC partial over the WebSocket path")
+        Partial(null, continuation.writer, frame.mime, frame.name, frame.dir, frame.disp, frame.count).also {
+          for (seq in 0 until continuation.coveredChunks) it.seen.add(seq)
+          it.contiguous = continuation.coveredChunks
+          it.bytes = continuation.coveredChunks.toLong() * FileFrame.CHUNK_RAW_BYTES
+        }
+      } else {
+        Partial(File(dir, "in-$safe"), null, frame.mime, frame.name, frame.dir, frame.disp, frame.count)
+      }
       partials[id] = partial
     }
     if (partial.count != frame.count) {
@@ -113,9 +137,15 @@ class FileInbox(
         return Result.Rejected
       }
       try {
-        RandomAccessFile(partial.file, "rw").use { raf ->
-          raf.seek(frame.seq.toLong() * FileFrame.CHUNK_RAW_BYTES)
-          raf.write(frame.bytes)
+        val offset = frame.seq.toLong() * FileFrame.CHUNK_RAW_BYTES
+        val writer = partial.writer
+        if (writer != null) {
+          writer.write(offset, frame.bytes)
+        } else {
+          RandomAccessFile(partial.file!!, "rw").use { raf ->
+            raf.seek(offset)
+            raf.write(frame.bytes)
+          }
         }
       } catch (e: Exception) {
         log("file: couldn't write chunk ${frame.seq} of $id: ${e.message}")
@@ -133,7 +163,18 @@ class FileInbox(
     // How many chunks arrived twice: a resumed transfer re-sends only the few that were in flight when
     // it stopped, a retry that couldn't resume re-sends everything it had already delivered.
     log("file: $id complete — ${partial.count} chunks, ${partial.resent} re-sent")
-    return Result.Done(Completed(partial.file, partial.mime, partial.name, partial.dir, partial.disp))
+    val writer = partial.writer
+    if (writer != null) {
+      val size = try { writer.length() } catch (e: Exception) { -1L }
+      writer.close()
+      val uri = bridge?.publishFromWs(id)
+      if (uri == null) {
+        bridge?.wsDone(id)
+        return Result.Rejected
+      }
+      return Result.DoneInPlace(uri, size, partial.mime, partial.name, partial.dir, partial.disp)
+    }
+    return Result.Done(Completed(partial.file!!, partial.mime, partial.name, partial.dir, partial.disp))
   }
 
   /** Drop transfers whose sender went away for good (idle past [ttlMs]), so a dead Mac can't leave
@@ -159,7 +200,34 @@ class FileInbox(
   }
 
   private fun discard(id: String) {
-    partials.remove(id)?.file?.delete()
+    val partial = partials.remove(id) ?: return
+    val writer = partial.writer
+    if (writer != null) {
+      // A QUIC partial keeps its row: only the QUIC side's six-hour rule deletes it.
+      runCatching { writer.close() }
+      bridge?.wsDone(id)
+    } else {
+      partial.file?.delete()
+    }
+  }
+
+  /**
+   * Stage 2.7, WebSocket -> QUIC: lets the QUIC receiver take over what this inbox holds for [id]. Not while it is being written (a chunk
+   * arrived less than [quietForMs] ago): [WsRelease.Busy]. A transfer that already lives in a QUIC partial is just let go (the QUIC side
+   * finds its row). Otherwise the temp file leaves this inbox for good and the caller owns it.
+   */
+  @Synchronized
+  override fun release(id: String, quietForMs: Long): WsRelease {
+    val partial = partials[id] ?: return WsRelease.None
+    if (System.currentTimeMillis() - partial.touched < quietForMs) return WsRelease.Busy
+    partials.remove(id)
+    val writer = partial.writer
+    if (writer != null) {
+      runCatching { writer.close() }
+      bridge?.wsDone(id)
+      return WsRelease.None
+    }
+    return WsRelease.Released(partial.file!!, partial.contiguous)
   }
 
   /** Delete temp files older than [olderThanMs]. */

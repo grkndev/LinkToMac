@@ -41,6 +41,18 @@ interface PendingStore {
 
   /** Our pending rows under `Download/Link to Mac%`: the janitor's candidates. */
   fun ownPending(): List<Row>
+
+  /** The row opened for writing at any offset from plain Kotlin (stage 2.7: the WebSocket path writing into a QUIC partial, and a WebSocket
+   *  partial being copied into a new row); null when it cannot be opened. */
+  fun openWriter(row: Long): PendingWriter?
+}
+
+/** One open pending row. Writes land at [offset]; the file is never shortened (the surplus of a resume is overwritten by what arrives). */
+interface PendingWriter : java.io.Closeable {
+  fun write(offset: Long, bytes: ByteArray, length: Int = bytes.size)
+
+  /** What the file really holds right now. */
+  fun length(): Long
 }
 
 class MediaStorePendingStore(private val ctx: Context) : PendingStore {
@@ -80,6 +92,25 @@ class MediaStorePendingStore(private val ctx: Context) : PendingStore {
     "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? AND ${MediaStore.MediaColumns.IS_PENDING}=1 AND ${MediaStore.MediaColumns.OWNER_PACKAGE_NAME}=?",
     arrayOf("Download/Link to Mac%", ctx.packageName),
   )
+
+  override fun openWriter(row: Long): PendingWriter? {
+    val pfd = resolver.openFileDescriptor(rowUri(row), "rw") ?: return null
+    val channel = java.io.FileOutputStream(pfd.fileDescriptor).channel
+    return object : PendingWriter {
+      override fun write(offset: Long, bytes: ByteArray, length: Int) {
+        val buffer = java.nio.ByteBuffer.wrap(bytes, 0, length)
+        var at = offset
+        while (buffer.hasRemaining()) at += channel.write(buffer, at)
+      }
+
+      override fun length(): Long = channel.size()
+
+      override fun close() {
+        runCatching { channel.close() }
+        runCatching { pfd.close() }
+      }
+    }
+  }
 
   private fun rowUri(row: Long): Uri = ContentUris.withAppendedId(collection, row)
 
