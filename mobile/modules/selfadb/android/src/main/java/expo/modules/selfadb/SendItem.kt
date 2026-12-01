@@ -27,6 +27,8 @@ class SendItem(
   val source: String? = null,
   /** The Files-screen row this send updates (a retry reuses the failed row instead of adding another). */
   val historyId: String? = null,
+  /** Opens the bytes as a file descriptor the QUIC sender can hand to the core (null: this item can only go over the WebSocket path). The caller detaches it. */
+  val openFd: (() -> android.os.ParcelFileDescriptor)? = null,
 ) {
   /** Chunks the file splits into (a zero-byte file still has none to send; callers reject it first). */
   val chunkCount: Int

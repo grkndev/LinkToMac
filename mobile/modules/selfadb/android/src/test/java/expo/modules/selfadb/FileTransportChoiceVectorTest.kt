@@ -90,15 +90,6 @@ class FileTransportChoiceVectorTest {
     }
   }
 
-  /** Until the QUIC file stream exists (stage 2.5) a QUIC verdict cannot be acted on: the call sites use `effective`. */
-  @Test fun whileQuicFilesAreNotServedQuicEffectivelyMeansTheWebSocketPath() {
-    assertFalse(FileTransportChoice.QUIC_FILES_SERVED)
-    assertEquals(FileTransportChoice.WS, FileTransportChoice.QUIC.effective)
-    assertEquals(FileTransportChoice.WS, FileTransportChoice.WS.effective)
-    assertEquals(FileTransportChoice.WAIT_FOR_LAN, FileTransportChoice.WAIT_FOR_LAN.effective)
-    assertEquals(FileTransportChoice.TOO_LARGE, FileTransportChoice.TOO_LARGE.effective)
-  }
-
   @Test fun theLogWordsAreFixedSentencesWithNothingAboutTheFile() {
     assertEquals("quic", FileTransportChoice.QUIC.logWord)
     assertEquals("ws", FileTransportChoice.WS.logWord)

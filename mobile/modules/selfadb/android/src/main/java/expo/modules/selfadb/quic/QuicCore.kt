@@ -65,6 +65,28 @@ interface QuicFileEvents {
    * stream that broke). Has a body so the receivers of the file events that never send (the inbound glue, test doubles) need not implement it.
    */
   fun onTestFileSent(ok: Boolean, have: Long, ms: Long, code: Int) {}
+
+  /** (stage 2.5) How far the file sent under [key] has come: bytes taken from the source, a resume's skipped bytes included. Not delivery. */
+  fun onFileProgress(key: Long, done: Long) {}
+
+  /**
+   * (stage 2.5) The send under [key] is over; **every [QuicCore.sendFile] that started ends with exactly one of these, before `onClosed`**.
+   * [kind]: 0 = delivered ([have] = what the Mac already held, [ms] = the whole transfer), 1 = the Mac refused ([code] is a
+   * [QuicFileStream.WireError] number), 2 = cancelled, 3 = the stream or link broke (or the file ran short).
+   */
+  fun onFileSent(key: Long, kind: Int, have: Long, ms: Long, code: Int) {}
+}
+
+/** Where [QuicCore.sendFile] left the descriptor it was given. */
+enum class SendStart {
+  /** The core took it: progress and exactly one verdict follow. */
+  STARTED,
+
+  /** The core refused to start and has already closed the descriptor: the caller must NOT close it again. */
+  CLOSED,
+
+  /** It never reached the core (no library, a stale one, no session): the descriptor is still the caller's to close. */
+  NOT_REACHED,
 }
 
 /** Why [QuicCore.connect] did not start a client (the Rust side validated what Kotlin handed over). */
@@ -154,6 +176,24 @@ object QuicCore {
    */
   fun sendTestFile(handle: Long, size: Long, id: String, name: String): Boolean = guarded(false) { nativeSendTestFile(handle, size, id, name) }
 
+  /**
+   * (stage 2.5) Sends the file behind [fd] to the Mac under `id`/`name`/`dir`/`mime`/`size`/`mtime` over a new bidirectional stream. [fd] is a
+   * detached descriptor (`ParcelFileDescriptor.detachFd`): from this call on it is the core's, see [SendStart]. Progress and the verdict
+   * arrive as [QuicFileEvents.onFileProgress] / [QuicFileEvents.onFileSent] under [key], which the caller keeps unique.
+   */
+  fun sendFile(handle: Long, key: Long, id: String, name: String, dir: String?, mime: String, size: Long, mtime: Long, fd: Int): SendStart {
+    if (!isAvailable()) return SendStart.NOT_REACHED
+    return try {
+      if (nativeSendFile(handle, key, id, name, dir, mime, size, mtime, fd)) SendStart.STARTED else SendStart.CLOSED
+    } catch (e: UnsatisfiedLinkError) {
+      loadFailure = e.javaClass.simpleName
+      SendStart.NOT_REACHED
+    }
+  }
+
+  /** Stops the send under [key]: the stream is reset (the Mac keeps what it has) and the send ends with a `cancelled` verdict. */
+  fun cancelFile(handle: Long, key: Long): Boolean = guarded(false) { nativeCancelFile(handle, key) }
+
   /** Closes and forgets [handle]. Waits (a few seconds at most) for the close to leave the socket, so call it off the main thread. */
   fun close(handle: Long, code: Int = 0) {
     guarded(Unit) { nativeClose(handle, code) }
@@ -201,6 +241,12 @@ object QuicCore {
   @JvmStatic private external fun nativeFileFinish(handle: Long, key: Long, err: Int): Boolean
 
   @JvmStatic private external fun nativeSendTestFile(handle: Long, size: Long, id: String, name: String): Boolean
+
+  @JvmStatic private external fun nativeSendFile(
+    handle: Long, key: Long, id: String, name: String, dir: String?, mime: String, size: Long, mtime: Long, fd: Int,
+  ): Boolean
+
+  @JvmStatic private external fun nativeCancelFile(handle: Long, key: Long): Boolean
 
   @JvmStatic private external fun nativeClose(handle: Long, code: Int)
 }

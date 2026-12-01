@@ -16,6 +16,8 @@ interface QuicTransport {
   fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean
   fun fileFinish(handle: Long, key: Long, err: Int): Boolean
   fun sendTestFile(handle: Long, size: Long, id: String, name: String): Boolean
+  fun sendFile(handle: Long, key: Long, id: String, name: String, dir: String?, mime: String, size: Long, mtime: Long, fd: Int): SendStart
+  fun cancelFile(handle: Long, key: Long): Boolean
   fun close(handle: Long, code: Int)
 }
 
@@ -29,6 +31,9 @@ object QuicCoreTransport : QuicTransport {
   override fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int) = QuicCore.fileDecide(handle, key, have, fd, err)
   override fun fileFinish(handle: Long, key: Long, err: Int) = QuicCore.fileFinish(handle, key, err)
   override fun sendTestFile(handle: Long, size: Long, id: String, name: String) = QuicCore.sendTestFile(handle, size, id, name)
+  override fun sendFile(handle: Long, key: Long, id: String, name: String, dir: String?, mime: String, size: Long, mtime: Long, fd: Int) =
+    QuicCore.sendFile(handle, key, id, name, dir, mime, size, mtime, fd)
+  override fun cancelFile(handle: Long, key: Long) = QuicCore.cancelFile(handle, key)
   override fun close(handle: Long, code: Int) = QuicCore.close(handle, code)
 }
 
@@ -52,7 +57,7 @@ class QuicManager(
   private val post: (Runnable) -> Unit,
   private val ticker: Ticker,
   private val now: () -> Long,
-) : QuicEvents, QuicFileEvents, FileLink {
+) : QuicEvents, QuicFileEvents, FileLink, FileOut {
   interface Ticker {
     fun schedule(delayMs: Long, task: Runnable)
     fun cancel()
@@ -93,7 +98,13 @@ class QuicManager(
   @Volatile var onEnded: ((QuicSession.End) -> Unit)? = null
   private var endReported = false
 
+  /** Where the verdicts and progress of the files THIS side sends go (stage 2.5). Called on the Rust client's thread. */
+  @Volatile var outbound: QuicFileOutEvents? = null
+
   @Volatile private var handle = 0L
+
+  /** Callers of [ensureFileSession] still waiting for a session; touched only on the manager's thread. */
+  private val sessionWaiters = ArrayList<java.util.concurrent.CompletableFuture<Boolean>>()
 
   private val tickTask = Runnable { post { run(session.tick(now())) } }
 
@@ -157,6 +168,58 @@ class QuicManager(
     )
   }
 
+  // ---- files this side sends (stage 2.5) ----
+
+  override fun ensureFileSession(timeoutMs: Long): Boolean {
+    if (state == QuicSession.State.Connected) return true
+    val future = java.util.concurrent.CompletableFuture<Boolean>()
+    post {
+      if (state == QuicSession.State.Connected) {
+        future.complete(true)
+      } else {
+        sessionWaiters += future
+        val inProgress = state == QuicSession.State.AwaitingOffer || state == QuicSession.State.Connecting
+        if (!inProgress) {
+          val refusal = session.localRequestRefusal(QuicKind.FILE, onLan())
+          if (refusal != null) {
+            lastOutcome = refusalSentence(refusal)
+            resolveSessionWaiters(false)
+          } else {
+            run(session.request(QuicKind.FILE, UUID.randomUUID().toString(), onLan(), now()))
+          }
+        }
+      }
+    }
+    return try {
+      future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+    } catch (e: java.util.concurrent.TimeoutException) {
+      false
+    } catch (e: java.util.concurrent.ExecutionException) {
+      false
+    }
+  }
+
+  private fun resolveSessionWaiters(result: Boolean) {
+    sessionWaiters.forEach { it.complete(result) }
+    sessionWaiters.clear()
+  }
+
+  override fun sendFile(key: Long, header: QuicFileStream.Header, fd: Int): SendStart {
+    val current = handle
+    if (current == 0L) return SendStart.NOT_REACHED
+    return transport.sendFile(current, key, header.id, header.name, header.dir, header.mime, header.size, header.mtime, fd)
+  }
+
+  override fun cancelFile(key: Long): Boolean = handle != 0L && transport.cancelFile(handle, key)
+
+  override fun onFileProgress(key: Long, done: Long) {
+    outbound?.onFileProgress(key, done)
+  }
+
+  override fun onFileSent(key: Long, kind: Int, have: Long, ms: Long, code: Int) {
+    outbound?.onFileSent(key, kind, have, ms, code)
+  }
+
   // ---- files the Mac pushes (stage 2.3): the events go straight to `files`, the answers go to the core ----
 
   override fun onFileOffer(key: Long, id: String, name: String, dir: String?, mime: String, size: Long, mtime: Long) {
@@ -201,6 +264,8 @@ class QuicManager(
     state = session.state
     if (state != QuicSession.State.Connected) stats = null
     describe(state)?.let { lastOutcome = it }
+    // A caller waiting for a session hears the end of the wait: open (true) or over before it opened (false).
+    if (state == QuicSession.State.Connected) resolveSessionWaiters(true) else if (state is QuicSession.State.Ended) resolveSessionWaiters(false)
     val ended = state
     if (ended is QuicSession.State.Ended) {
       if (!endReported) {

@@ -28,6 +28,10 @@
 //!   file-stall   (stage 2.4) --size N (default 1 MiB): header, a third of the body, then NOTHING for --wait SECS (default 5), then the rest: the
 //!                transfer must finish ok even when the session's idle limit is shorter than the pause (a transfer in progress is not idle)
 //!   file-short   (stage 2.4) the header says --size N (default 100000) but only N-1 bytes follow before the stream is closed: the Mac must answer `size`
+//!   recv         (stage 2.5) the PHONE's side of a file the Mac sends: waits (--wait SECS, default 20) for a file stream, holds --have N bytes
+//!                already (default 0, a resume), receives the rest and checks it against the test pattern. --expect ok (default) | a code
+//!                (the phone refuses the file with it) | broken (the Mac drops the stream: this must see the stream break). --delay SECS
+//!                waits that long before answering the header. Prints `have=<n> bytes=<n> size=<n>` on ok.
 //!
 //! Not part of the Android library: an example, built only with `cargo build --example echo_client`.
 
@@ -36,7 +40,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use quic_core::file::{
-    encode_header, message_length, parse_have, parse_result, pattern_byte, send_file, FinalResult, HaveResult, Header, PatternReader, Refusal, SendError, WireError,
+    classify_incoming, encode_header, message_length, parse_have, parse_result, pattern_byte, receive_file, send_file, FinalResult, HaveResult, Header, Incoming, PatternReader,
+    ReceiveError, Refusal, SendError, WireError,
 };
 use quic_core::params::decode_token;
 use quic_core::pin::{client_config, parse_fingerprint_hex, FINGERPRINT_LEN, SERVER_NAME};
@@ -57,6 +62,8 @@ struct Args {
     id: Option<String>,
     name: Option<String>,
     expect: Option<String>,
+    have: Option<u64>,
+    delay: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -79,6 +86,8 @@ fn parse_args() -> Result<Args, String> {
             "--id" => args.id = Some(value),
             "--name" => args.name = Some(value),
             "--expect" => args.expect = Some(value),
+            "--have" => args.have = Some(value.parse().map_err(|e| format!("--have: {e}"))?),
+            "--delay" => args.delay = Some(value.parse().map_err(|e| format!("--delay: {e}"))?),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -405,6 +414,66 @@ async fn file(args: &Args) -> Res<String> {
     })
 }
 
+async fn recv(args: &Args) -> Res<String> {
+    use std::sync::{Arc, Mutex};
+    let (addr, fp, tok) = need(args)?;
+    let have = args.have.unwrap_or(0);
+    let expect = args.expect.clone().unwrap_or_else(|| "ok".into());
+    let refuse = WireError::from_wire(&expect);
+    let delay = Duration::from_secs(args.delay.unwrap_or(0));
+    let s = authenticate(addr, &fp, &tok).await?;
+    // Network.framework reserves a byte-less server-initiated stream first (plan 2.2, item 7): `Ignored`, skipped like the real client does.
+    let deadline = Instant::now() + Duration::from_secs(args.wait.unwrap_or(20));
+    let (mut send, mut recv, seed) = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let (send, mut recv) = timeout(left, s.conn.accept_bi()).await??;
+        match classify_incoming(&mut recv, Duration::from_secs(2)).await {
+            Incoming::File(seed) => break (send, recv, seed),
+            Incoming::Ignored => continue,
+            Incoming::Other(_) => return Err("the stream the Mac opened is not a file stream".into()),
+        }
+    };
+    type Kept = Arc<Mutex<Option<(Vec<u8>, Header)>>>;
+    let kept: Kept = Arc::new(Mutex::new(None));
+    let out = Arc::clone(&kept);
+    let result = receive_file(
+        &mut recv,
+        &mut send,
+        &seed,
+        move |_: Header| async move {
+            tokio::time::sleep(delay).await;
+            refuse.map_or(Ok((have, Vec::<u8>::new())), Err)
+        },
+        move |bytes: Vec<u8>, header: Header| async move {
+            *out.lock().unwrap() = Some((bytes, header));
+            Ok(())
+        },
+    )
+    .await;
+    // The real phone keeps the session open; closing the connection at once would cut the receipt off before the Mac has read it.
+    if expect != "broken" {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+    shutdown(&s.conn, &s.endpoint, 0, b"done").await;
+    match (expect.as_str(), result) {
+        ("broken", Err(ReceiveError::Io(_))) => Ok("the stream broke as expected".into()),
+        ("broken", other) => Err(format!("expected a broken stream, got {other:?}").into()),
+        (_, Err(ReceiveError::Refused(code))) if refuse == Some(code) => Ok(format!("refused as expected ({expect})")),
+        (_, Err(e)) => Err(format!("receiving failed: {e:?}").into()),
+        (_, Ok(received)) => {
+            if refuse.is_some() {
+                return Err(format!("expected a refusal ({expect}) but the file was received").into());
+            }
+            let (body, header) = kept.lock().unwrap().take().ok_or("nothing was kept")?;
+            let want: Vec<u8> = (have..header.size).map(pattern_byte).collect();
+            if body != want {
+                return Err(format!("the body does not match the pattern ({} bytes, wanted {})", body.len(), want.len()).into());
+            }
+            Ok(format!("ok have={} bytes={} size={} name={}", received.have, received.bytes_received, header.size, header.name))
+        }
+    }
+}
+
 async fn file_many(args: &Args) -> Res<String> {
     let (addr, fp, tok) = need(args)?;
     let s = authenticate(addr, &fp, &tok).await?;
@@ -536,6 +605,7 @@ fn main() -> ExitCode {
             "file-short" => file_short(&args).await,
             "file-cut" => file_cut(&args).await,
             "file-stall" => file_stall(&args).await,
+            "recv" => recv(&args).await,
             other => Err(format!("unknown scenario {other}").into()),
         }
     });

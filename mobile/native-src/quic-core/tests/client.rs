@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use quic_core::channel::QuicChannel;
-use quic_core::client::{Client, Event, EventSink, FileDecision, Timeouts};
+use quic_core::client::{Client, Event, EventSink, FileDecision, SendResult, Timeouts};
 use quic_core::error::ErrorCode;
 use quic_core::file::{encode_header, parse_result, send_file, FinalResult, Header, Refusal, SendError, Sent, WireError};
 use quic_core::params::{encode_token, ConnectParams};
@@ -956,5 +956,188 @@ mod files {
         assert_eq!(code, Some(WireError::BadId), "the receiver's own id check answers, whatever the sender thinks of the id");
         receiver.join().unwrap();
         client.close(0);
+    }
+
+    // ---------------------------------------------------------------- the real sender (stage 2.5)
+
+    /// A file holding `len` bytes of the shared test pattern, to be sent from a descriptor.
+    fn pattern_file(scratch: &Scratch, len: usize) -> File {
+        std::fs::write(&scratch.0, debug_pattern(len)).unwrap();
+        File::open(&scratch.0).unwrap()
+    }
+
+    /// A descriptor that cannot seek (a socket end), fed from a thread: what a content provider that streams hands over.
+    fn unseekable(bytes: Vec<u8>) -> File {
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let _ = writer.write_all(&bytes);
+        });
+        File::from(OwnedFd::from(reader))
+    }
+
+    fn sent_under(events: &mut Events, key: u64) -> SendResult {
+        match events.wait(WAIT, |e| matches!(e, Event::FileSent { key: k, .. } if *k == key)).expect("the sender never reported") {
+            Event::FileSent { result, .. } => result,
+            _ => unreachable!(),
+        }
+    }
+
+    fn progress_of(events: &Events, key: u64) -> Vec<u64> {
+        events.seen.iter().filter_map(|e| match e { Event::FileProgress { key: k, done } if *k == key => Some(*done), _ => None }).collect()
+    }
+
+    #[test]
+    fn a_file_from_a_descriptor_arrives_and_ok_follows_the_receipt() {
+        let (client, mut events, conn, _server) = session(fast());
+        let receiver = receive_on(conn, 0, None);
+        let scratch = Scratch::new();
+        let size = 5 * MIB + 17;
+        assert!(client.send_file(7, header(size), pattern_file(&scratch, size)));
+        let SendResult::Ok { have, ms } = sent_under(&mut events, 7) else { panic!("not delivered: {:?}", events.seen) };
+        assert_eq!(have, 0);
+        assert!(ms < 10_000);
+        let got = receiver.join().unwrap();
+        assert!(got.len() == size && got == debug_pattern(size), "the receiver did not get exactly the file ({} bytes of {size})", got.len());
+        let progress = progress_of(&events, 7);
+        assert!(!progress.is_empty(), "no progress was reported for a 5 MiB file");
+        assert!(progress.windows(2).all(|w| w[0] < w[1]), "progress must only grow: {progress:?}");
+        assert!(progress.iter().all(|d| *d <= size as u64));
+        client.close(0);
+    }
+
+    #[test]
+    fn a_resume_seeks_over_what_the_mac_holds_and_progress_starts_there() {
+        let (client, mut events, conn, _server) = session(fast());
+        let receiver = receive_on(conn, 2 * MIB as u64, None);
+        let scratch = Scratch::new();
+        let size = 4 * MIB + 5;
+        assert!(client.send_file(8, header(size), pattern_file(&scratch, size)));
+        let SendResult::Ok { have, .. } = sent_under(&mut events, 8) else { panic!("{:?}", events.seen) };
+        assert_eq!(have, 2 * MIB as u64);
+        let got = receiver.join().unwrap();
+        assert!(got.len() == size - 2 * MIB && got == debug_pattern(size)[2 * MIB..], "the rest did not line up ({} bytes)", got.len());
+        assert!(progress_of(&events, 8).iter().any(|d| *d >= 2 * MIB as u64), "the skipped bytes count as done");
+        client.close(0);
+    }
+
+    #[test]
+    fn a_source_that_cannot_seek_is_skipped_by_reading() {
+        let (client, mut events, conn, _server) = session(fast());
+        let receiver = receive_on(conn, MIB as u64, None);
+        let size = 3 * MIB + 9;
+        assert!(client.send_file(9, header(size), unseekable(debug_pattern(size))));
+        let SendResult::Ok { have, .. } = sent_under(&mut events, 9) else { panic!("{:?}", events.seen) };
+        assert_eq!(have, MIB as u64);
+        let got = receiver.join().unwrap();
+        assert!(got.len() == size - MIB && got == debug_pattern(size)[MIB..], "the rest did not line up ({} bytes)", got.len());
+        client.close(0);
+    }
+
+    #[test]
+    fn a_source_shorter_than_its_header_fails_and_does_not_look_delivered() {
+        let (client, mut events, conn, _server) = session(fast());
+        let receiver = receive_on(conn, 0, None);
+        let scratch = Scratch::new();
+        // The header promises 3 MiB; the file has 1 MiB (it changed after it was measured).
+        assert!(client.send_file(10, header(3 * MIB), pattern_file(&scratch, MIB)));
+        assert_eq!(sent_under(&mut events, 10), SendResult::Failed);
+        let _ = receiver.join();
+        client.close(0);
+    }
+
+    #[test]
+    fn the_macs_refusal_is_reported_with_its_code_and_the_descriptor_is_closed() {
+        let (client, mut events, conn, _server) = session(fast());
+        let receiver = receive_on(conn, 0, Some(WireError::Space));
+        let scratch = Scratch::new();
+        assert!(client.send_file(11, header(10_000), pattern_file(&scratch, 10_000)));
+        assert_eq!(sent_under(&mut events, 11), SendResult::Refused(WireError::Space));
+        receiver.join().unwrap();
+        client.close(0);
+    }
+
+    #[test]
+    fn a_cancel_stops_the_send_and_the_mac_sees_the_stream_break() {
+        let (client, mut events, conn, _server) = session(fast());
+        // A receiver that answers `have = 0` and then stops reading: the flow-control window fills and the sender blocks mid-body.
+        let (broke_tx, broke_rx) = mpsc::channel();
+        let receiver = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let _ = quic_core::file::classify_incoming(&mut recv, Duration::from_secs(2)).await;
+                // The header follows the first byte; read it whole, then answer.
+                let mut head = vec![0u8; 2];
+                recv.read_exact(&mut head).await.unwrap();
+                let mut rest = vec![0u8; u16::from_be_bytes([head[0], head[1]]) as usize];
+                recv.read_exact(&mut rest).await.unwrap();
+                send.write_all(&quic_core::file::encode_have(0)).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(800)).await; // not reading: the sender fills the window
+                let mut sink = vec![0u8; 64 * 1024];
+                let broke = loop {
+                    match tokio::time::timeout(Duration::from_secs(5), recv.read(&mut sink)).await {
+                        Ok(Ok(Some(_))) => continue,
+                        Ok(Ok(None)) => break false,
+                        Ok(Err(_)) => break true,
+                        Err(_) => break false,
+                    }
+                };
+                let _ = broke_tx.send(broke);
+            })
+        });
+        let scratch = Scratch::new();
+        let size = 256 * MIB;
+        assert!(client.send_file(12, header(size), pattern_file(&scratch, size)));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!events.seen.iter().any(|e| matches!(e, Event::FileSent { .. })), "the send cannot be over: nobody reads it");
+        assert!(client.cancel_file(12));
+        assert_eq!(sent_under(&mut events, 12), SendResult::Cancelled);
+        assert!(broke_rx.recv_timeout(WAIT).unwrap(), "the Mac must see the stream reset, not a clean end");
+        receiver.join().unwrap();
+        client.close(0);
+    }
+
+    #[test]
+    fn a_cancel_for_an_unknown_or_finished_key_does_nothing() {
+        let (client, mut events, conn, _server) = session(fast());
+        let receiver = receive_on(conn, 0, None);
+        let scratch = Scratch::new();
+        assert!(client.send_file(13, header(1_000), pattern_file(&scratch, 1_000)));
+        assert!(matches!(sent_under(&mut events, 13), SendResult::Ok { .. }));
+        assert!(client.cancel_file(13), "the command is accepted");
+        assert!(client.cancel_file(999));
+        receiver.join().unwrap();
+        events.wait(Duration::from_millis(300), |_| false); // let anything late arrive (it is kept in `seen`)
+        let ends = events.seen.iter().filter(|e| matches!(e, Event::FileSent { .. })).count();
+        assert_eq!(ends, 1, "exactly one verdict per send, and a late cancel adds none");
+        client.close(0);
+    }
+
+    #[test]
+    fn a_connection_that_dies_mid_send_reports_failed_before_closed() {
+        let (client, mut events, conn, _server) = session(fast());
+        let killer = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let _ = quic_core::file::classify_incoming(&mut recv, Duration::from_secs(2)).await;
+                let mut head = vec![0u8; 2];
+                recv.read_exact(&mut head).await.unwrap();
+                let mut rest = vec![0u8; u16::from_be_bytes([head[0], head[1]]) as usize];
+                recv.read_exact(&mut rest).await.unwrap();
+                send.write_all(&quic_core::file::encode_have(0)).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                conn.close(7u32.into(), b"gone");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            })
+        });
+        let scratch = Scratch::new();
+        let size = 64 * MIB;
+        assert!(client.send_file(14, header(size), pattern_file(&scratch, size)));
+        assert_eq!(sent_under(&mut events, 14), SendResult::Failed);
+        events.wait(WAIT, |e| matches!(e, Event::Closed(_))).expect("closed");
+        let at = |pred: &dyn Fn(&Event) -> bool| events.seen.iter().position(pred).unwrap();
+        assert!(at(&|e| matches!(e, Event::FileSent { .. })) < at(&|e| matches!(e, Event::Closed(_))));
+        killer.join().unwrap();
     }
 }

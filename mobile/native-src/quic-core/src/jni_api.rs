@@ -19,9 +19,9 @@ use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 
 use crate::channel::QuicChannel;
-use crate::client::{Client, Event, EventSink, FileDecision, Stats, Timeouts};
+use crate::client::{Client, Event, EventSink, FileDecision, SendResult, Stats, Timeouts};
 use crate::error::ErrorCode;
-use crate::file::WireError;
+use crate::file::{Header, WireError};
 use crate::params::{ConnectParams, ParamError};
 
 /// Why `nativeConnect` returned no handle (negative values).
@@ -208,6 +208,23 @@ impl JniSink {
                     JValueOwned::Int(code.map_or(0, WireError::number)),
                 ])
             }),
+            Event::FileProgress { key, done } => self.call("onFileProgress", "(JJ)V", |_| Some(vec![JValueOwned::Long(key as jlong), JValueOwned::Long(done as jlong)])),
+            // kind: 0 = delivered (`have`, `ms` are meaningful), 1 = the Mac refused (`code` is the WireError number), 2 = cancelled, 3 = broke.
+            Event::FileSent { key, result } => self.call("onFileSent", "(JIJJI)V", |_| {
+                let (kind, have, ms, code) = match result {
+                    SendResult::Ok { have, ms } => (0, have, ms, 0),
+                    SendResult::Refused(code) => (1, 0, 0, code.number()),
+                    SendResult::Cancelled => (2, 0, 0, 0),
+                    SendResult::Failed => (3, 0, 0, 0),
+                };
+                Some(vec![
+                    JValueOwned::Long(key as jlong),
+                    JValueOwned::Int(kind),
+                    JValueOwned::Long(have as jlong),
+                    JValueOwned::Long(ms as jlong),
+                    JValueOwned::Int(code),
+                ])
+            }),
             // 0 = ended cleanly (we or the peer); otherwise the error code number.
             Event::Closed(code) => self.call("onClosed", "(I)V", |_| Some(vec![JValueOwned::Int(code.map_or(0, ErrorCode::as_i32))])),
         }
@@ -368,6 +385,39 @@ pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeSendTestFil
     let (Some(id), Some(name)) = (read_string(&mut env, &id), read_string(&mut env, &name)) else { return JNI_FALSE };
     let Ok(size) = u64::try_from(size) else { return JNI_FALSE };
     flag(with_client(handle, false, |client| client.send_test_file(size, &id, &name)))
+}
+
+/// JNI: `QuicCore.nativeSendFile(handle, key, id, name, dir, mime, size, mtime, fd): Boolean`: sends the file behind `fd` to the Mac (stage 2.5),
+/// see [`quic_core::client::Client::send_file`]. The descriptor is OURS from the moment it arrives, so every way out closes it unless the
+/// client took it; progress and the end come back as `onFileProgress` / `onFileSent`.
+#[no_mangle]
+pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeSendFile(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    key: jlong,
+    id: JString,
+    name: JString,
+    dir: JString,
+    mime: JString,
+    size: jlong,
+    mtime: jlong,
+    fd: jint,
+) -> jboolean {
+    use std::os::fd::FromRawFd;
+    // SAFETY: Kotlin passes a descriptor it detached (`ParcelFileDescriptor.detachFd`) and never touches again; -1 means none.
+    let file = (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) });
+    let (Some(id), Some(name), Some(mime)) = (read_string(&mut env, &id), read_string(&mut env, &name), read_string(&mut env, &mime)) else { return JNI_FALSE };
+    let dir = if dir.is_null() { None } else { read_string(&mut env, &dir) };
+    let (Some(file), Ok(size), Ok(mtime), Ok(key)) = (file, u64::try_from(size), u64::try_from(mtime), u64::try_from(key)) else { return JNI_FALSE };
+    let header = Header { dir, id, mime, mtime, name, size };
+    flag(with_client(handle, false, move |client| client.send_file(key, header, file)))
+}
+
+/// JNI: `QuicCore.nativeCancelFile(handle, key): Boolean`: stops the send under `key` (stage 2.5).
+#[no_mangle]
+pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeCancelFile(_env: JNIEnv, _class: JClass, handle: jlong, key: jlong) -> jboolean {
+    flag(with_client(handle, false, |client| client.cancel_file(key as u64)))
 }
 
 /// JNI: `QuicCore.nativeFileFinish(handle, key, err): Boolean`: answers an `onFileWritten` (`err` 0 = the file is in its final place).

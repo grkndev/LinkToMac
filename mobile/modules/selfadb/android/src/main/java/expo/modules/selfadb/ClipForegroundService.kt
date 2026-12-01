@@ -56,6 +56,7 @@ import expo.modules.selfadb.quic.QuicControl
 import expo.modules.selfadb.quic.QuicCore
 import expo.modules.selfadb.quic.QuicFileInbound
 import expo.modules.selfadb.quic.QuicFileReceiver
+import expo.modules.selfadb.quic.QuicFileSender
 import expo.modules.selfadb.quic.QuicFileStream
 import expo.modules.selfadb.quic.QuicGate
 import expo.modules.selfadb.quic.QuicKind
@@ -817,7 +818,10 @@ class ClipForegroundService : Service() {
       val path = paths[i]
       if (path.isNotEmpty()) {
         val file = File(path)
-        SendItem(name, mime, null, file.length(), file.lastModified() / 1000, { file.inputStream() }, staged = file)
+        SendItem(
+          name, mime, null, file.length(), file.lastModified() / 1000, { file.inputStream() }, staged = file,
+          openFd = { android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY) },
+        )
       } else {
         val uri = uris.getOrNull(i)?.let(Uri::parse) ?: return@mapNotNull null
         uriItem(uri, name, mime, null, sizes?.getOrNull(i) ?: -1L)
@@ -836,6 +840,7 @@ class ClipForegroundService : Service() {
         contentResolver.openInputStream(uri) ?: throw java.io.IOException("no stream for $uri")
       },
       source = source,
+      openFd = { contentResolver.openFileDescriptor(uri, "r") ?: throw java.io.IOException("no descriptor for $uri") },
     )
   }
 
@@ -860,7 +865,7 @@ class ClipForegroundService : Service() {
     return size to modified
   }
 
-  private fun SendItem.withHistoryId(id: String) = SendItem(name, mime, dir, size, mtime, open, staged, source, id)
+  private fun SendItem.withHistoryId(id: String) = SendItem(name, mime, dir, size, mtime, open, staged, source, id, openFd)
 
   /** Turn picker results into [SendItem]s: each file streams straight from its URI, a folder is
    *  walked (keeping its structure as `dir`). Returns the items plus anything left out and why.
@@ -886,6 +891,7 @@ class ClipForegroundService : Service() {
             size = w.doc.size, mtime = w.doc.modified,
             open = { contentResolver.openInputStream(docUri) ?: throw java.io.IOException("no stream for $docUri") },
             source = docUri.toString(),
+            openFd = { contentResolver.openFileDescriptor(docUri, "r") ?: throw java.io.IOException("no descriptor for $docUri") },
           )
         }
       } catch (e: Exception) {
@@ -1061,13 +1067,24 @@ class ClipForegroundService : Service() {
     val name = item.name
     val total = item.size
     if (total <= 0L) return "$name is empty"
-    if (total > FileFrame.MAX_TRANSFER_BYTES) return "$name is too large"
-    // Which path this file WOULD take (stage 2.1: the rule exists and is logged; QUIC files do not exist yet, so `effective` keeps it on the
-    // WebSocket path and the guards around it stay as they were). A fixed sentence: nothing about the file or the peer.
+    // Which path this file takes (stage 2.1's rule, acted on since stage 2.5). A fixed sentence in the log: nothing about the file or the peer.
     val verdict = FileTransportChoice.choose(
       if (ClipBus.onLan()) FileTransportChoice.Link.LAN else FileTransportChoice.Link.RELAY, macCaps.caps, total, isClipboardImage = false,
     )
-    ClipBus.log("files: transport choice ${verdict.logWord}, using ${verdict.effective.logWord}")
+    ClipBus.log("files: transport choice ${verdict.logWord}")
+    when (verdict) {
+      FileTransportChoice.QUIC -> {
+        // No size limit here. When no session can be had the file still goes the old way if that way can carry it.
+        when (val sent = sendOverQuic(item, onChunk)) {
+          is QuicSend.Done -> return sent.failure
+          QuicSend.Unavailable -> Unit
+        }
+        if (total > FileFrame.MAX_TRANSFER_BYTES) return "$name needs your Mac on the same Wi-Fi"
+      }
+      FileTransportChoice.WAIT_FOR_LAN -> return "$name is too large to send away from home: join your Mac's Wi-Fi"
+      FileTransportChoice.TOO_LARGE -> return "$name is too large"
+      FileTransportChoice.WS -> if (total > FileFrame.MAX_TRANSFER_BYTES) return "$name is too large"
+    }
     val count = item.chunkCount
     val id = item.transferId
     val t = Transfer(id)
@@ -1136,6 +1153,43 @@ class ClipForegroundService : Service() {
     } finally {
       transfer = null
     }
+  }
+
+  /** The file over a QUIC stream (stage 2.5): the same contract as the WebSocket loop (`null` = delivered, else a sentence; [CANCELLED] and
+   *  [MAC_STOPPED] mean what they mean there), or [QuicSend.Unavailable] when no session could be had and nothing was sent. */
+  private fun sendOverQuic(item: SendItem, onChunk: (sent: Int, count: Int) -> Unit): QuicSend {
+    val openFd = item.openFd ?: return QuicSend.Unavailable // an item that cannot give a descriptor stays on the WebSocket path
+    quic()
+    val sender = quicSender ?: return QuicSend.Unavailable
+    val count = item.chunkCount
+    val header = QuicFileStream.Header(item.dir, item.transferId, item.mime, item.mtime, item.name, item.size)
+    ClipBus.log("share -> Mac file over QUIC (${item.size} B)")
+    val outcome = sender.send(
+      header,
+      openFd = { openFd().detachFd() },
+      isCancelled = { shareCancelled },
+      onProgress = { done -> onChunk(QuicFileSender.chunksFor(done, count, FileFrame.CHUNK_RAW_BYTES), count) },
+    )
+    return when (outcome) {
+      is QuicFileSender.Outcome.Delivered -> { onChunk(count, count); QuicSend.Done(null) }
+      QuicFileSender.Outcome.Cancelled -> QuicSend.Done(CANCELLED)
+      QuicFileSender.Outcome.Broke -> QuicSend.Done(MAC_STOPPED)
+      QuicFileSender.Outcome.Unreadable -> QuicSend.Done("Couldn't read ${item.name}")
+      QuicFileSender.Outcome.NoSession -> QuicSend.Unavailable
+      is QuicFileSender.Outcome.Refused -> QuicSend.Done(
+        when (outcome.code) {
+          QuicFileStream.WireError.SPACE -> "${item.name}: your Mac is out of space"
+          QuicFileStream.WireError.BUSY, QuicFileStream.WireError.TOO_MANY -> "${item.name}: your Mac is busy receiving files"
+          else -> "${item.name}: your Mac couldn't save it"
+        },
+      )
+    }
+  }
+
+  /** How a QUIC attempt ended for [sendAsFile]: a verdict ([failure] null = delivered) or "no session, nothing was sent". */
+  private sealed class QuicSend {
+    class Done(val failure: String?) : QuicSend()
+    object Unavailable : QuicSend()
   }
 
   /** Read until [buf] is full or the stream ends — `InputStream.read` is allowed to return
@@ -1565,21 +1619,28 @@ class ClipForegroundService : Service() {
     }
   }
 
+  private var quicSender: QuicFileSender? = null
+
+  private fun quicFileSender(manager: QuicManager): QuicFileSender =
+    QuicFileSender(manager, closeFd = { android.os.ParcelFileDescriptor.adoptFd(it).close() }, log = { ClipBus.log(it) }).also { quicSender = it }
+
   private fun quic(): QuicManager = quicManager ?: synchronized(this) {
     quicManager ?: QuicManager.create(
       sendAction = { sendCmd(QuicControl.encode(it)) },
       lanHost = { conn?.activeLanHost() },
       onLan = { ClipBus.onLan() },
-      // Stage 1.7 serves only the debug `echo`; the file, screen and camera stages add their kinds.
-      supportedKinds = if (debuggable) setOf(QuicKind.ECHO) else emptySet(),
-      // A request from the Mac is accepted without asking only for the debug `echo`; the real approval UI comes with stage 2.
-      autoAcceptKinds = if (debuggable) setOf(QuicKind.ECHO) else emptySet(),
+      // Files are served in every build (stage 2.5); the debug `echo` only in debug builds; screen and camera add their kinds later.
+      supportedKinds = if (debuggable) setOf(QuicKind.FILE, QuicKind.ECHO) else setOf(QuicKind.FILE),
+      // A request from the Mac is accepted without asking for a file (the user already chose to send it); the debug `echo` too in debug builds.
+      autoAcceptKinds = if (debuggable) setOf(QuicKind.FILE, QuicKind.ECHO) else setOf(QuicKind.FILE),
       log = { ClipBus.log(it) },
     ).also { manager ->
       // The Mac's debug "QUIC test session": once we accepted it, run the echo check on it ourselves.
       manager.onMacRequestAccepted = { kind -> if (debuggable && kind == QuicKind.ECHO) QuicSelfTest(manager, ClipBus::log).attach() }
-      // The files the Mac pushes over QUIC: the receiver decides, the manager answers the core. Nothing is sent this way yet (stage 2.5 turns it on).
+      // The files the Mac pushes over QUIC: the receiver decides, the manager answers the core.
       manager.files = QuicFileInbound(quicFileReceiver, manager, quicFileExecutor, quicFileListener) { ClipBus.log(it) }
+      // The files this side sends over QUIC (stage 2.5): the sender waits for the core's verdicts, which the manager forwards.
+      manager.outbound = quicFileSender(manager)
       quicManager = manager
     }
   }
@@ -2088,6 +2149,7 @@ class ClipForegroundService : Service() {
     /** What [sendAsFile] returns (and what a cancelled [Transfer] records) when the user pressed
      *  Cancel — never shown as a failure, it ends the batch quietly. */
     private const val CANCELLED = "Cancelled"
+
 
     // Direct Share ids + categories. The categories must match res/xml/selfadb_shortcuts.xml
     // exactly or the system refuses to use the shortcut as a share target.

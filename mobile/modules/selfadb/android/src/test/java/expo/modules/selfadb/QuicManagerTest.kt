@@ -10,7 +10,10 @@ import expo.modules.selfadb.quic.QuicKind
 import expo.modules.selfadb.quic.QuicManager
 import expo.modules.selfadb.quic.QuicOffer
 import expo.modules.selfadb.quic.QuicRejectReason
+import expo.modules.selfadb.quic.QuicFileOutEvents
+import expo.modules.selfadb.quic.QuicFileStream
 import expo.modules.selfadb.quic.QuicSession
+import expo.modules.selfadb.quic.SendStart
 import expo.modules.selfadb.quic.QuicTransport
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -49,6 +52,12 @@ class QuicManagerTest {
     override fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean { calls += "fileDecide:$handle:$key:$have:$fd:$err"; return fileDecideResult }
     override fun fileFinish(handle: Long, key: Long, err: Int): Boolean { calls += "fileFinish:$handle:$key:$err"; return true }
     override fun sendTestFile(handle: Long, size: Long, id: String, name: String): Boolean { calls += "sendTestFile:$handle:$size:$id:$name"; return true }
+    var sendFileResult = SendStart.STARTED
+    override fun sendFile(handle: Long, key: Long, id: String, name: String, dir: String?, mime: String, size: Long, mtime: Long, fd: Int): SendStart {
+      calls += "sendFile:$handle:$key:$id:$name:${dir ?: "-"}:$mime:$size:$mtime:$fd"
+      return sendFileResult
+    }
+    override fun cancelFile(handle: Long, key: Long): Boolean { calls += "cancelFile:$handle:$key"; return true }
     override fun close(handle: Long, code: Int) { calls += "close:$handle:$code" }
   }
 
@@ -59,7 +68,7 @@ class QuicManagerTest {
     override fun cancel() { scheduledDelay = null; task = null }
   }
 
-  private class Rig(val transport: FakeTransport = FakeTransport()) {
+  private class Rig(val transport: FakeTransport = FakeTransport(), kinds: Set<QuicKind> = setOf(QuicKind.ECHO, QuicKind.FILE)) {
     var clock = 1_000L
     var lanHost: String? = "192.168.1.10"
     var onLan = true
@@ -72,8 +81,8 @@ class QuicManagerTest {
       sendAction = { sent += it },
       lanHost = { lanHost },
       onLan = { onLan },
-      supportedKinds = setOf(QuicKind.ECHO),
-      autoAcceptKinds = setOf(QuicKind.ECHO),
+      supportedKinds = kinds,
+      autoAcceptKinds = kinds,
       log = { logs += it },
       post = { it.run() },
       ticker = ticker,
@@ -236,8 +245,16 @@ class QuicManagerTest {
   @Test fun aRequestFromTheMacIsAnsweredUnsupported() {
     val rig = Rig()
     val other = "223e4567-e89b-12d3-a456-426614174000"
-    rig.manager.handle(QuicAction.Request(other, QuicKind.FILE))
+    rig.manager.handle(QuicAction.Request(other, QuicKind.CAST))
     assertEquals(listOf<QuicAction>(QuicAction.Reject(other, QuicRejectReason.UNSUPPORTED)), rig.sent)
+  }
+
+  @Test fun aFileRequestFromTheMacIsAcceptedWithoutAsking() {
+    val rig = Rig()
+    val sid = "223e4567-e89b-12d3-a456-426614174000"
+    rig.manager.handle(QuicAction.Request(sid, QuicKind.FILE))
+    assertEquals(listOf<QuicAction>(QuicAction.Accept(sid)), rig.sent)
+    assertEquals(listOf(QuicKind.FILE), rig.accepted)
   }
 
   // ---- what the client reports ----
@@ -339,7 +356,7 @@ class QuicManagerTest {
 
   @Test fun aMacRequestThatIsRefusedTellsNobodyAboutAnAcceptance() {
     val rig = Rig()
-    rig.manager.handle(QuicAction.Request("223e4567-e89b-12d3-a456-426614174000", QuicKind.FILE))
+    rig.manager.handle(QuicAction.Request("223e4567-e89b-12d3-a456-426614174000", QuicKind.CAST))
     assertTrue(rig.accepted.isEmpty())
   }
 
@@ -535,5 +552,104 @@ class QuicManagerTest {
       assertFalse("a log line contains $secret", everything.contains(secret))
     }
     assertNotNull(rig.logs.firstOrNull { it.contains("TokenRejected") })
+  }
+
+  // ---- files this side sends (stage 2.5) ----
+
+  private fun asyncEnsure(rig: Rig, timeoutMs: Long = 5_000): java.util.concurrent.Future<Boolean> =
+    java.util.concurrent.Executors.newSingleThreadExecutor().submit<Boolean> { rig.manager.ensureFileSession(timeoutMs) }
+
+  private fun fileRequestSid(rig: Rig): String {
+    val deadline = System.currentTimeMillis() + 2_000
+    while (rig.sent.isEmpty() && System.currentTimeMillis() < deadline) Thread.sleep(5)
+    return (rig.sent.first() as QuicAction.Request).sid
+  }
+
+  @Test fun anOpenSessionIsEnoughForAFileSend() {
+    val rig = connected()
+    assertTrue(rig.manager.ensureFileSession(50))
+    assertEquals(1, rig.sent.size) // only the echo request that opened it: nothing was asked again
+  }
+
+  @Test fun withoutASessionTheManagerAsksForAFileSessionAndTheWaitEndsWhenItIsOpen() {
+    val rig = Rig()
+    val waiting = asyncEnsure(rig)
+    val sid = fileRequestSid(rig)
+    assertEquals(QuicKind.FILE, (rig.sent.single() as QuicAction.Request).kind)
+    rig.manager.handle(offerFor(sid))
+    rig.transport.events!!.onConnected()
+    assertTrue(waiting.get(2, java.util.concurrent.TimeUnit.SECONDS))
+  }
+
+  @Test fun theWaitEndsFalseAtOnceWhenAFileSessionCannotBeMade() {
+    val rig = Rig().also { it.onLan = false }
+    assertFalse(rig.manager.ensureFileSession(5_000))
+    assertTrue("nobody is asked over the relay", rig.sent.isEmpty())
+    assertEquals(QuicSession.State.Idle, rig.manager.state)
+  }
+
+  @Test fun theWaitEndsFalseWhenTheMacRefusesTheRequest() {
+    val rig = Rig()
+    val waiting = asyncEnsure(rig)
+    val sid = fileRequestSid(rig)
+    rig.manager.handle(QuicAction.Reject(sid, QuicRejectReason.BUSY))
+    assertFalse(waiting.get(2, java.util.concurrent.TimeUnit.SECONDS))
+  }
+
+  @Test fun aBuildThatDoesNotServeFilesNeverAsks() {
+    val rig = Rig(kinds = setOf(QuicKind.ECHO))
+    assertFalse(rig.manager.ensureFileSession(5_000))
+    assertTrue(rig.sent.isEmpty())
+  }
+
+  @Test fun twoWaitersShareOneRequest() {
+    val rig = Rig()
+    val first = asyncEnsure(rig)
+    val sid = fileRequestSid(rig)
+    val second = asyncEnsure(rig)
+    Thread.sleep(100)
+    assertEquals("a second caller must not send a second request", 1, rig.sent.size)
+    rig.manager.handle(offerFor(sid))
+    rig.transport.events!!.onConnected()
+    assertTrue(first.get(2, java.util.concurrent.TimeUnit.SECONDS))
+    assertTrue(second.get(2, java.util.concurrent.TimeUnit.SECONDS))
+  }
+
+  @Test fun aFileGoesToTheOpenSessionWithItsHeaderFields() {
+    val rig = connected()
+    val header = QuicFileStream.Header("Photos/2024", "0a1b2c3d", "image/png", 1_700_000_000L, "a.png", 4_096L)
+    assertEquals(SendStart.STARTED, rig.manager.sendFile(5L, header, 42))
+    assertTrue(rig.transport.calls.contains("sendFile:7:5:0a1b2c3d:a.png:Photos/2024:image/png:4096:1700000000:42"))
+    assertTrue(rig.manager.cancelFile(5L))
+    assertTrue(rig.transport.calls.contains("cancelFile:7:5"))
+  }
+
+  @Test fun withoutASessionAFileNeverReachesTheCoreSoTheCallerKeepsTheDescriptor() {
+    val rig = Rig()
+    val header = QuicFileStream.Header(null, "0a1b2c3d", "x/y", 0L, "a", 1L)
+    assertEquals(SendStart.NOT_REACHED, rig.manager.sendFile(1L, header, 9))
+    assertFalse(rig.transport.calls.any { it.startsWith("sendFile") })
+    assertFalse(rig.manager.cancelFile(1L))
+  }
+
+  @Test fun theCoresReportsAboutSentFilesGoToTheOutboundListener() {
+    val rig = connected()
+    val seen = mutableListOf<String>()
+    rig.manager.outbound = object : QuicFileOutEvents {
+      override fun onFileProgress(key: Long, done: Long) { seen += "progress:$key:$done" }
+      override fun onFileSent(key: Long, kind: Int, have: Long, ms: Long, code: Int) { seen += "sent:$key:$kind:$have:$ms:$code" }
+    }
+    rig.manager.onFileProgress(3L, 1_048_576L)
+    rig.manager.onFileSent(3L, 0, 0L, 250L, 0)
+    assertEquals(listOf("progress:3:1048576", "sent:3:0:0:250:0"), seen)
+  }
+
+  @Test fun logsOfAFileSendHoldNoNameNoIdNoPath() {
+    val rig = connected()
+    val header = QuicFileStream.Header("Secret/Folder", "0a1b2c3d", "image/png", 1L, "payroll.xlsx", 10L)
+    rig.manager.sendFile(1L, header, 5)
+    rig.manager.cancelFile(1L)
+    val log = rig.logs.joinToString("\n")
+    for (secret in listOf("payroll", "Secret", "0a1b2c3d", "xlsx")) assertFalse("the log must not hold $secret", log.contains(secret))
   }
 }

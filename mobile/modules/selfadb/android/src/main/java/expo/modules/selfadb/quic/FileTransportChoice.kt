@@ -24,14 +24,7 @@ enum class FileTransportChoice(val logWord: String) {
   /** The link the file would travel on right now (the caller does not ask when there is no link at all). */
   enum class Link { LAN, RELAY }
 
-  /** What the call sites act on while QUIC files are not served yet: a [QUIC] verdict still goes over the WebSocket path. */
-  val effective: FileTransportChoice
-    get() = if (this == QUIC && !QUIC_FILES_SERVED) WS else this
-
   companion object {
-    /** Flipped to `true` in stage 2.5, when a QUIC file stream exists. */
-    const val QUIC_FILES_SERVED = false
-
     /** `size` null (or negative) = not known. The limit is the WebSocket path's own constant, so there is no second "1 GiB" to drift. */
     fun choose(link: Link, peerCaps: Set<String>, size: Long?, isClipboardImage: Boolean): FileTransportChoice {
       if (isClipboardImage) return WS

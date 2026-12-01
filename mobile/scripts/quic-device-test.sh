@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -41,6 +41,13 @@
 #   macfileresume (stage 2.4) pushes RESUME_MB (default 1024) megabytes, kills the Mac Debug app (SIGKILL) once 200 MB are in its inbox, starts it
 #             again with the same command line, pushes the same file again: `have` must be a positive multiple of 1 MiB, not more than was
 #             there, and the SHA-256 must be right.
+#   send2mac  (stage 2.5) the phone's REAL sender: a SEND_MB (default 200) megabyte pattern file is staged in the app's cache and sent like the share
+#             sheet's "Send as a File" does (debug SEND_FILE). It must go over QUIC (the phone's log says so), arrive with the right SHA-256 and leave
+#             no `.qpart`.
+#   send2phone (stage 2.5) the Mac's REAL sender (`linktomac://send-test`, the same `sendFilesToPhone` a drop uses): SEND_MB megabytes arrive in
+#             Downloads/Link to Mac with the right SHA-256, over QUIC (the phone's receiver logs `quic file: accepted`).
+#   send2macresume / send2phoneresume (stage 2.5) the same with RESUME_MB (default 1024) and a hard kill (the Mac app / the phone app) once 200 MB
+#             have arrived; sending the same file again must resume at a positive multiple of 1 MiB and end with the right SHA-256.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
 #
@@ -591,6 +598,170 @@ scenario_macfileresume() {
   end_file_session
 }
 
+# ---- stage 2.5: the REAL senders (no held session: the sender asks for its own) ----
+
+mac_app() { local pid; pid="$(mac_debug_pid)"; ps -o command= -p "$pid" 2>/dev/null | sed -n 's|^\(.*/LinkToMac\.app\)/Contents/MacOS/LinkToMac.*|\1|p'; }
+MAC_LOG_LINES() { wc -l <"$MAC_LOG" | tr -d ' '; }
+# A pattern file of `size` bytes, staged in the app's cache/outbox with a FIXED modification time (the transfer id includes it, so staging
+# the same name again is the same transfer: what a resume needs).
+stage_phone_file() { # name, size
+  local name="$1" size="$2" local_file
+  local_file="$(mktemp -t ltm-send)"
+  python3 - "$size" "$local_file" <<'PY'
+import sys
+size, path = int(sys.argv[1]), sys.argv[2]
+big = bytes((i * 31 + 7) % 251 for i in range(251)) * 4400
+with open(path, "wb") as f:
+    pos = 0
+    while pos < size:
+        n = min(1 << 20, size - pos); s = pos % 251; f.write(big[s:s + n]); pos += n
+PY
+  "${ADB[@]}" push "$local_file" "/data/local/tmp/$name" >/dev/null
+  rm -f "$local_file"
+  "${ADB[@]}" shell "chmod 644 /data/local/tmp/$name; run-as $PKG sh -c 'mkdir -p cache/outbox && cp /data/local/tmp/$name cache/outbox/$name && touch -d 2023-11-14T22:13:20 cache/outbox/$name'" \
+    || { bad "could not stage the file with run-as"; return 1; }
+  "${ADB[@]}" shell "rm -f /data/local/tmp/$name"
+}
+phone_send_staged() { debug_broadcast expo.modules.selfadb.SEND_FILE --es name "$1"; }
+send_line() { phone_log | grep -o 'quic file send: .*' | tail -1; }
+wait_send_line() { # seconds; prints the verdict
+  local v=""
+  for _ in $(seq 1 $(($1 * 2))); do sleep 0.5; v="$(send_line)"; [[ -n "$v" ]] && break; done
+  echo "$v"
+}
+mac_send_test() { # name, size: asks the Mac Debug app to send a pattern file to the phone through its real sender
+  open -a "$(mac_app)" "linktomac://send-test?size=$2&name=$1"
+}
+wait_mac_done() { # first log line number to look from, seconds; prints the "done" line
+  local from="$1" v=""
+  for _ in $(seq 1 $(($2 * 2))); do
+    sleep 0.5
+    v="$(tail -n +"$from" "$MAC_LOG" | grep -o '\[QuicSendTest\] done: .*' | tail -1)"
+    [[ -n "$v" ]] && break
+  done
+  echo "$v"
+}
+check_phone_named() { # file name, size, label
+  local name="$1" size="$2" label="$3" want got have
+  want="$(pattern_sha "$size")"; got="$(phone_sha "$name")"; have="$(phone_size "$name")"
+  if [[ "$have" == "$size" ]]; then ok "$label: the file in Downloads is $size bytes"; else bad "$label: the file is '${have:-missing}' bytes, expected $size"; fi
+  if [[ -n "$got" && "$got" == "$want" ]]; then ok "$label: SHA-256 matches the pattern"; else bad "$label: SHA-256 is '${got:-none}', expected $want"; fi
+}
+check_mac_named() { # file name, size, label
+  local name="$1" size="$2" label="$3" file want got have
+  file="$(mac_save)/$name"
+  have="$(mac_size "$file")"
+  if [[ "$have" == "$size" ]]; then ok "$label: the Mac's file is $size bytes"; else bad "$label: the Mac's file is '${have:-missing}' bytes, expected $size"; return; fi
+  want="$(pattern_sha "$size")"; got="$(mac_sha "$file")"
+  if [[ -n "$got" && "$got" == "$want" ]]; then ok "$label: SHA-256 matches the pattern"; else bad "$label: SHA-256 is '${got:-none}', expected $want"; fi
+  [[ "$(qparts)" == "0" ]] && ok "$label: no .qpart is left in the inbox folder" || bad "$label: $(qparts) .qpart file(s) are left in the inbox folder"
+}
+
+scenario_send2mac() {
+  need_debug_mac
+  local mb="${SEND_MB:-200}" size name v; size=$((mb * 1000 * 1000)); name="ltm-send-${RUN}.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  rm -f "$(mac_save)/$name"
+  stage_phone_file "$name" "$size" || return
+  "${ADB[@]}" logcat -c
+  phone_send_staged "$name"
+  v="$(wait_send_line 600)"; echo "   verdict: ${v:-none}"
+  keep_log
+  phone_log | grep -q 'files: transport choice quic' && ok "the file took the QUIC path" || bad "the phone did not choose QUIC for it"
+  if [[ "$v" == "quic file send: delivered have=0" ]]; then ok "the Mac said the file is in its final place"; else bad "verdict '${v:-none}'"; fi
+  check_mac_named "$name" "$size" "$mb MB"
+  rm -f "$(mac_save)/$name"
+  "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
+}
+
+scenario_send2phone() {
+  need_debug_mac
+  local mb="${SEND_MB:-200}" size name from v; size=$((mb * 1000 * 1000)); name="ltm-send-${RUN}.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name'" >/dev/null 2>&1
+  "${ADB[@]}" logcat -c
+  from=$(( $(MAC_LOG_LINES) + 1 ))
+  mac_send_test "$name" "$size"
+  v="$(wait_mac_done "$from" 900)"; echo "   Mac: ${v:-no verdict}"
+  keep_log
+  if [[ "$v" == "[QuicSendTest] done: 1 sent, 0 failed, 0 not sent" ]]; then ok "the Mac's own sender reports the file sent"; else bad "the Mac said '${v:-nothing}'"; fi
+  phone_log | grep -q 'quic file: accepted' && ok "the phone's QUIC receiver took it (not the WebSocket path)" || bad "no 'quic file: accepted' in the phone log"
+  check_phone_named "$name" "$size" "$mb MB"
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name'" >/dev/null 2>&1
+}
+
+scenario_send2macresume() {
+  need_debug_mac
+  local mb="${RESUME_MB:-1024}" size name got=0 v have pid; size=$((mb * 1000 * 1000)); name="ltm-send-${RUN}r.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  rm -f "$(mac_save)/$name"; rm -f "${MAC_INBOX:?}"/*.qpart
+  stage_phone_file "$name" "$size" || return
+  "${ADB[@]}" logcat -c
+  phone_send_staged "$name"
+  local q
+  for _ in $(seq 1 240); do
+    sleep 0.5
+    q="$(ls "$MAC_INBOX"/*.qpart 2>/dev/null | head -1)"
+    [[ -n "$q" ]] && got="$(mac_size "$q")"
+    [[ "${got:-0}" -ge 200000000 ]] && break
+  done
+  [[ "${got:-0}" -ge 200000000 ]] || { bad "the transfer never reached 200 MB in the Mac's inbox (${got:-0} B)"; keep_log; return; }
+  pid="$("${ADB[@]}" shell pidof "$PKG" | tr -d '\r')"
+  "${ADB[@]}" shell "run-as $PKG kill -9 $pid"
+  sleep 2
+  got="$(mac_size "$q")"
+  echo "   killed the phone app with about $((got / 1000000)) MB in the Mac's inbox"
+  [[ -n "$got" ]] && ok "the Mac kept the .qpart ($((got / 1000000)) MB)" || { bad "the .qpart is gone after the kill"; return; }
+  "${ADB[@]}" logcat -c
+  broadcast none; sleep 8
+  wait_for_lan_up 90 || { bad "the LAN link did not come back after the restart"; keep_log; return; }
+  stage_phone_file "$name" "$size" || return
+  phone_send_staged "$name"
+  v="$(wait_send_line 600)"; echo "   second try: ${v:-none}"
+  keep_log
+  have="$(echo "$v" | sed -n 's/.*have=\([0-9]*\)$/\1/p')"
+  if [[ "${have:-0}" -gt 0 && $((have % 1048576)) -eq 0 && "$have" -le "$got" ]]; then ok "resumed after $((have / 1048576)) MiB (the Mac held $((got / 1000000)) MB when the phone was killed)"; else bad "have=${have:-none} is not a positive multiple of 1 MiB up to $got"; fi
+  check_mac_named "$name" "$size" "$mb MB resumed"
+  rm -f "$(mac_save)/$name"
+  "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
+}
+
+scenario_send2phoneresume() {
+  need_debug_mac
+  local mb="${RESUME_MB:-1024}" size name got=0 v pending="" from pid; size=$((mb * 1000 * 1000)); name="ltm-send-${RUN}r.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with (open the app against Metro first)"; return; }
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name' '$DOWNLOADS'/.pending*$name" >/dev/null 2>&1
+  "${ADB[@]}" logcat -c
+  from=$(( $(MAC_LOG_LINES) + 1 ))
+  mac_send_test "$name" "$size"
+  for _ in $(seq 1 240); do
+    sleep 0.5
+    pending="$("${ADB[@]}" shell "ls -A '$DOWNLOADS' | grep '$name'" 2>/dev/null | head -1 | tr -d '\r')"
+    [[ -n "$pending" ]] && got="$("${ADB[@]}" shell "stat -c %s '$DOWNLOADS/$pending'" 2>/dev/null | tr -d '\r')"
+    [[ "${got:-0}" -ge 200000000 ]] && break
+  done
+  [[ "${got:-0}" -ge 200000000 ]] || { bad "the transfer never reached 200 MB on the phone (${got:-0} B)"; keep_log; return; }
+  pid="$("${ADB[@]}" shell pidof "$PKG" | tr -d '\r')"
+  "${ADB[@]}" shell "run-as $PKG kill -9 $pid"
+  sleep 2
+  got="$("${ADB[@]}" shell "stat -c %s '$DOWNLOADS/$pending'" 2>/dev/null | tr -d '\r')"
+  echo "   killed the phone app at about $((got / 1000000)) MB; the Mac's sender must give up on its own"
+  v="$(wait_mac_done "$from" 120)"; echo "   Mac: ${v:-no verdict}"
+  [[ "$v" == "[QuicSendTest] done: 0 sent, 1 failed, 0 not sent" ]] && ok "the Mac ended the interrupted file with an error, not a hang" || bad "the Mac said '${v:-nothing}'"
+  "${ADB[@]}" logcat -c
+  broadcast none; sleep 8
+  wait_for_lan_up 90 || { bad "the LAN link did not come back after the restart"; keep_log; return; }
+  from=$(( $(MAC_LOG_LINES) + 1 ))
+  mac_send_test "$name" "$size"
+  v="$(wait_mac_done "$from" 600)"; echo "   Mac, second try: ${v:-no verdict}"
+  keep_log
+  [[ "$v" == "[QuicSendTest] done: 1 sent, 0 failed, 0 not sent" ]] && ok "the second try went through" || bad "the Mac said '${v:-nothing}'"
+  local have; have="$(phone_log | grep -o 'quic file: accepted, [0-9]* B, resume at [0-9]*' | tail -1 | sed -n 's/.*resume at \([0-9]*\)$/\1/p')"
+  if [[ "${have:-0}" -gt 0 && $((have % 1048576)) -eq 0 && "$have" -le "$got" ]]; then ok "resumed after $((have / 1048576)) MiB (the phone held $((got / 1000000)) MB when it was killed)"; else bad "resume at ${have:-none} is not a positive multiple of 1 MiB up to $got"; fi
+  check_phone_named "$name" "$size" "$mb MB resumed"
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name'" >/dev/null 2>&1
+}
+
 scenario_oldmac() {
   [[ -z "$(mac_debug_pid)" ]] || { echo "quit the Mac Debug app first: this scenario needs the installed (old) app instead"; exit 2; }
   pgrep -f "/Applications/LinkToMac.app/Contents/MacOS" >/dev/null || { echo "the installed Link to Mac app is not running"; exit 2; }
@@ -617,6 +788,10 @@ case "$SCENARIO" in
   macfilebig) scenario_macfilebig ;;
   macfileext) scenario_macfileext ;;
   macfileresume) scenario_macfileresume ;;
+  send2mac) scenario_send2mac ;;
+  send2phone) scenario_send2phone ;;
+  send2macresume) scenario_send2macresume ;;
+  send2phoneresume) scenario_send2phoneresume ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;
   *) echo "unknown scenario '$SCENARIO'"; exit 2 ;;

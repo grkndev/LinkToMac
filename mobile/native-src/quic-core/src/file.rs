@@ -389,13 +389,138 @@ pub struct Sent {
     pub bytes_written: u64,
 }
 
+/// A boxed future, so [`SendSource::skip`] stays usable through `dyn`.
+pub type BoxFut<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Where a sent file's bytes come from. Besides being read it can be moved forward: after the receiver says it already holds `have` bytes
+/// (a resume), the sender skips them. A source that can seek does so (a 2 GB resume costs nothing); one that cannot (a pipe, some content
+/// providers) reads and discards them, which is slower but exact.
+pub trait SendSource: AsyncRead + Unpin + Send {
+    /// Moves `n` bytes forward and returns how many it really moved (fewer when the source ends first).
+    fn skip(&mut self, n: u64) -> BoxFut<'_, std::io::Result<u64>>;
+}
+
+/// Any reader as a [`SendSource`] that skips by reading and discarding.
+pub struct ReadSkip<R>(pub R);
+
+impl<R: AsyncRead + Unpin> AsyncRead for ReadSkip<R> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl<R: AsyncRead + Unpin + Send> SendSource for ReadSkip<R> {
+    fn skip(&mut self, n: u64) -> BoxFut<'_, std::io::Result<u64>> {
+        Box::pin(async move { tokio::io::copy(&mut (&mut self.0).take(n), &mut tokio::io::sink()).await })
+    }
+}
+
+/// A file the phone's app handed over as a descriptor (stage 2.5): the real sender's source.
+pub struct FdSource {
+    file: tokio::fs::File,
+}
+
+impl FdSource {
+    pub fn new(file: std::fs::File) -> Self {
+        Self { file: tokio::fs::File::from_std(file) }
+    }
+}
+
+impl AsyncRead for FdSource {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.file).poll_read(cx, buf)
+    }
+}
+
+impl SendSource for FdSource {
+    fn skip(&mut self, n: u64) -> BoxFut<'_, std::io::Result<u64>> {
+        Box::pin(async move {
+            use tokio::io::AsyncSeekExt;
+            if n == 0 {
+                return Ok(0);
+            }
+            if let Ok(by) = i64::try_from(n) {
+                // Seeking past the end is allowed; the sender then finds the source too short when it reads the body.
+                if self.file.seek(std::io::SeekFrom::Current(by)).await.is_ok() {
+                    return Ok(n);
+                }
+            }
+            tokio::io::copy(&mut (&mut self.file).take(n), &mut tokio::io::sink()).await
+        })
+    }
+}
+
+/// Wraps a source and reports how far it has come (`done` counts skipped bytes too, so a resumed transfer starts at `have`): at most every
+/// `step` bytes and no more often than `every` (the first one is not held back by it), plus once after a skip. The report is a plain callback: the owner decides what to do with it.
+pub struct Progress {
+    inner: Box<dyn SendSource>,
+    done: u64,
+    reported: u64,
+    last: Option<std::time::Instant>,
+    step: u64,
+    every: Duration,
+    notify: Box<dyn FnMut(u64) + Send>,
+}
+
+impl Progress {
+    pub fn new(inner: Box<dyn SendSource>, step: u64, every: Duration, notify: Box<dyn FnMut(u64) + Send>) -> Self {
+        Self { inner, done: 0, reported: 0, last: None, step, every, notify }
+    }
+
+    fn report(&mut self, force: bool) {
+        if self.done == self.reported {
+            return;
+        }
+        // The first report is not held back by the clock: a transfer that finishes within one interval still shows that it started.
+        if force || (self.done - self.reported >= self.step && self.last.is_none_or(|at| at.elapsed() >= self.every)) {
+            self.reported = self.done;
+            self.last = Some(std::time::Instant::now());
+            (self.notify)(self.done);
+        }
+    }
+}
+
+impl AsyncRead for Progress {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = polled {
+            self.done += (buf.filled().len() - before) as u64;
+            self.report(false);
+        }
+        polled
+    }
+}
+
+impl SendSource for Progress {
+    fn skip(&mut self, n: u64) -> BoxFut<'_, std::io::Result<u64>> {
+        Box::pin(async move {
+            let moved = self.inner.skip(n).await?;
+            self.done += moved;
+            self.report(true);
+            Ok(moved)
+        })
+    }
+}
+
 /// Sends one file: header, wait for `have`, skip what the receiver holds, write the rest, close the sending side, wait for the receipt.
-/// `Ok` means the receiver said the file is in its final place; nothing earlier is a delivery.
+/// `Ok` means the receiver said the file is in its final place; nothing earlier is a delivery. Any reader works; the skip reads and discards
+/// (a source that can seek uses [`send_source`] instead).
 pub async fn send_file<S, Rv, R>(send: &mut S, recv: &mut Rv, header: &Header, reader: &mut R) -> Result<Sent, SendError>
 where
     S: AsyncWrite + Unpin,
     Rv: AsyncRead + Unpin,
-    R: AsyncRead + Unpin,
+    R: AsyncRead + Unpin + Send,
+{
+    send_source(send, recv, header, &mut ReadSkip(&mut *reader)).await
+}
+
+/// [`send_file`] for a [`SendSource`]: the same protocol, with the skip the source knows how to do.
+pub async fn send_source<S, Rv, Src>(send: &mut S, recv: &mut Rv, header: &Header, source: &mut Src) -> Result<Sent, SendError>
+where
+    S: AsyncWrite + Unpin,
+    Rv: AsyncRead + Unpin,
+    Src: SendSource + ?Sized,
 {
     send.write_all(&encode_header(header)).await.map_err(io)?;
     send.flush().await.map_err(io)?;
@@ -404,12 +529,11 @@ where
         HaveResult::Refused(r) => return Err(SendError::Refused(r)),
         HaveResult::Invalid => return Err(SendError::Protocol),
     };
-    let skipped = tokio::io::copy(&mut (&mut *reader).take(have), &mut tokio::io::sink()).await.map_err(io)?;
-    if skipped != have {
+    if source.skip(have).await.map_err(io)? != have {
         return Err(SendError::SourceTooShort);
     }
     let body = header.size - have;
-    let written = tokio::io::copy(&mut (&mut *reader).take(body), send).await.map_err(io)?;
+    let written = tokio::io::copy(&mut (&mut *source).take(body), send).await.map_err(io)?;
     send.shutdown().await.map_err(io)?; // closes the sending side: the receiver sees the end of the body
     if written != body {
         return Err(SendError::SourceTooShort);
@@ -563,6 +687,14 @@ impl AsyncRead for PatternReader {
     }
 }
 
+impl SendSource for PatternReader {
+    fn skip(&mut self, n: u64) -> BoxFut<'_, std::io::Result<u64>> {
+        let moved = n.min(self.len - self.pos);
+        self.pos += moved;
+        Box::pin(std::future::ready(Ok(moved)))
+    }
+}
+
 /// Tells the sender no and closes our side.
 async fn refuse<S: AsyncWrite + Unpin, T>(send: &mut S, code: WireError) -> Result<T, ReceiveError> {
     let _ = send.write_all(&encode_result(false, Some(code))).await;
@@ -632,5 +764,99 @@ mod pattern_tests {
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, whole[3_333..]);
+    }
+
+    // ---------------------------------------------------------------- send sources (stage 2.5)
+
+    use std::sync::{Arc, Mutex};
+
+    fn temp_file_with(bytes: &[u8]) -> (std::path::PathBuf, std::fs::File) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!("quic-core-src-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        std::fs::write(&path, bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        (path, file)
+    }
+
+    fn pattern(len: u64) -> Vec<u8> {
+        (0..len).map(pattern_byte).collect()
+    }
+
+    #[tokio::test]
+    async fn a_descriptor_source_skips_by_seeking_and_reads_the_rest_in_line() {
+        let (path, file) = temp_file_with(&pattern(10_000));
+        let mut source = FdSource::new(file);
+        assert_eq!(source.skip(3_333).await.unwrap(), 3_333);
+        let mut rest = Vec::new();
+        source.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, pattern(10_000)[3_333..]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_descriptor_source_that_cannot_seek_skips_by_reading() {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let _ = writer.write_all(&pattern(10_000));
+        });
+        let mut source = FdSource::new(std::fs::File::from(OwnedFd::from(reader)));
+        assert_eq!(source.skip(4_000).await.unwrap(), 4_000);
+        let mut rest = Vec::new();
+        source.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, pattern(10_000)[4_000..]);
+    }
+
+    #[tokio::test]
+    async fn a_skip_past_the_end_of_a_reading_source_says_how_far_it_got() {
+        let mut source = ReadSkip(&b"short"[..]);
+        assert_eq!(source.skip(100).await.unwrap(), 5);
+        let mut pattern_source = PatternReader::new(10);
+        assert_eq!(pattern_source.skip(100).await.unwrap(), 10);
+        assert_eq!(pattern_source.skip(1).await.unwrap(), 0);
+    }
+
+    type Reports = (Arc<Mutex<Vec<u64>>>, Box<dyn FnMut(u64) + Send>);
+
+    fn reports() -> Reports {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        (seen, Box::new(move |done| kept.lock().unwrap().push(done)))
+    }
+
+    #[tokio::test]
+    async fn progress_counts_what_was_skipped_and_reports_once_right_after_it() {
+        let (seen, notify) = reports();
+        let mut source = Progress::new(Box::new(PatternReader::new(1_000_000)), 1_000_000_000, Duration::ZERO, notify);
+        assert_eq!(source.skip(400_000).await.unwrap(), 400_000);
+        assert_eq!(*seen.lock().unwrap(), vec![400_000], "the skip is reported at once, even though the step is huge");
+        let mut rest = Vec::new();
+        source.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest.len(), 600_000);
+    }
+
+    #[tokio::test]
+    async fn progress_is_reported_per_step_and_only_ever_grows() {
+        let (seen, notify) = reports();
+        let mut source = Progress::new(Box::new(PatternReader::new(10 * 1024)), 4 * 1024, Duration::ZERO, notify);
+        let mut chunk = [0u8; 1024];
+        for _ in 0..10 {
+            source.read_exact(&mut chunk).await.unwrap();
+        }
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen, vec![4096, 8192], "one report per full step, none for the 2 KiB left over");
+    }
+
+    #[tokio::test]
+    async fn the_clock_holds_reports_back_except_the_first() {
+        let (seen, notify) = reports();
+        let mut source = Progress::new(Box::new(PatternReader::new(10 * 1024)), 1024, Duration::from_secs(3600), notify);
+        let mut chunk = [0u8; 1024];
+        for _ in 0..10 {
+            source.read_exact(&mut chunk).await.unwrap();
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![1024], "the first report is free; the rest wait for the interval");
     }
 }
