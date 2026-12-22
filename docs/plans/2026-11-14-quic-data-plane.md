@@ -821,6 +821,12 @@ Cihaz: 3 GB transferin ortasında uygulamayı öldür (Android: `kill -9`, ve `a
 
 **Beklenen sonuç.** Tüm bileşen testleri geçer ve şu senaryolar birlikte doğrulanır: (1) LAN'da **10 GB** dosya iki yönde de gider, Files geçmişinde normal görünür, SHA-256 eşit, iki tarafta bellek sabit; (2) transfer sırasında Wi-Fi kesilip geri gelince aynı dosyayı yeniden göndermek kaldığı yerden sürer; (3) **3 GB** transfer sırasında Mac 30 dk uyuyup uyanınca sürer; (4) alıcı uygulama (Android One UI öldürme benzetimi, Mac yeniden başlatma) yeniden başlayınca QUIC yarım dosyası devam eder; (5) relay'deyken 1 GiB sınırı ve mevcut davranış değişmez, 1 GiB üstü "bekleniyor"; (6) disk dolu/yetersiz alan durumları (Android 2× kuralı, Mac farklı hacim) doğru reddedilir; (7) geçersiz `id` reddedilir; (8) yarım dosyalar yedekleme dışı dizinde; (9) mevcut dosya/pano/bildirim özellikleri regresyonsuz.
 
+*(Ara sonuç, 2026-12-22: **aşama açık.** **Geçen (Galaxy S24 Ultra ↔ Mac Debug):** (2) `crossback2mac` 19 MiB'tan, `crossback2phone` yalnız relay kopmayı fark ettikten sonra (aşağıya bak); (4) `fileresume` ve `macfileresume`, 400 MB, 192 MiB'tan; (5) `relaylimit`: 20 MB iki yönde WebSocket ile, 1,1 GB iki yönde baştan bekledi, relay'den hiç bayt geçmedi, LAN gelince kendiliğinden gitti; (6) `space` reddi iki yönde, `filebig` (500 MB) boş alan 478 MB düştü, `macfileext` (1 GB) başka hacme; (7) `bad-id` iki yönde; (8) Time Machine dışında, telefonda `no_backup`; (9) `regress`. (1)'in küçük provası (`MEM=1`): 1 GB telefon → Mac ve 500 MB Mac → telefon, SHA-256 eşit, geçmişte tek bitmiş satır, bellek sabit (Mac en çok 78 / 85 MB, telefon 165 / 168 MB). Bileşen paketleri: Mac 465, JVM 380, bun 140, Rust 142, lint/`tsc`/`clippy` temiz.
+**Yapılmayan:** (1) 10 GB iki yönde (ağ yavaştı: düz TCP telefon → Mac 4–5 MB/s, Mac → telefon 0,2–1 MB/s); (3) 30 dk Mac uykusu.)*
+
+**Açık plan netleştirmeleri (2.11, onay bekliyor).**
+- **Bayat relay penceresi.** Telefon ağdan vedasız düşerse relay bunu 50–100 sn fark etmez (`PING_INTERVAL_MS` 50 sn). Telefon bu sürede LAN'a dönerse `FileTransportChoice.link` ikisi de bağlı görünürken relay'i seçer; dosya ölü yola gider ve 30 sn sonra "Your phone stopped responding" ile düşer. `crossback2phone` bunu gösterir (LAN dönüşünden 3 sn sonra gönderince kaldı); `CROSSBACK_SETTLE=110` ile geçer. Öneri: LAN katılımı, relay'in telefonu en son çevrimiçi bildirmesinden **yeniyse** LAN seçilsin. Ters durum (bayat LAN soketi, relay yeni) bugünkü gibi relay'i seçmeye devam eder.
+
 ---
 
 ## [ ] Faz 3 — Ekran yansıtma (video pipeline)
