@@ -225,6 +225,9 @@ impl JniSink {
                     JValueOwned::Int(code),
                 ])
             }),
+            Event::FileReceiveProgress { key, done } => {
+                self.call("onFileReceiveProgress", "(JJ)V", |_| Some(vec![JValueOwned::Long(key as jlong), JValueOwned::Long(done as jlong)]))
+            }
             // 0 = ended cleanly (we or the peer); otherwise the error code number.
             Event::Closed(code) => self.call("onClosed", "(I)V", |_| Some(vec![JValueOwned::Int(code.map_or(0, ErrorCode::as_i32))])),
         }
@@ -420,6 +423,12 @@ pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeCancelFile(
     flag(with_client(handle, false, |client| client.cancel_file(key as u64)))
 }
 
+/// JNI: `QuicCore.nativeCancelReceive(handle, key): Boolean`: stops the file being RECEIVED under `key` (stage 2.9). False = nothing to stop.
+#[no_mangle]
+pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeCancelReceive(_env: JNIEnv, _class: JClass, handle: jlong, key: jlong) -> jboolean {
+    flag(with_client(handle, false, |client| client.cancel_receive(key as u64)))
+}
+
 /// JNI: `QuicCore.nativeFileFinish(handle, key, err): Boolean`: answers an `onFileWritten` (`err` 0 = the file is in its final place).
 #[no_mangle]
 pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeFileFinish(_env: JNIEnv, _class: JClass, handle: jlong, key: jlong, err: jint) -> jboolean {
@@ -446,7 +455,7 @@ mod tests {
 
     #[test]
     fn an_error_number_refuses_and_an_unknown_one_reads_as_write() {
-        for (n, code) in [(1, WireError::Space), (2, WireError::Busy), (3, WireError::BadId), (4, WireError::Write), (5, WireError::TooMany), (6, WireError::BadHeader), (7, WireError::Size)] {
+        for (n, code) in [(1, WireError::Space), (2, WireError::Busy), (3, WireError::BadId), (4, WireError::Write), (5, WireError::TooMany), (6, WireError::BadHeader), (7, WireError::Size), (8, WireError::Cancelled)] {
             assert!(matches!(decision_from_jni(0, -1, n), Some(FileDecision::Refuse(c)) if c == code), "{n}");
         }
         assert!(matches!(decision_from_jni(0, -1, 99), Some(FileDecision::Refuse(WireError::Write))));
@@ -456,11 +465,11 @@ mod tests {
     #[test]
     fn the_error_numbers_are_fixed() {
         // Kotlin's QuicFileStream.WireError.number mirrors these: they may not drift.
-        let all = [WireError::Space, WireError::Busy, WireError::BadId, WireError::Write, WireError::TooMany, WireError::BadHeader, WireError::Size];
-        assert_eq!(all.map(WireError::number), [1, 2, 3, 4, 5, 6, 7]);
+        let all = [WireError::Space, WireError::Busy, WireError::BadId, WireError::Write, WireError::TooMany, WireError::BadHeader, WireError::Size, WireError::Cancelled];
+        assert_eq!(all.map(WireError::number), [1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(all.into_iter().all(|e| WireError::from_number(e.number()) == Some(e)));
         assert_eq!(WireError::from_number(0), None);
-        assert_eq!(WireError::from_number(8), None);
+        assert_eq!(WireError::from_number(9), None);
     }
 
     #[test]

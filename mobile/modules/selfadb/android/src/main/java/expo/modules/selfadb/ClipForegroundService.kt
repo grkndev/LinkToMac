@@ -275,6 +275,7 @@ class ClipForegroundService : Service() {
     // The notification's Cancel button for an outgoing transfer. Handled on the main thread, so
     // it only flips a flag and wakes the sender; the send loop does the actual stopping.
     if (intent?.action == ACTION_CANCEL_TRANSFER) cancelShare()
+    if (intent?.action == ACTION_CANCEL_RECEIVE) quicInbound?.cancelAll()
     if (intent?.action == ACTION_CANCEL_WAITING) {
       intent.getStringExtra(EXTRA_HISTORY_ID)?.let { lanWait.cancel(it)?.staged?.delete() }
     }
@@ -670,32 +671,39 @@ class ClipForegroundService : Service() {
     receivedCount++
     if (receivedCount == 1) {
       receivedTop = top
-      postFileNotification("Saved from your Mac", display, uri, mime, RECEIVED_NOTIF_ID)
+      receivedPosts.submit { postFileNotification("Saved from your Mac", display, uri, mime, RECEIVED_NOTIF_ID) }
       return
     }
     if (receivedTop != top) receivedTop = null // the burst spans folders (or mixes folder and loose files)
     val body = receivedTop?.let { "$receivedCount files in $it" } ?: "$receivedCount files"
-    postFileNotification("Saved from your Mac", body, null, "*/*", RECEIVED_NOTIF_ID)
+    receivedPosts.submit { postFileNotification("Saved from your Mac", body, null, "*/*", RECEIVED_NOTIF_ID) }
   }
+
+  /** Android silently drops an app's notification updates beyond about five a second: a folder of 50 small files ended at "16 files". */
+  private val receivedPosts = LatestOnly(
+    now = SystemClock::elapsedRealtime,
+    schedule = { delayMs, run -> Handler(Looper.getMainLooper()).postDelayed(run, delayMs) },
+  )
 
   /** Last post time per progress notification, so a fast transfer doesn't hammer the notification
    *  manager — it rate-limits updates, and at 640 KiB a chunk a LAN transfer can fire dozens a
    *  second. Keyed by notification id; there is one per direction. */
-  private val lastProgressPost = HashMap<Int, Long>()
+  private val lastProgressPost = java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
   /**
    * Show (or update) the progress bar for a transfer in flight. Throttled to
-   * [PROGRESS_THROTTLE_MS], except for the final step, which always posts so the bar visibly
-   * reaches the end instead of stopping at whatever the last throttled update showed.
+   * [PROGRESS_THROTTLE_MS], except for the final step of what we SEND, which always posts so the bar visibly
+   * reaches the end instead of stopping at whatever the last throttled update showed. (A received file's bar goes
+   * away at that point, and a folder of small ones would post a final step for each: see [receivedPosts].)
    *
    * Its own low-importance channel: this is a running status, not an event, and it must never
    * make a sound or a heads-up on every file.
    */
   private fun postTransferProgress(
-    notifId: Int, title: String, name: String, done: Int, total: Int, cancellable: Boolean = false,
+    notifId: Int, title: String, name: String, done: Int, total: Int, cancelAction: String? = null,
   ) {
     val now = SystemClock.elapsedRealtime()
-    val complete = done >= total
+    val complete = done >= total && notifId == TRANSFER_OUT_NOTIF_ID
     if (!complete && now - (lastProgressPost[notifId] ?: 0L) < PROGRESS_THROTTLE_MS) return
     lastProgressPost[notifId] = now
 
@@ -711,7 +719,7 @@ class ClipForegroundService : Service() {
       @Suppress("DEPRECATION") Notification.Builder(this)
     }
     val percent = if (total > 0) done * 100 / total else 0
-    if (cancellable) builder.addAction(cancelTransferAction())
+    cancelAction?.let { builder.addAction(cancelTransferAction(it)) }
     nm.notify(
       notifId,
       builder
@@ -728,24 +736,23 @@ class ClipForegroundService : Service() {
     )
   }
 
-  /** "Cancel" on the outgoing progress notification. A `getService` PendingIntent to our own
+  /** "Cancel" on a progress notification ([action] says which direction). A `getService` PendingIntent to our own
    *  already-running foreground service: the Android 12+ notification-trampoline ban is about
    *  activities started from a service, not this. */
-  private fun cancelTransferAction(): Notification.Action =
+  private fun cancelTransferAction(action: String): Notification.Action =
     Notification.Action.Builder(
       Icon.createWithResource(this, R.drawable.ic_stat_link),
       "Cancel",
       PendingIntent.getService(
         this,
         REQ_CANCEL_TRANSFER,
-        Intent(this, ClipForegroundService::class.java).setAction(ACTION_CANCEL_TRANSFER),
+        Intent(this, ClipForegroundService::class.java).setAction(action),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       ),
     ).build()
 
   /** Take the progress bar down — on completion, on failure, and on a rejected chunk. */
   private fun clearTransferProgress(notifId: Int) {
-    lastProgressPost.remove(notifId)
     (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(notifId)
   }
 
@@ -1029,6 +1036,7 @@ class ClipForegroundService : Service() {
       rows[i] = FileHistory.record(this, rows[i].copy(status = status, error = error, progress = progress ?: rows[i].progress), persist)
     }
 
+    val gate = ProgressGate(now = SystemClock::elapsedRealtime)
     var stoppedAt = files.size
     try {
       for ((i, f) in files.withIndex()) {
@@ -1036,18 +1044,13 @@ class ClipForegroundService : Service() {
         val title = if (files.size > 1) "Sending ${i + 1}/${files.size} to your Mac" else "Sending to your Mac"
         val before = chunksBefore
         mark(i, "active", progress = 0)
-        var lastEmit = 0L
         val failure = sendAsFile(link, f) { chunk, count ->
           val pct = chunk * 100 / count
           postTransferProgress(
-            TRANSFER_OUT_NOTIF_ID, title, "${f.name} ($pct%)", before + chunk, totalChunks, cancellable = true,
+            TRANSFER_OUT_NOTIF_ID, title, "${f.name} ($pct%)", before + chunk, totalChunks, cancelAction = ACTION_CANCEL_TRANSFER,
           )
           // Progress for the Files screen, throttled; in memory only (a status change persists).
-          val now = SystemClock.elapsedRealtime()
-          if (chunk >= count || now - lastEmit >= 300) {
-            lastEmit = now
-            mark(i, "active", progress = pct, persist = false)
-          }
+          if (gate.pass()) mark(i, "active", progress = pct, persist = false)
         }
         chunksBefore += chunkCounts[i]
         if (failure == null) {
@@ -1254,6 +1257,8 @@ class ClipForegroundService : Service() {
       QuicFileSender.Outcome.NoSession -> QuicSend.Unavailable
       is QuicFileSender.Outcome.Refused -> QuicSend.Done(
         when (outcome.code) {
+          // Somebody at the Mac stopped it: the same end as our own Cancel, for the whole batch (stage 2.9).
+          QuicFileStream.WireError.CANCELLED -> CANCELLED
           QuicFileStream.WireError.SPACE -> "${item.name}: your Mac is out of space"
           QuicFileStream.WireError.BUSY, QuicFileStream.WireError.TOO_MANY -> "${item.name}: your Mac is busy receiving files"
           else -> "${item.name}: your Mac couldn't save it"
@@ -1464,6 +1469,28 @@ class ClipForegroundService : Service() {
   }
 
   /**
+   * Debug builds only (stage 2.9): send every file staged in `cacheDir/outbox/<dirName>` as ONE batch that keeps the folder, as "Send folder" does.
+   */
+  fun debugSendFolder(dirName: String) {
+    if (!debuggable) return
+    val root = File(File(cacheDir, "outbox"), File(dirName).name)
+    val items = root.listFiles().orEmpty().filter { it.isFile }.sortedBy { it.name }.map { f ->
+      SendItem(
+        name = f.name, mime = "application/octet-stream", dir = root.name, size = f.length(), mtime = f.lastModified() / 1000,
+        open = { f.inputStream() }, staged = f,
+        openFd = { android.os.ParcelFileDescriptor.open(f, android.os.ParcelFileDescriptor.MODE_READ_ONLY) },
+      )
+    }
+    if (items.isEmpty()) { ClipBus.log("files-debug: nothing staged to send"); return }
+    ClipBus.log("files-debug: sending a staged folder (${items.size} files)")
+    shareExec.execute { sendShared(items, FileFrame.DISP_SAVE) }
+  }
+
+  /** Debug builds only (stage 2.9): the receiving bar's Cancel button, and a line with the number of half-received files. */
+  fun debugCancelReceive() { if (debuggable) quicInbound?.cancelAll() }
+  fun debugLogPartials() { if (debuggable) ClipBus.log("files-debug: partials=${quicFileReceiver.partials().size}") }
+
+  /**
    * Debug builds only (stage 2.3): asks the Mac's Debug build to push a test file (`size` bytes of a fixed pattern) over the QUIC session that
    * `runQuicSelfTest("file")` holds open. The file arrives through the real receiver; the Mac's verdict is logged as `quic-file-pull: PUSHED …`.
    */
@@ -1669,15 +1696,30 @@ class ClipForegroundService : Service() {
       relativePath = FileSink::relativePath,
       sanitizeName = FileSink::sanitize,
       log = { ClipBus.log(it) },
-    )
+    ).also { it.onPartialsChanged = { ClipBus.onPartialFiles?.invoke() } }
   }
 
   private val quicFileListener = object : QuicFileInbound.Listener {
+    override fun onProgress(header: QuicFileStream.Header, done: Long) {
+      // In thousandths: byte counts of a big file do not fit the bar's Int.
+      postTransferProgress(
+        TRANSFER_IN_NOTIF_ID, "Receiving from your Mac", FileSink.sanitize(header.name, header.mime),
+        (done * 1000 / header.size.coerceAtLeast(1)).toInt(), 1000, cancelAction = ACTION_CANCEL_RECEIVE,
+      )
+    }
+
     override fun onSaved(uri: String, header: QuicFileStream.Header) {
+      clearTransferProgress(TRANSFER_IN_NOTIF_ID)
       recordSavedFile(FileSink.sanitize(header.name, header.mime), Uri.parse(uri), header.mime, header.dir, header.size)
     }
 
     override fun onFailed(header: QuicFileStream.Header, code: QuicFileStream.WireError?) {
+      clearTransferProgress(TRANSFER_IN_NOTIF_ID)
+      // Stopped by the person holding the phone: they know. The partial shows up under "Incomplete" on the Files screen.
+      if (code == QuicFileStream.WireError.CANCELLED) {
+        ClipBus.log("quic file: the transfer was cancelled here")
+        return
+      }
       // `null` = the link broke: the partial is kept and the same file resumes when it is sent again, so there is nothing to report yet.
       if (code == null) {
         ClipBus.log("quic file: the transfer was interrupted")
@@ -1700,6 +1742,8 @@ class ClipForegroundService : Service() {
 
   private var quicSender: QuicFileSender? = null
 
+  @Volatile private var quicInbound: QuicFileInbound? = null
+
   private fun quicFileSender(manager: QuicManager): QuicFileSender =
     QuicFileSender(manager, closeFd = { android.os.ParcelFileDescriptor.adoptFd(it).close() }, log = { ClipBus.log(it) }).also { quicSender = it }
 
@@ -1717,7 +1761,7 @@ class ClipForegroundService : Service() {
       // The Mac's debug "QUIC test session": once we accepted it, run the echo check on it ourselves.
       manager.onMacRequestAccepted = { kind -> if (debuggable && kind == QuicKind.ECHO) QuicSelfTest(manager, ClipBus::log).attach() }
       // The files the Mac pushes over QUIC: the receiver decides, the manager answers the core.
-      manager.files = QuicFileInbound(quicFileReceiver, manager, quicFileExecutor, quicFileListener) { ClipBus.log(it) }
+      manager.files = QuicFileInbound(quicFileReceiver, manager, quicFileExecutor, quicFileListener) { ClipBus.log(it) }.also { quicInbound = it }
       // The files this side sends over QUIC (stage 2.5): the sender waits for the core's verdicts, which the manager forwards.
       manager.outbound = quicFileSender(manager)
       quicManager = manager
@@ -2085,6 +2129,9 @@ class ClipForegroundService : Service() {
 
     /** Start-intent action behind the outgoing progress notification's Cancel button. */
     private const val ACTION_CANCEL_TRANSFER = "expo.modules.selfadb.CANCEL_TRANSFER"
+
+    /** The same for a file arriving over QUIC (stage 2.9). */
+    private const val ACTION_CANCEL_RECEIVE = "expo.modules.selfadb.CANCEL_RECEIVE"
     private const val ACTION_SUBMIT_PICK = "expo.modules.selfadb.SUBMIT_PICK"
     private const val ACTION_CANCEL_WAITING = "expo.modules.selfadb.CANCEL_WAITING"
     private const val ACTION_RETRY_SEND = "expo.modules.selfadb.RETRY_SEND"
@@ -2144,6 +2191,15 @@ class ClipForegroundService : Service() {
         Intent(ctx, ClipForegroundService::class.java).setAction(ACTION_CANCEL_WAITING).putExtra(EXTRA_HISTORY_ID, historyId),
       )
     }
+
+    /** The half-received files the Files screen lists as "Incomplete" (stage 2.9). Empty while the service is down. */
+    fun partialFiles(): List<Map<String, Any?>> =
+      instance?.quicFileReceiver?.partials().orEmpty().map {
+        mapOf("id" to it.id, "name" to it.name, "dir" to it.dir, "held" to it.bytesHeld.toDouble(), "size" to it.total.toDouble(), "ts" to it.lastMs.toDouble())
+      }
+
+    /** Delete one of them; false when it is gone or arriving right now. */
+    fun clearPartialFile(id: String): Boolean = instance?.quicFileReceiver?.discard(id) ?: false
 
     /** Stop the outgoing batch — the same thing the notification's Cancel button does. */
     fun cancelTransfer(ctx: Context) {

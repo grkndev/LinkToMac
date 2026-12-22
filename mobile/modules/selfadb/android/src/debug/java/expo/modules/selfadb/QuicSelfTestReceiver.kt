@@ -35,6 +35,22 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
       intent.getStringExtra("name")?.let { ClipForegroundService.instance?.debugSendFile(it) }
       return
     }
+    if (intent.action == "expo.modules.selfadb.SEND_FOLDER") {
+      intent.getStringExtra("name")?.let { ClipForegroundService.instance?.debugSendFolder(it) }
+      return
+    }
+    if (intent.action == "expo.modules.selfadb.CANCEL_SEND") {
+      if (ClipForegroundService.instance != null) ClipForegroundService.cancelTransfer(context)
+      return
+    }
+    if (intent.action == "expo.modules.selfadb.CANCEL_RECEIVE") {
+      ClipForegroundService.instance?.debugCancelReceive()
+      return
+    }
+    if (intent.action == "expo.modules.selfadb.PARTIALS") {
+      ClipForegroundService.instance?.debugLogPartials()
+      return
+    }
     if (intent.action == "expo.modules.selfadb.QUIC_FILE_PULL") {
       val id = intent.getStringExtra("id") ?: return
       ClipForegroundService.instance?.debugPullFile(intent.getLongExtra("size", 0L), id)

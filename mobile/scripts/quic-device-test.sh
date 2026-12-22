@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -57,6 +57,11 @@
 #   wait2mac / wait2phone (stage 2.8) a WAIT_MB (default 3000, must be above the relay's 1 GiB) megabyte file goes over QUIC, the phone's Wi-Fi is switched
 #             off at WAIT_AT bytes (default 200 000 000): the file must PAUSE (no failure, nothing more arrives although the relay is up), and go on BY
 #             ITSELF when Wi-Fi is back, from a positive multiple of 1 MiB, SHA-256 right. About 4 minutes each at 18 MB/s; needs WAIT_MB free twice on the phone.
+#   cancel2mac / cancel2phone (stage 2.9) the SENDER cancels a SEND_MB file once CANCEL_AT bytes (default 40 000 000) have arrived: nothing more arrives,
+#             the receiver shows no transfer any more and lists one incomplete file; sending it again resumes, SHA-256 right.
+#   reject2mac / reject2phone (stage 2.9) the same, but the RECEIVER cancels: the sender must say "cancelled" (not a lost link) and must NOT send the
+#             file again by itself; sending it again by hand resumes, SHA-256 right.
+#   folder2mac / folder2phone (stage 2.9) a folder of FOLDER_N (default 50) small files is one batch: every file arrives, in its folder.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
 #
@@ -1002,6 +1007,137 @@ scenario_wait2phone() {
   "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name'" >/dev/null 2>&1
 }
 
+# --- stage 2.9: cancelling from either side, and folders ---
+mac_url() { open -g -a "$(mac_app)" "linktomac://$1"; }
+mac_state() { # "incoming=<percent or -1> cancellable=<0|1> partials=<n>", asked through a debug URL
+  local from; from=$(( $(MAC_LOG_LINES) + 1 )); mac_url transfer-state
+  for _ in $(seq 1 20); do
+    sleep 0.25
+    tail -n +"$from" "$MAC_LOG" | grep -o 'state: incoming=.*' | tail -1 | grep . && return
+  done
+}
+phone_partials() { "${ADB[@]}" logcat -c; debug_broadcast expo.modules.selfadb.PARTIALS; sleep 1; phone_log | grep -o 'partials=[0-9]*' | tail -1 | cut -d= -f2; }
+phone_transfer_bars() { "${ADB[@]}" shell dumpsys notification --noredact | grep -c 'android.title=String (Receiving from your Mac)'; }
+phone_save_errors() { "${ADB[@]}" shell dumpsys notification --noredact | grep -A1 "android.title=String (Couldn't save file)" | grep -c "$1"; }
+expect_have() { # verdict's have, bytes held when it stopped
+  if [[ "${1:-0}" -gt 0 && $(($1 % 1048576)) -eq 0 && "$1" -le "$2" ]]; then ok "sent again: it resumed at $(($1 / 1048576)) MiB"; else bad "sent again: have=${1:-none}, expected a positive multiple of 1 MiB up to $2"; fi
+}
+
+stop_to_mac() { # who: send (the phone cancels) | receive (the Mac cancels)
+  need_debug_mac
+  local who="$1" mb="${SEND_MB:-200}" size name v got have want st; size=$((mb * 1000 * 1000)); name="ltm-$who-${RUN}.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  [[ "$(qparts)" == "0" ]] || { bad "the Mac's inbox already holds a .qpart: this scenario could not tell its own from it"; return; }
+  stage_phone_file "$name" "$size" || return
+  warm_quic
+  "${ADB[@]}" logcat -c
+  phone_send_staged "$name"
+  got="$(wait_size first_qpart_size "${CANCEL_AT:-40000000}" 120)"
+  [[ "${got:-0}" -ge "${CANCEL_AT:-40000000}" ]] || { bad "the transfer never got going over QUIC (${got:-0} B)"; keep_log; return; }
+  st="$(mac_state)"; echo "   the Mac while receiving: $st"
+  [[ "$st" == *"cancellable=1"* && "$st" != *"incoming=-1"* ]] && ok "the Mac shows the arriving file with a Cancel button" || bad "the Mac's state is '$st'"
+  if [[ "$who" == send ]]; then debug_broadcast expo.modules.selfadb.CANCEL_SEND; want="quic file send: cancelled"
+  else mac_url cancel-receive; want="quic file send: refused cancelled"; fi
+  v="$(wait_send_line 20)"; echo "   verdict: ${v:-none}"
+  [[ "$v" == "$want"* ]] && ok "the phone's sender says so" || bad "expected '$want', got '${v:-none}'"
+  sleep 8
+  got="$(first_qpart_size)"; keep_log
+  [[ "$(phone_log | grep -c 'files: transport choice')" == "1" ]] && ok "the file was not sent again by itself" || bad "the phone started it again"
+  sleep 2; [[ "$(first_qpart_size)" == "$got" && "$got" -lt "$size" ]] && ok "nothing more arrives ($((got / 1000000)) MB kept)" || bad "the partial moved or is whole: $got"
+  "${ADB[@]}" shell "run-as $PKG cat files/file-history.json" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); d=d if isinstance(d,list) else d.get("items",[]); r=[e for e in d if e["name"]==sys.argv[1]]; print(r[0]["status"] if r else "missing")' "$name" | grep -qx cancelled && ok "the phone's row says cancelled" || bad "the phone's row does not say cancelled"
+  st="$(mac_state)"; [[ "$st" == *"incoming=-1"*"partials=1" ]] && ok "the Mac shows no transfer and one incomplete file" || bad "the Mac's state is '$st'"
+  [[ -n "${ON_PARTIAL:-}" ]] && eval "$ON_PARTIAL"
+  stage_phone_file "$name" "$size" || return
+  "${ADB[@]}" logcat -c
+  phone_send_staged "$name"
+  v="$(wait_send_line 300)"; echo "   second try: ${v:-none}"; keep_log
+  have="$(echo "$v" | sed -n 's/.*delivered have=\([0-9]*\)$/\1/p')"; expect_have "$have" "$got"
+  check_mac_named "$name" "$size" "$mb MB"
+  sleep 1; st="$(mac_state)"; [[ "$st" == *"partials=0" ]] && ok "the incomplete file is gone from the Mac's list" || bad "the Mac's state is '$st'"
+  rm -f "$(mac_save)/$name"
+  "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
+}
+
+stop_to_phone() { # who: send (the Mac cancels) | receive (the phone cancels)
+  need_debug_mac
+  local who="$1" mb="${SEND_MB:-200}" size name v got have from; size=$((mb * 1000 * 1000)); name="ltm-$who-${RUN}.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  [[ "$(phone_partials)" == "0" ]] || { bad "the phone already holds an incomplete file"; return; }
+  warm_quic
+  "${ADB[@]}" logcat -c
+  from=$(( $(MAC_LOG_LINES) + 1 ))
+  mac_send_test "$name" "$size"
+  got="$(wait_size "phone_pending_size $name" "${CANCEL_AT:-40000000}" 120)"
+  [[ "${got:-0}" -ge "${CANCEL_AT:-40000000}" ]] || { bad "the transfer never got going over QUIC (${got:-0} B)"; keep_log; return; }
+  [[ "$(phone_transfer_bars)" -ge 1 ]] && ok "the phone shows the progress notification" || bad "no progress notification while receiving"
+  if [[ "$who" == send ]]; then mac_url cancel-send; else debug_broadcast expo.modules.selfadb.CANCEL_RECEIVE; fi
+  v="$(wait_mac_done "$from" 20)"; echo "   Mac: ${v:-no verdict}"
+  [[ "$v" == "[QuicSendTest] done: 0 sent, 0 failed, 0 not sent" ]] && ok "the Mac's batch ended without an error" || bad "the Mac said '${v:-nothing}'"
+  sleep 8
+  got="$(phone_pending_size "$name")"; keep_log
+  [[ "$(phone_log | grep -c 'quic file: accepted')" == "1" ]] && ok "the file was not sent again by itself" || bad "the Mac started it again"
+  sleep 2; [[ "$(phone_pending_size "$name")" == "$got" && "$got" -lt "$size" ]] && ok "nothing more arrives ($((got / 1000000)) MB kept)" || bad "the partial moved or is whole: $got"
+  [[ "$(phone_transfer_bars)" == "0" ]] && ok "the progress notification is gone" || bad "a progress notification is still up"
+  [[ "$(phone_save_errors "$name")" == "0" ]] && ok "and no error notification" || bad "the phone says it couldn't save the file"
+  "${ADB[@]}" shell "run-as $PKG cat files/file-history.json" 2>/dev/null | grep -q "$name" && bad "a cancelled file is in the phone's history" || ok "and no history row"
+  [[ "$(phone_partials)" == "1" ]] && ok "the phone lists one incomplete file" || bad "the phone does not list exactly one incomplete file"
+  [[ -n "${ON_PARTIAL:-}" ]] && eval "$ON_PARTIAL"
+  "${ADB[@]}" logcat -c
+  from=$(( $(MAC_LOG_LINES) + 1 ))
+  mac_send_test "$name" "$size"
+  v="$(wait_mac_done "$from" 300)"; echo "   second try: ${v:-none}"; keep_log
+  have="$(phone_log | grep 'quic file: accepted' | tail -1 | grep -o 'resume at [0-9]*' | grep -o '[0-9]*$')"; expect_have "$have" "$got"
+  check_phone_named "$name" "$size" "$mb MB"
+  [[ "$(phone_partials)" == "0" ]] && ok "the incomplete file is gone from the phone's list" || bad "the phone still lists an incomplete file"
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name'" >/dev/null 2>&1
+}
+scenario_cancel2mac() { stop_to_mac send; }
+scenario_reject2mac() { stop_to_mac receive; }
+scenario_cancel2phone() { stop_to_phone send; }
+scenario_reject2phone() { stop_to_phone receive; }
+
+folder_sha() { echo "$1" | sort | uniq -c | awk '{print $1" "$2}'; }   # hashes, one per line -> "<count> <hash>" per different hash
+scenario_folder2mac() {
+  need_debug_mac
+  local n="${FOLDER_N:-50}" size="${FOLDER_SIZE:-300000}" dir="ltm-folder-${RUN}" i local_dir got dest
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  dest="$(mac_save)/$dir"; [[ ! -e "$dest" ]] || { bad "$dest exists already"; return; }
+  local_dir="$(mktemp -d)"; mkdir "$local_dir/$dir"
+  python3 -c 'import sys; b=bytes((i*31+7)%251 for i in range(int(sys.argv[2]))); [open("%s/file-%03d.bin"%(sys.argv[1],i),"wb").write(b) for i in range(1,int(sys.argv[3])+1)]' "$local_dir/$dir" "$size" "$n"
+  "${ADB[@]}" push "$local_dir/$dir" /data/local/tmp/ >/dev/null; rm -r "${local_dir:?}"
+  "${ADB[@]}" shell "chmod -R a+rX /data/local/tmp/$dir; run-as $PKG sh -c 'mkdir -p cache/outbox && cp -r /data/local/tmp/$dir cache/outbox/'; rm -r /data/local/tmp/$dir"
+  "${ADB[@]}" logcat -c
+  debug_broadcast expo.modules.selfadb.SEND_FOLDER --es name "$dir"
+  for _ in $(seq 1 120); do [[ "$(phone_log | grep -c 'quic file send: delivered')" -ge "$n" ]] && break; sleep 0.5; done
+  sleep 1; keep_log
+  [[ "$(phone_log | grep -c 'quic file send: delivered')" == "$n" ]] && ok "$n files delivered over QUIC" || bad "$(phone_log | grep -c 'quic file send: delivered') of $n delivered"
+  got="$(folder_sha "$(shasum -a 256 "$dest"/*.bin 2>/dev/null | awk '{print $1}')")"
+  [[ "$got" == "$n $(pattern_sha "$size")" ]] && ok "all $n are in the folder with the right SHA-256" || bad "the folder holds: $got"
+  [[ "$(mac_state)" == *"incoming=-1"*"partials=0" ]] && ok "no transfer and nothing incomplete is left on the Mac" || bad "the Mac's state is '$(mac_state)'"
+  rm -f "${dest:?}"/file-*.bin; rmdir "$dest" 2>/dev/null
+  "${ADB[@]}" shell "run-as $PKG sh -c 'rmdir cache/outbox/$dir'" >/dev/null 2>&1
+}
+
+scenario_folder2phone() {
+  need_debug_mac
+  local n="${FOLDER_N:-50}" size="${FOLDER_SIZE:-300000}" dir="ltm-folder-${RUN}" from v got notes
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" logcat -c
+  from=$(( $(MAC_LOG_LINES) + 1 ))
+  mac_url "send-test-folder?name=$dir&count=$n&size=$size"
+  v="$(wait_mac_done "$from" 120)"; echo "   Mac: ${v:-no verdict}"; sleep 1; keep_log
+  [[ "$v" == "[QuicSendTest] done: $n sent, 0 failed, 0 not sent" ]] && ok "one batch: $n sent" || bad "the Mac said '${v:-nothing}'"
+  [[ "$(tail -n +"$from" "$MAC_LOG" | grep -c '\[QuicSendTest\] done:')" == "1" ]] && ok "one summary" || bad "more than one summary"
+  [[ "$(phone_log | grep -c 'quic file: accepted')" == "$n" ]] && ok "all over QUIC" || bad "$(phone_log | grep -c 'quic file: accepted') of $n over QUIC"
+  got="$(folder_sha "$("${ADB[@]}" shell "sha256sum '$DOWNLOADS/$dir'/*.bin" 2>/dev/null | awk '{print $1}')")"
+  [[ "$got" == "$n $(pattern_sha "$size")" ]] && ok "all $n are in the folder with the right SHA-256" || bad "the folder holds: $got"
+  # Files of the 30 s before this one count in too (one burst), so the number is at least n.
+  notes="$("${ADB[@]}" shell dumpsys notification --noredact | sed -n 's/.*android.text=String (\([0-9]*\) files.*/\1/p' | sort -un | tr '\n' ' ')"
+  [[ "$notes" =~ ^[0-9]+\ $ && "${notes% }" -ge "$n" ]] && ok "one notification counts them (${notes% } files)" || bad "expected one notification with at least $n files, got '${notes}'"
+  [[ "$(phone_transfer_bars)" == "0" && "$(phone_partials)" == "0" ]] && ok "no progress bar and nothing incomplete is left" || bad "a progress bar or an incomplete file is left"
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS/$dir'/file-*.bin; rmdir '$DOWNLOADS/$dir'" >/dev/null 2>&1
+}
+
 scenario_oldmac() {
   [[ -z "$(mac_debug_pid)" ]] || { echo "quit the Mac Debug app first: this scenario needs the installed (old) app instead"; exit 2; }
   pgrep -f "/Applications/LinkToMac.app/Contents/MacOS" >/dev/null || { echo "the installed Link to Mac app is not running"; exit 2; }
@@ -1038,6 +1174,12 @@ case "$SCENARIO" in
   crossback2mac) scenario_crossback2mac ;;
   wait2mac) scenario_wait2mac ;;
   wait2phone) scenario_wait2phone ;;
+  cancel2mac) scenario_cancel2mac ;;
+  cancel2phone) scenario_cancel2phone ;;
+  reject2mac) scenario_reject2mac ;;
+  reject2phone) scenario_reject2phone ;;
+  folder2mac) scenario_folder2mac ;;
+  folder2phone) scenario_folder2phone ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;
   *) echo "unknown scenario '$SCENARIO'"; exit 2 ;;

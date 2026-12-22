@@ -9,6 +9,7 @@ import type {
   InstalledApp,
   NotifAppFilter,
   NotifFilterMode,
+  PartialFile,
   PermissionRequestResult,
   QuicSelfTestMode,
   QuicStatus,
@@ -112,6 +113,10 @@ declare class SelfAdbModule extends NativeModule<SelfAdbModuleEvents> {
   cancelFileSend(): Promise<void>;
   /** give up on a file that waits for the local network (its row becomes cancelled). */
   cancelWaitingFile(id: string): Promise<void>;
+  /** files from the Mac that stopped part way, newest first (absent in APKs older than QUIC file transfer: feature-detect it). */
+  getPartialFiles(): Promise<PartialFile[]>;
+  /** delete one of them; false when it is gone or arriving again right now. */
+  clearPartialFile(id: string): Promise<boolean>;
   /** hide/show the FGS notification's status-bar icon (re-posts on a MIN/LOW importance channel). */
   setStatusNotificationVisible(visible: boolean): Promise<void>;
   /** whether the status-bar icon is currently shown (persisted, default true). */

@@ -59,6 +59,9 @@ interface QuicFileEvents {
   /** The offer ended without [onFileWritten]: [code] is a [QuicFileStream.WireError] number the Mac was sent, or 0 when the stream or link broke. */
   fun onFileFailed(key: Long, code: Int)
 
+  /** (stage 2.9) How many bytes of that offer we hold, an earlier attempt's included: at most four times a second. */
+  fun onFileReceiveProgress(key: Long, done: Long) {}
+
   /**
    * DEBUG AID (stage 2.4): the verdict of [QuicCore.sendTestFile]. [ok] = the Mac said the file is in its final place; [have] = the bytes it
    * already held (a resume); [ms] = the whole transfer; [code] = a [QuicFileStream.WireError] number the Mac refused with, else 0 (a success or a
@@ -194,6 +197,9 @@ object QuicCore {
   /** Stops the send under [key]: the stream is reset (the Mac keeps what it has) and the send ends with a `cancelled` verdict. */
   fun cancelFile(handle: Long, key: Long): Boolean = guarded(false) { nativeCancelFile(handle, key) }
 
+  /** (stage 2.9) Stops the file being RECEIVED under [key]: the Mac hears `cancelled`, the partial stays. False = nothing to stop any more. */
+  fun cancelReceive(handle: Long, key: Long): Boolean = guarded(false) { nativeCancelReceive(handle, key) }
+
   /** Closes and forgets [handle]. Waits (a few seconds at most) for the close to leave the socket, so call it off the main thread. */
   fun close(handle: Long, code: Int = 0) {
     guarded(Unit) { nativeClose(handle, code) }
@@ -247,6 +253,8 @@ object QuicCore {
   ): Boolean
 
   @JvmStatic private external fun nativeCancelFile(handle: Long, key: Long): Boolean
+
+  @JvmStatic private external fun nativeCancelReceive(handle: Long, key: Long): Boolean
 
   @JvmStatic private external fun nativeClose(handle: Long, code: Int)
 }

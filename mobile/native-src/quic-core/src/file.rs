@@ -49,6 +49,8 @@ pub enum WireError {
     TooMany,
     BadHeader,
     Size,
+    /// The person on the receiving side stopped it (stage 2.9). Not a failure: the sender must not try again by itself, and the partial stays.
+    Cancelled,
 }
 
 impl WireError {
@@ -61,11 +63,12 @@ impl WireError {
             Self::TooMany => "too-many",
             Self::BadHeader => "bad-header",
             Self::Size => "size",
+            Self::Cancelled => "cancelled",
         }
     }
 
     pub fn from_wire(s: &str) -> Option<Self> {
-        [Self::Space, Self::Busy, Self::BadId, Self::Write, Self::TooMany, Self::BadHeader, Self::Size].into_iter().find(|e| e.wire() == s)
+        [Self::Space, Self::Busy, Self::BadId, Self::Write, Self::TooMany, Self::BadHeader, Self::Size, Self::Cancelled].into_iter().find(|e| e.wire() == s)
     }
 
     /// The number that crosses the JNI boundary (0 is "no error" there). Kotlin's `QuicFileStream.WireError.number` mirrors it:
@@ -79,11 +82,12 @@ impl WireError {
             Self::TooMany => 5,
             Self::BadHeader => 6,
             Self::Size => 7,
+            Self::Cancelled => 8,
         }
     }
 
     pub fn from_number(n: i32) -> Option<Self> {
-        [Self::Space, Self::Busy, Self::BadId, Self::Write, Self::TooMany, Self::BadHeader, Self::Size].into_iter().find(|e| e.number() == n)
+        [Self::Space, Self::Busy, Self::BadId, Self::Write, Self::TooMany, Self::BadHeader, Self::Size, Self::Cancelled].into_iter().find(|e| e.number() == n)
     }
 }
 
@@ -450,10 +454,9 @@ impl SendSource for FdSource {
     }
 }
 
-/// Wraps a source and reports how far it has come (`done` counts skipped bytes too, so a resumed transfer starts at `have`): at most every
-/// `step` bytes and no more often than `every` (the first one is not held back by it), plus once after a skip. The report is a plain callback: the owner decides what to do with it.
-pub struct Progress {
-    inner: Box<dyn SendSource>,
+/// Counts bytes and reports them: at most every `step` bytes and no more often than `every` (the first report is not held back by the clock).
+/// The report is a plain callback: the owner decides what to do with it. Both directions use it ([`Progress`], [`WriteProgress`]).
+struct Meter {
     done: u64,
     reported: u64,
     last: Option<std::time::Instant>,
@@ -462,12 +465,13 @@ pub struct Progress {
     notify: Box<dyn FnMut(u64) + Send>,
 }
 
-impl Progress {
-    pub fn new(inner: Box<dyn SendSource>, step: u64, every: Duration, notify: Box<dyn FnMut(u64) + Send>) -> Self {
-        Self { inner, done: 0, reported: 0, last: None, step, every, notify }
+impl Meter {
+    fn new(step: u64, every: Duration, notify: Box<dyn FnMut(u64) + Send>) -> Self {
+        Self { done: 0, reported: 0, last: None, step, every, notify }
     }
 
-    fn report(&mut self, force: bool) {
+    fn add(&mut self, bytes: u64, force: bool) {
+        self.done += bytes;
         if self.done == self.reported {
             return;
         }
@@ -480,13 +484,25 @@ impl Progress {
     }
 }
 
+/// Wraps a source and reports how far it has come (`done` counts skipped bytes too, so a resumed transfer starts at `have`), plus once after
+/// a skip. How often: see [`Meter`].
+pub struct Progress {
+    inner: Box<dyn SendSource>,
+    meter: Meter,
+}
+
+impl Progress {
+    pub fn new(inner: Box<dyn SendSource>, step: u64, every: Duration, notify: Box<dyn FnMut(u64) + Send>) -> Self {
+        Self { inner, meter: Meter::new(step, every, notify) }
+    }
+}
+
 impl AsyncRead for Progress {
     fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
         let before = buf.filled().len();
         let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
         if let std::task::Poll::Ready(Ok(())) = polled {
-            self.done += (buf.filled().len() - before) as u64;
-            self.report(false);
+            self.meter.add((buf.filled().len() - before) as u64, false);
         }
         polled
     }
@@ -496,12 +512,50 @@ impl SendSource for Progress {
     fn skip(&mut self, n: u64) -> BoxFut<'_, std::io::Result<u64>> {
         Box::pin(async move {
             let moved = self.inner.skip(n).await?;
-            self.done += moved;
-            self.report(true);
+            self.meter.add(moved, true);
             Ok(moved)
         })
     }
 }
+
+/// The receiving side's twin of [`Progress`] (stage 2.9): wraps the writer and reports how many bytes of the file we hold. It starts at the
+/// `have` bytes an earlier attempt left (reported at once), so a resumed file does not look as if it began again.
+pub struct WriteProgress<W> {
+    inner: W,
+    meter: Meter,
+}
+
+impl<W> WriteProgress<W> {
+    pub fn new(inner: W, have: u64, step: u64, every: Duration, notify: Box<dyn FnMut(u64) + Send>) -> Self {
+        let mut meter = Meter::new(step, every, notify);
+        meter.add(have, true);
+        Self { inner, meter }
+    }
+
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for WriteProgress<W> {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = polled {
+            self.meter.add(n as u64, false);
+        }
+        polled
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// How long a sender whose stream just broke waits for the receiver's reason. A receiver that says no in the middle answers first and then
+/// stops the stream; the stop can overtake the answer, and without this wait a refusal looks like a lost link and the file is sent again.
+pub const ANSWER_GRACE: Duration = Duration::from_secs(2);
 
 /// Sends one file: header, wait for `have`, skip what the receiver holds, write the rest, close the sending side, wait for the receipt.
 /// `Ok` means the receiver said the file is in its final place; nothing earlier is a delivery. Any reader works; the skip reads and discards
@@ -533,12 +587,30 @@ where
         return Err(SendError::SourceTooShort);
     }
     let body = header.size - have;
-    let written = tokio::io::copy(&mut (&mut *source).take(body), send).await.map_err(io)?;
-    send.shutdown().await.map_err(io)?; // closes the sending side: the receiver sees the end of the body
+    // The receiver may say no while the body is still flowing (its disk, or a person who stopped it): the answer is listened for from the
+    // first body byte on, never only after the last one (stage 2.9).
+    let answer = read_message(recv);
+    tokio::pin!(answer);
+    let sent = async {
+        let written = tokio::io::copy(&mut (&mut *source).take(body), send).await?;
+        send.shutdown().await?; // closes the sending side: the receiver sees the end of the body
+        Ok::<u64, std::io::Error>(written)
+    };
+    let written = tokio::select! {
+        biased;
+        early = &mut answer => return Err(refused_early(&early?)),
+        sent = sent => match sent {
+            Ok(written) => written,
+            Err(broken) => return Err(match timeout(ANSWER_GRACE, &mut answer).await {
+                Ok(Ok(late)) => refused_early(&late),
+                _ => io(broken),
+            }),
+        },
+    };
     if written != body {
         return Err(SendError::SourceTooShort);
     }
-    match parse_result(&read_message(recv).await?) {
+    match parse_result(&answer.await?) {
         FinalResult::Ok => Ok(Sent { have, bytes_written: written }),
         FinalResult::Refused(r) => Err(SendError::Refused(r)),
         FinalResult::Invalid => Err(SendError::Protocol),
@@ -568,7 +640,8 @@ pub struct Received {
 /// `accept` looks at the header and says how many bytes we already hold and gives the writer for the rest (already positioned), or the refusal
 /// to send; it may take its time (the phone asks Kotlin). `finalize` runs when exactly `size - have` bytes arrived and the sender closed its
 /// side: it puts the file in its final place, and only when it returns `Ok` is `{"ok":true}` sent. A stream that ends short or carries more is
-/// refused with `size`, a writer that fails with `write`. After a refusal the caller should also stop reading the stream.
+/// refused with `size`, a writer that fails with `write`. After a refusal the caller should also stop reading the stream (a moment later, so
+/// the answer arrives first). A caller that wants to stop the transfer itself drops this future and calls [`refuse`].
 ///
 /// The body is written in blocks of at least [`FILE_BATCH_BYTES`] (the end of the stream releases the rest): quinn hands the stream out in
 /// ~1.4 kB parts and a write per part cost about a millisecond each on the phone (stage 0.6 finding 20).
@@ -695,8 +768,16 @@ impl SendSource for PatternReader {
     }
 }
 
+/// An answer that came before the body was complete: only a refusal makes sense there (`ok` for a file we have not finished sending does not).
+fn refused_early(message: &[u8]) -> SendError {
+    match parse_result(message) {
+        FinalResult::Refused(r) => SendError::Refused(r),
+        FinalResult::Ok | FinalResult::Invalid => SendError::Protocol,
+    }
+}
+
 /// Tells the sender no and closes our side.
-async fn refuse<S: AsyncWrite + Unpin, T>(send: &mut S, code: WireError) -> Result<T, ReceiveError> {
+pub async fn refuse<S: AsyncWrite + Unpin, T>(send: &mut S, code: WireError) -> Result<T, ReceiveError> {
     let _ = send.write_all(&encode_result(false, Some(code))).await;
     let _ = send.shutdown().await;
     Err(ReceiveError::Refused(code))

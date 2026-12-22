@@ -37,6 +37,7 @@ import { Spacing } from "@/constants/theme";
 import { useRelayStatus } from "@/features/connection/use-relay-status";
 import { useConnectionStatus } from "@/features/connection/use-connection-status";
 import { useFileHistory } from "@/features/files/use-file-history";
+import { usePartialFiles } from "@/features/files/use-partial-files";
 import SelfAdb, { type FileTransferEntry } from "@/features/selfadb/client";
 import { haptic } from "@/lib/haptics";
 import { formatBytes, formatRelative } from "@/lib/text";
@@ -152,6 +153,7 @@ export default function FilesScreen() {
   const colors = useM3Colors();
   const icons = useIcons();
   const { items, clear, open, retry, cancel, cancelWaiting } = useFileHistory();
+  const { partials, remove } = usePartialFiles();
   const { relay } = useRelayStatus();
   const connected = useConnectionStatus(relay).connected;
 
@@ -293,11 +295,41 @@ export default function FilesScreen() {
           </Reveal>
         </Column>
 
+        {/* Files from the Mac that stopped part way. Not history: the Mac can still continue them. */}
+        {partials.length > 0 ? (
+          <Column modifiers={[fillMaxWidth()]} verticalArrangement={{ spacedBy: Spacing.two }}>
+            <SectionLabel colors={colors}>Incomplete</SectionLabel>
+            <Group outerRadius={20}>
+              {partials.map((p) => (
+                <GroupRow
+                  key={p.id}
+                  colors={colors}
+                  icon={icons.download}
+                  tone="tertiary"
+                  label={p.name}
+                  supporting={`${p.dir ? `${p.dir} · ` : ""}${formatBytes(p.held)} of ${formatBytes(p.size)}`}
+                  onClick={() =>
+                    Alert.alert(
+                      "Remove incomplete file?",
+                      `Send ${p.name} from your Mac again to continue where it stopped, or remove the part that already arrived.`,
+                      [
+                        { text: "Keep", style: "cancel" },
+                        { text: "Remove", style: "destructive", onPress: () => remove(p) },
+                      ],
+                    )
+                  }
+                  trailing={<Icon source={icons.delete} size={20} tint={colors.onSurfaceVariant} />}
+                />
+              ))}
+            </Group>
+          </Column>
+        ) : null}
+
         {items === null ? (
           <Centered>
             <LoadingIndicator color={colors.primary} />
           </Centered>
-        ) : !hasItems ? (
+        ) : !hasItems ? partials.length > 0 ? null : (
           <Centered>
             <IconCircle
               source={icons.folder}

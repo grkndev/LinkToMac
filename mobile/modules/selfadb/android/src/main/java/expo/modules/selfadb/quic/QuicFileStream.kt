@@ -31,7 +31,10 @@ object QuicFileStream {
 
   /** The refusal codes on the wire. */
   enum class WireError(val wire: String, val number: Int) {
-    SPACE("space", 1), BUSY("busy", 2), BAD_ID("bad-id", 3), WRITE("write", 4), TOO_MANY("too-many", 5), BAD_HEADER("bad-header", 6), SIZE("size", 7);
+    SPACE("space", 1), BUSY("busy", 2), BAD_ID("bad-id", 3), WRITE("write", 4), TOO_MANY("too-many", 5), BAD_HEADER("bad-header", 6), SIZE("size", 7),
+
+    /** The person on the receiving side stopped it (stage 2.9): not a failure, and never a reason to send the file again by itself. */
+    CANCELLED("cancelled", 8);
 
     companion object {
       /** The number that crosses the JNI boundary (0 = no error there); the Rust `WireError::number` is the twin, both pinned by tests. */

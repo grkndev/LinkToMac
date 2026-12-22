@@ -58,6 +58,7 @@ class QuicManagerTest {
       return sendFileResult
     }
     override fun cancelFile(handle: Long, key: Long): Boolean { calls += "cancelFile:$handle:$key"; return true }
+    override fun cancelReceive(handle: Long, key: Long): Boolean { calls += "cancelReceive:$handle:$key"; return true }
     override fun close(handle: Long, code: Int) { calls += "close:$handle:$code" }
   }
 

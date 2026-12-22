@@ -45,6 +45,8 @@ class QuicFileInboundTest {
     var finishDelivered = true
     override fun decide(key: Long, have: Long, fd: Int, err: Int): FileAnswer { decisions += listOf(key, have, fd.toLong(), err.toLong()); return answer }
     override fun finish(key: Long, err: Int): Boolean { finishes += key to err; return finishDelivered }
+    val cancels = mutableListOf<Long>()
+    override fun cancel(key: Long): Boolean { cancels += key; return true }
   }
 
   private class Heard : QuicFileInbound.Listener {
@@ -52,6 +54,8 @@ class QuicFileInboundTest {
     val failed = mutableListOf<Pair<Header, WireError?>>()
     override fun onSaved(uri: String, header: Header) { saved += uri to header }
     override fun onFailed(header: Header, code: WireError?) { failed += header to code }
+    val progress = mutableListOf<Pair<String, Long>>()
+    override fun onProgress(header: Header, done: Long) { progress += header.id to done }
   }
 
   private class Rig {
@@ -187,5 +191,36 @@ class QuicFileInboundTest {
     broken.onFileOffer(1, "0a1b2c3d", "a.bin", null, "x/y", 1, 1)
     rig.drain()
     assertEquals(WireError.WRITE.number.toLong(), rig.link.decisions.single()[3])
+  }
+
+  @Test
+  fun progress_reaches_the_app_only_for_a_file_that_is_running() {
+    val rig = Rig()
+    rig.offer(key = 5)
+    rig.inbound.onFileReceiveProgress(5, mib)
+    rig.inbound.onFileReceiveProgress(77, mib)
+    rig.inbound.onFileFailed(5, 0)
+    rig.inbound.onFileReceiveProgress(5, 2 * mib) // a straggler after the end must not bring the bar back
+    rig.drain()
+    assertEquals(listOf("0a1b2c3d" to mib), rig.heard.progress)
+  }
+
+  @Test
+  fun a_cancel_here_stops_every_file_that_is_arriving_and_ends_as_cancelled_with_the_partial_kept() {
+    val rig = Rig()
+    rig.offer(key = 5)
+    rig.offer(key = 6, id = "11111111")
+    rig.drain()
+    rig.inbound.cancelAll()
+    rig.drain()
+    assertEquals(setOf(5L, 6L), rig.link.cancels.toSet())
+    rig.inbound.onFileFailed(5, WireError.CANCELLED.number)
+    rig.inbound.onFileFailed(6, WireError.CANCELLED.number)
+    rig.drain()
+    assertEquals(listOf<WireError?>(WireError.CANCELLED, WireError.CANCELLED), rig.heard.failed.map { it.second })
+    assertEquals(setOf("0a1b2c3d", "11111111"), rig.receiver.partials().map { it.id }.toSet())
+    rig.inbound.cancelAll()
+    rig.drain()
+    assertEquals("nothing is running any more", 2, rig.link.cancels.size)
   }
 }

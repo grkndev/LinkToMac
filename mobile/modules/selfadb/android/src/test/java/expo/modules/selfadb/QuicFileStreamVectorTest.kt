@@ -150,12 +150,12 @@ class QuicFileStreamVectorTest {
   @Test fun wireErrorNumbersAreFixedBecauseTheyCrossTheJniBoundary() {
     // The Rust twin is `WireError::number` (quic-core/src/jni_api.rs pins the same list): never reorder.
     assertEquals(
-      listOf("space" to 1, "busy" to 2, "bad-id" to 3, "write" to 4, "too-many" to 5, "bad-header" to 6, "size" to 7),
+      listOf("space" to 1, "busy" to 2, "bad-id" to 3, "write" to 4, "too-many" to 5, "bad-header" to 6, "size" to 7, "cancelled" to 8),
       QuicFileStream.WireError.values().map { it.wire to it.number },
     )
     for (e in QuicFileStream.WireError.values()) assertEquals(e, QuicFileStream.WireError.fromNumber(e.number))
     assertNull(QuicFileStream.WireError.fromNumber(0))
-    assertNull(QuicFileStream.WireError.fromNumber(8))
+    assertNull(QuicFileStream.WireError.fromNumber(9))
     assertNull(QuicFileStream.WireError.fromNumber(-1))
   }
 

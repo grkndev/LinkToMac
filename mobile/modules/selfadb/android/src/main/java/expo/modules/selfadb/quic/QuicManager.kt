@@ -18,6 +18,7 @@ interface QuicTransport {
   fun sendTestFile(handle: Long, size: Long, id: String, name: String): Boolean
   fun sendFile(handle: Long, key: Long, id: String, name: String, dir: String?, mime: String, size: Long, mtime: Long, fd: Int): SendStart
   fun cancelFile(handle: Long, key: Long): Boolean
+  fun cancelReceive(handle: Long, key: Long): Boolean
   fun close(handle: Long, code: Int)
 }
 
@@ -34,6 +35,7 @@ object QuicCoreTransport : QuicTransport {
   override fun sendFile(handle: Long, key: Long, id: String, name: String, dir: String?, mime: String, size: Long, mtime: Long, fd: Int) =
     QuicCore.sendFile(handle, key, id, name, dir, mime, size, mtime, fd)
   override fun cancelFile(handle: Long, key: Long) = QuicCore.cancelFile(handle, key)
+  override fun cancelReceive(handle: Long, key: Long) = QuicCore.cancelReceive(handle, key)
   override fun close(handle: Long, code: Int) = QuicCore.close(handle, code)
 }
 
@@ -233,6 +235,12 @@ class QuicManager(
   override fun onFileFailed(key: Long, code: Int) {
     files?.onFileFailed(key, code)
   }
+
+  override fun onFileReceiveProgress(key: Long, done: Long) {
+    files?.onFileReceiveProgress(key, done)
+  }
+
+  override fun cancel(key: Long): Boolean = handle != 0L && transport.cancelReceive(handle, key)
 
   override fun decide(key: Long, have: Long, fd: Int, err: Int): FileAnswer {
     val current = handle

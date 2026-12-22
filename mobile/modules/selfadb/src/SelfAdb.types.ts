@@ -94,6 +94,20 @@ export type FileTransferEntry = {
   retryable: boolean;
 };
 
+/** A file from the Mac that stopped part way. Sending it again from the Mac continues it. */
+export type PartialFile = {
+  id: string;
+  name: string;
+  /** folder it belongs to (`Photos/2024`), when it is part of a folder */
+  dir: string | null;
+  /** bytes on this phone */
+  held: number;
+  /** bytes of the whole file */
+  size: number;
+  /** epoch ms of the last byte */
+  ts: number;
+};
+
 export type AppUpdateStatus = 'idle' | 'downloading' | 'ready' | 'failed';
 
 /** The pending native update (a newer APK on GitHub), as the background updater sees it. */
@@ -137,6 +151,8 @@ export type SelfAdbModuleEvents = {
   onAppUpdate: (event: AppUpdateState) => void;
   /** a file-transfer row was added or changed (progress, status) */
   onFileTransfer: (event: FileTransferEntry) => void;
+  /** the half-received files may have changed: ask `getPartialFiles` again */
+  onPartialFiles: () => void;
   onClip: (event: ClipEvent) => void;
   /** a clip received FROM the Mac (written to this device's clipboard) */
   onMacClip: (event: ClipEvent) => void;

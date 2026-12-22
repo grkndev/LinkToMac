@@ -23,6 +23,9 @@ interface FileLink {
 
   /** [err] 0 = the file is in its final place. False when the core no longer waits. */
   fun finish(key: Long, err: Int): Boolean
+
+  /** Stops a file being received (stage 2.9); it then ends as [QuicFileEvents.onFileFailed] with `cancelled`. False = nothing to stop. */
+  fun cancel(key: Long): Boolean
 }
 
 /**
@@ -45,6 +48,9 @@ class QuicFileInbound(
 
     /** A transfer ended without a file: [code] is what the Mac was told, or null when the link broke (a resume is possible). */
     fun onFailed(header: Header, code: WireError?)
+
+    /** How many bytes of a running file are here (stage 2.9), an earlier attempt's included. */
+    fun onProgress(header: Header, done: Long)
   }
 
   override fun onFileOffer(key: Long, id: String, name: String, dir: String?, mime: String, size: Long, mtime: Long) {
@@ -60,6 +66,15 @@ class QuicFileInbound(
       val header = receiver.failed(key) ?: return@guarded
       listener.onFailed(header, WireError.fromNumber(code))
     }
+  }
+
+  override fun onFileReceiveProgress(key: Long, done: Long) {
+    guarded { receiver.header(key)?.let { listener.onProgress(it, done) } }
+  }
+
+  /** The person here stopped it: every file arriving now ends as `cancelled`, and what arrived is kept for a resume. */
+  fun cancelAll() {
+    guarded { receiver.running().forEach { link.cancel(it) } }
   }
 
   private fun handleOffer(key: Long, header: Header) {

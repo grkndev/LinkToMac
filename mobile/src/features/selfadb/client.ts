@@ -26,6 +26,7 @@ export type {
   LogEvent,
   NotifAppFilter,
   NotifFilterMode,
+  PartialFile,
   PermissionRequestResult,
   QuicSelfTestMode,
   QuicStatus,

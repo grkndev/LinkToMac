@@ -1140,4 +1140,195 @@ mod files {
         assert!(at(&|e| matches!(e, Event::FileSent { .. })) < at(&|e| matches!(e, Event::Closed(_))));
         killer.join().unwrap();
     }
+    // ---------------------------------------------------------------- stopping from the receiving side, and a "no" in the middle (stage 2.9)
+
+    /// Pushes a file whose source hands over `first` bytes and then stays silent for ever: the body is never complete, so only an answer that
+    /// is read WHILE the body flows can end this send.
+    fn push_that_stalls(conn: quinn::Connection, header: Header, first: Vec<u8>) -> JoinHandle<Result<Sent, SendError>> {
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                let (_silent, rest) = tokio::io::duplex(64);
+                let mut source = tokio::io::AsyncReadExt::chain(Cursor::new(first), rest);
+                tokio::time::timeout(WAIT, send_file(&mut send, &mut recv, &header, &mut source)).await.expect("the sender never noticed the answer")
+            })
+        })
+    }
+
+    fn received_progress(events: &Events, wanted: u64) -> Vec<u64> {
+        events.seen.iter().filter_map(|e| match e { Event::FileReceiveProgress { key, done } if *key == wanted => Some(*done), _ => None }).collect()
+    }
+
+    #[test]
+    fn a_receiver_that_stops_in_the_middle_is_a_refusal_for_the_sender_and_the_same_file_resumes() {
+        let (client, mut events, conn, _server) = session(fast());
+        let data = file_pattern(5 * MIB + 99);
+        let pusher = push_that_stalls(conn.clone(), header(data.len()), data[..3 * MIB].to_vec());
+        let (key, _) = offer_key(&mut events);
+        let scratch = Scratch::new();
+        assert!(client.file_decide(key, FileDecision::Accept { have: 0, file: scratch.open() }));
+        events.wait(WAIT, |e| matches!(e, Event::FileReceiveProgress { .. })).expect("no progress before the cancel");
+        assert!(client.cancel_receive(key));
+        assert_eq!(pusher.join().unwrap().unwrap_err(), SendError::Refused(Refusal::Known(WireError::Cancelled)));
+        let failed = Event::FileFailed { key, code: Some(WireError::Cancelled) };
+        assert_eq!(events.wait(WAIT, |e| *e == failed), Some(failed));
+        assert!(!has(&events, |e| matches!(e, Event::FileWritten { .. })));
+        assert!(!client.cancel_receive(key), "there is nothing left to stop");
+        std::thread::sleep(Duration::from_millis(200)); // a write that was under way when we stopped may still land
+        let held = scratch.bytes().len() / MIB * MIB;
+        assert!((MIB..=3 * MIB).contains(&held), "the partial was not kept: {held}");
+        assert_eq!(digest(&scratch.bytes()[..held]), digest(&data[..held]));
+
+        let again = push(conn, header(data.len()), data.clone());
+        let second = match events.wait(WAIT, |e| matches!(e, Event::FileOffer { key: k, .. } if *k != key)) {
+            Some(Event::FileOffer { key, .. }) => key,
+            other => panic!("no second offer: {other:?}"),
+        };
+        assert!(client.file_decide(second, FileDecision::Accept { have: held as u64, file: scratch.open() }));
+        events.wait(WAIT, |e| *e == Event::FileWritten { key: second }).expect("written");
+        assert!(client.file_finish(second, Ok(())));
+        assert_eq!(again.join().unwrap().unwrap().have, held as u64);
+        assert_eq!(digest(&scratch.bytes()), digest(&data));
+        assert_eq!(received_progress(&events, second).first(), Some(&(held as u64)), "a resumed file must not look as if it began again");
+        client.close(0);
+    }
+
+    #[test]
+    fn a_stop_after_the_last_byte_comes_too_late_and_changes_nothing() {
+        let (client, mut events, conn, _server) = session(fast());
+        let data = file_pattern(2 * MIB);
+        let pusher = push(conn, header(data.len()), data.clone());
+        let (key, _) = offer_key(&mut events);
+        let scratch = Scratch::new();
+        assert!(client.file_decide(key, FileDecision::Accept { have: 0, file: scratch.open() }));
+        events.wait(WAIT, |e| *e == Event::FileWritten { key }).expect("written");
+        assert!(!client.cancel_receive(key), "the file is complete: it is being put in place, not received");
+        assert!(client.file_finish(key, Ok(())));
+        pusher.join().unwrap().expect("delivered all the same");
+        assert!(!has(&events, |e| matches!(e, Event::FileFailed { .. })));
+        client.close(0);
+    }
+
+    #[test]
+    fn a_stop_while_the_offer_still_waits_answers_the_sender_and_the_late_decision_finds_nobody() {
+        let (client, mut events, conn, _server) = session(fast());
+        let pusher = push(conn, header(10_000), file_pattern(10_000));
+        let (key, _) = offer_key(&mut events);
+        assert!(client.cancel_receive(key));
+        assert_eq!(pusher.join().unwrap().unwrap_err(), SendError::Refused(Refusal::Known(WireError::Cancelled)));
+        let failed = Event::FileFailed { key, code: Some(WireError::Cancelled) };
+        assert_eq!(events.wait(WAIT, |e| *e == failed), Some(failed));
+        let scratch = Scratch::new();
+        assert!(!client.file_decide(key, FileDecision::Accept { have: 0, file: scratch.open() }));
+        assert!(!client.cancel_receive(9_999), "a key nobody knows");
+        client.close(0);
+    }
+
+    #[test]
+    fn a_disk_that_fails_in_the_middle_reaches_the_sender_as_write_not_as_a_broken_link() {
+        let (client, mut events, conn, _server) = session(fast());
+        let data = file_pattern(6 * MIB);
+        let pusher = push_that_stalls(conn, header(data.len()), data[..4 * MIB].to_vec());
+        let (key, _) = offer_key(&mut events);
+        let scratch = Scratch::new();
+        drop(scratch.open());
+        // Read-only: the first block cannot be written.
+        assert!(client.file_decide(key, FileDecision::Accept { have: 0, file: File::open(&scratch.0).unwrap() }));
+        assert_eq!(pusher.join().unwrap().unwrap_err(), SendError::Refused(Refusal::Known(WireError::Write)));
+        let failed = Event::FileFailed { key, code: Some(WireError::Write) };
+        assert_eq!(events.wait(WAIT, |e| *e == failed), Some(failed));
+        client.close(0);
+    }
+
+    #[test]
+    fn receive_progress_only_grows_and_is_not_sent_for_every_block() {
+        let (client, mut events, conn, _server) = session(fast());
+        let data = file_pattern(24 * MIB);
+        let started = Instant::now();
+        let pusher = push(conn, header(data.len()), data.clone());
+        let (key, _) = offer_key(&mut events);
+        let scratch = Scratch::new();
+        assert!(client.file_decide(key, FileDecision::Accept { have: 0, file: scratch.open() }));
+        events.wait(WAIT, |e| *e == Event::FileWritten { key }).expect("written");
+        let progress = received_progress(&events, key);
+        let most = 2 + started.elapsed().as_millis() / 250;
+        assert!(!progress.is_empty() && progress.len() as u128 <= most, "{progress:?}, at most {most}");
+        assert!(progress.windows(2).all(|w| w[0] < w[1]) && progress.iter().all(|d| *d <= data.len() as u64), "{progress:?}");
+        assert!(client.file_finish(key, Ok(())));
+        pusher.join().unwrap().unwrap();
+        client.close(0);
+    }
+
+    /// The Mac's side of a file WE send, by hand: takes the header, answers `have` 0, reads `read` bytes of the body, then does `then`.
+    fn answer_by_hand<F, Fut>(conn: quinn::Connection, read: usize, then: F) -> JoinHandle<()>
+    where
+        F: FnOnce(quinn::SendStream, quinn::RecvStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()>,
+    {
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                recv.read(&mut buf).await.unwrap(); // the header (and maybe nothing else: the sender waits for `have`)
+                send.write_all(&quic_core::file::encode_have(0)).await.unwrap();
+                let mut body = vec![0u8; read];
+                recv.read_exact(&mut body).await.unwrap();
+                then(send, recv).await;
+                conn.closed().await;
+            })
+        })
+    }
+
+    fn send_and_get_verdict(mac: impl FnOnce(quinn::Connection) -> JoinHandle<()>) -> SendResult {
+        let (client, mut events, conn, _server) = session(fast());
+        let mac = mac(conn);
+        let scratch = Scratch::new();
+        let size = 64 * MIB; // far more than any flow-control window, so the send cannot be over before the answer
+        assert!(client.send_file(9, header(size), pattern_file(&scratch, size)));
+        let result = sent_under(&mut events, 9);
+        client.close(0);
+        mac.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn the_macs_stop_in_the_middle_is_a_refusal_even_when_the_stop_overtakes_the_answer() {
+        let result = send_and_get_verdict(|conn| {
+            answer_by_hand(conn, MIB, |mut send, mut recv| async move {
+                recv.stop(1u32.into()).unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                send.write_all(&quic_core::file::encode_result(false, Some(WireError::Cancelled))).await.unwrap();
+                send.finish().unwrap();
+                let _ = send.stopped().await;
+            })
+        });
+        assert_eq!(result, SendResult::Refused(WireError::Cancelled));
+    }
+
+    #[test]
+    fn a_stream_that_is_stopped_without_an_answer_is_a_failure() {
+        let started = Instant::now();
+        let result = send_and_get_verdict(|conn| {
+            answer_by_hand(conn, MIB, |send, mut recv| async move {
+                recv.stop(1u32.into()).unwrap();
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                drop(send);
+            })
+        });
+        assert_eq!(result, SendResult::Failed);
+        assert!(started.elapsed() < Duration::from_secs(8), "the wait for an answer must end");
+    }
+
+    #[test]
+    fn an_ok_for_a_file_that_is_not_fully_sent_is_not_a_delivery() {
+        let result = send_and_get_verdict(|conn| {
+            answer_by_hand(conn, MIB, |mut send, _recv| async move {
+                send.write_all(&quic_core::file::encode_result(true, None)).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            })
+        });
+        assert_eq!(result, SendResult::Failed);
+    }
 }

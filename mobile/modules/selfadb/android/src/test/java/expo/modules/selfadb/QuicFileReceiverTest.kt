@@ -680,4 +680,70 @@ class QuicFileReceiverTest {
     val log = rig.logs.joinToString("\n")
     for (secret in listOf("payroll", "xlsx", "0a1b2c3d", "film.mkv")) assertFalse("the log must not hold $secret", log.contains(secret))
   }
+
+  // ---- removing a partial by hand (stage 2.9) ----
+
+  @Test
+  fun a_partial_the_user_removes_is_gone_with_its_row_and_the_next_offer_starts_from_zero() {
+    val rig = Rig()
+    accepted(rig.receiver.offer(1, header()))
+    val row = rig.store.created.single()
+    rig.store.rows[row]!!.length = 5 * mib
+    rig.receiver.failed(1)
+    assertEquals(1, rig.receiver.partials().size)
+    assertTrue(rig.receiver.discard("0a1b2c3d"))
+    assertTrue(rig.receiver.partials().isEmpty() && rig.journal.all().isEmpty() && row in rig.store.deleted)
+    assertFalse("it is gone already", rig.receiver.discard("0a1b2c3d"))
+    assertEquals(0L, accepted(rig.receiver.offer(2, header())).have)
+  }
+
+  @Test
+  fun a_file_that_is_arriving_cannot_be_removed_whichever_path_it_comes_on() {
+    val rig = Rig()
+    accepted(rig.receiver.offer(1, header(size = 5 * mib)))
+    assertFalse(rig.receiver.discard("0a1b2c3d"))
+    rig.receiver.failed(1)
+    assertNotNull(rig.receiver.claimForWs("0a1b2c3d", 8))
+    assertFalse("the WebSocket path is writing it", rig.receiver.discard("0a1b2c3d"))
+    assertTrue(rig.store.deleted.isEmpty())
+    rig.receiver.wsDone("0a1b2c3d")
+    assertTrue(rig.receiver.discard("0a1b2c3d"))
+  }
+
+  @Test
+  fun removing_never_deletes_a_row_that_is_finished_or_somebody_elses() {
+    for (change in listOf<(FakeStore.Row) -> Unit>({ it.pending = false }, { it.ours = false })) {
+      val rig = Rig()
+      accepted(rig.receiver.offer(1, header()))
+      rig.receiver.failed(1)
+      change(rig.store.rows.values.single())
+      assertTrue(rig.receiver.discard("0a1b2c3d"))
+      assertTrue("only the register entry goes", rig.store.deleted.isEmpty() && rig.journal.all().isEmpty())
+    }
+    val rig = Rig()
+    for (bad in listOf("", "../../x", "0A1B2C3D", "99999999")) assertFalse(rig.receiver.discard(bad))
+  }
+
+  @Test
+  fun an_expired_partial_can_still_be_removed_by_hand() {
+    val rig = Rig()
+    accepted(rig.receiver.offer(1, header()))
+    rig.receiver.failed(1)
+    rig.clock += 7 * hour
+    assertTrue(rig.receiver.discard("0a1b2c3d"))
+    assertEquals(1, rig.store.deleted.size)
+  }
+
+  @Test
+  fun the_screen_is_told_whenever_the_list_of_partials_may_have_changed() {
+    val rig = Rig()
+    var told = 0
+    rig.receiver.onPartialsChanged = { told++ }
+    fun change(what: String, work: () -> Unit) { val before = told; work(); assertTrue(what, told > before) }
+    change("accepted") { accepted(rig.receiver.offer(1, header(size = 5 * mib))) }
+    change("failed") { rig.receiver.failed(1) }
+    change("taken over by the WebSocket path") { rig.receiver.claimForWs("0a1b2c3d", 8) }
+    change("given back") { rig.receiver.wsDone("0a1b2c3d") }
+    change("removed") { rig.receiver.discard("0a1b2c3d") }
+  }
 }

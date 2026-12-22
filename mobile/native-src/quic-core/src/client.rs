@@ -24,7 +24,10 @@ use tokio::time::timeout;
 use crate::batch::{ChunkBatcher, StreamMode};
 use crate::channel::{ChannelParse, QuicChannel};
 use crate::error::ErrorCode;
-use crate::file::{classify_incoming, receive_file, send_source, FdSource, Header, Incoming, PatternReader, Progress, ReceiveError, Refusal, SendError, WireError, FIRST_BYTE_TIMEOUT_MS};
+use crate::file::{
+    classify_incoming, receive_file, refuse, send_source, FdSource, Header, Incoming, PatternReader, Progress, ReceiveError, Refusal, SendError, WireError, WriteProgress,
+    FIRST_BYTE_TIMEOUT_MS,
+};
 use crate::params::ConnectParams;
 use crate::pin::{client_config_with_flag, SERVER_NAME};
 
@@ -38,6 +41,11 @@ const READ_PARTS: usize = 64;
 /// How many file offers may wait for Kotlin's answer at once; more are refused `too-many` without asking (the Mac is one peer, so this is
 /// only a bound on what a misbehaving one can make the phone hold).
 const MAX_OPEN_OFFERS: usize = 8;
+/// How often a file's progress is reported, in both directions: every MiB, but at most four times a second.
+const PROGRESS_STEP: u64 = 1_048_576;
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+/// After a refusal in the middle of a file: how long the sender gets to read the answer and stop by itself before we stop its stream.
+const REFUSAL_LINGER: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
@@ -71,6 +79,8 @@ pub enum Event {
     /// An offer ended without a `FileWritten`: we or Kotlin refused it (`Some(code)`, the code the Mac was sent) or the stream / connection
     /// broke (`None`). Whatever bytes arrived stay in the file: a retry resumes after them.
     FileFailed { key: u64, code: Option<WireError> },
+    /// How many bytes of the offered file we hold (stage 2.9), the ones an earlier attempt left included. Not sent for every write.
+    FileReceiveProgress { key: u64, done: u64 },
     /// The debug test sender finished ([`Client::send_test_file`], stage 2.4): `ok` = the Mac said the file is in its final place; `have` = how
     /// many bytes it already held (a resume); `ms` = from opening the stream to the verdict; `code` = the Mac's refusal when it sent one we know.
     TestFileSent { ok: bool, have: u64, ms: u64, code: Option<WireError> },
@@ -157,6 +167,8 @@ pub enum FileDecision {
 struct FileGate {
     offers: Mutex<HashMap<u64, oneshot::Sender<FileDecision>>>,
     finishes: Mutex<HashMap<u64, oneshot::Sender<Result<(), WireError>>>>,
+    /// Files being received that can still be stopped (from the offer until the last byte is written).
+    cancels: Mutex<HashMap<u64, oneshot::Sender<()>>>,
 }
 
 /// One session toward the Mac. Dropping it closes the connection (without waiting); [`Client::close`] waits for the thread.
@@ -248,6 +260,13 @@ impl Client {
     /// hears that code and keeps what it sent resumable). False when nobody waits for `key` any more.
     pub fn file_finish(&self, key: u64, result: Result<(), WireError>) -> bool {
         answer(&self.gate.finishes, key, result)
+    }
+
+    /// Stops the file being received under `key` (stage 2.9): the Mac hears `cancelled`, what arrived stays in the file (a later attempt
+    /// resumes) and the offer ends with `FileFailed { Some(Cancelled) }`. False when there is nothing to stop any more, which includes a file
+    /// whose last byte is already written: it is finished, not cancelled. Callable from any thread.
+    pub fn cancel_receive(&self, key: u64) -> bool {
+        answer(&self.gate.cancels, key, ())
     }
 
     /// Closes the connection and waits for the client thread (which gives the CONNECTION_CLOSE time to leave).
@@ -439,8 +458,6 @@ const STREAM_CANCELLED: u32 = 1;
 /// and exactly one verdict at the end. A cancel drops the stream mid-flight (quinn resets it), which the Mac reads as a broken transfer and
 /// answers by keeping its partial file.
 async fn send_file_task(conn: quinn::Connection, sink: Arc<dyn EventSink>, key: u64, header: Header, file: std::fs::File, mut cancel: oneshot::Receiver<()>) {
-    const PROGRESS_STEP: u64 = 1_048_576;
-    const PROGRESS_EVERY: Duration = Duration::from_millis(250);
     let started = Instant::now();
     let progress_sink = Arc::clone(&sink);
     let mut source = Progress::new(
@@ -468,9 +485,9 @@ async fn send_file_task(conn: quinn::Connection, sink: Arc<dyn EventSink>, key: 
                 result = send_source(&mut send, &mut recv, &header, &mut source) => Some(result),
                 _ = &mut cancelled => None,
             };
-            if result.is_none() {
+            if matches!(result, None | Some(Err(SendError::Refused(_)))) {
                 // Dropping a quinn send stream FINISHES it, which the Mac would read as a complete (but short) file and throw the partial
-                // one away. A reset is a broken transfer: the Mac keeps what it has and the next attempt resumes.
+                // one away. A reset is a broken transfer: the Mac keeps what it has and the next attempt resumes. (After a refusal in the middle the Mac has already ended it; the reset only stops the rest.)
                 let _ = send.reset(quinn::VarInt::from_u32(STREAM_CANCELLED));
             }
             result
@@ -672,6 +689,11 @@ async fn serve_file_stream(
         }
         Incoming::Ignored => return,
     };
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    if let Ok(mut cancels) = gate.cancels.lock() {
+        cancels.insert(key, cancel_tx);
+    }
+    let finishing = Arc::new(AtomicBool::new(false));
     let offered = Arc::new(AtomicBool::new(false));
     let written = Arc::new(AtomicBool::new(false));
 
@@ -700,7 +722,8 @@ async fn serve_file_stream(
                 Some(FileDecision::Accept { have, file }) => {
                     let mut file = tokio::fs::File::from_std(file);
                     file.seek(SeekFrom::Start(have)).await.map_err(|_| WireError::Write)?;
-                    Ok((have, file))
+                    let progress = Box::new(move |done| sink.event(Event::FileReceiveProgress { key, done }));
+                    Ok((have, WriteProgress::new(file, have, PROGRESS_STEP, PROGRESS_EVERY, progress)))
                 }
                 Some(FileDecision::Refuse(code)) => Err(code),
                 None => Err(WireError::Busy),
@@ -708,8 +731,14 @@ async fn serve_file_stream(
         }
     };
     let finalize = {
-        let (sink, gate, written, conn) = (Arc::clone(&sink), Arc::clone(&gate), Arc::clone(&written), conn.clone());
-        move |file: tokio::fs::File, _header: Header| async move {
+        let (sink, gate, written, finishing, conn) = (Arc::clone(&sink), Arc::clone(&gate), Arc::clone(&written), Arc::clone(&finishing), conn.clone());
+        move |file: WriteProgress<tokio::fs::File>, _header: Header| async move {
+            // Every byte is here: from now on it is a finished file, and a cancel no longer applies.
+            finishing.store(true, Ordering::SeqCst);
+            if let Ok(mut cancels) = gate.cancels.lock() {
+                cancels.remove(&key);
+            }
+            let file = file.into_inner();
             // The Kotlin `force(false)`: what the file holds is on disk before anybody is told it is complete.
             file.sync_data().await.map_err(|_| WireError::Write)?;
             drop(file);
@@ -728,15 +757,40 @@ async fn serve_file_stream(
         }
     };
 
-    let result = receive_file(&mut recv, &mut send, &seed, accept, finalize).await;
+    // A cancel whose sender is gone (the file is finishing) never fires, and one that was sent just before that is too late.
+    let cancelled = async {
+        if cancel_rx.await.is_err() || finishing.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+    };
+    let finished = tokio::select! {
+        biased;
+        result = receive_file(&mut recv, &mut send, &seed, accept, finalize) => Some(result),
+        _ = cancelled => None,
+    };
+    let result = match finished {
+        Some(result) => result.map(|_| ()),
+        None => refuse(&mut send, WireError::Cancelled).await,
+    };
+    if let Ok(mut cancels) = gate.cancels.lock() {
+        cancels.remove(&key);
+    }
+    if let Ok(mut offers) = gate.offers.lock() {
+        offers.remove(&key); // a cancel can end the wait for a decision; the late decision must find nobody
+    }
     // One terminal event per offer: `FileWritten` already was one, so only an offer that never got there ends here.
     if let Err(error) = result {
         if offered.load(Ordering::SeqCst) && !written.load(Ordering::SeqCst) {
-            let code = match error {
-                ReceiveError::Refused(code) => Some(code),
+            let code = match &error {
+                ReceiveError::Refused(code) => Some(*code),
                 ReceiveError::NotFile | ReceiveError::Io(_) => None,
             };
             sink.event(Event::FileFailed { key, code });
+        }
+        if matches!(error, ReceiveError::Refused(_)) {
+            // Dropping `recv` now would stop the sender's stream, and that stop can overtake the answer. A sender that listens resets the
+            // stream as soon as it has read the answer; one that does not is stopped after a moment.
+            let _ = timeout(REFUSAL_LINGER, recv.received_reset()).await;
         }
     }
 }

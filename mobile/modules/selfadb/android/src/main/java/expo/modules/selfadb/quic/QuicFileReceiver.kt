@@ -33,6 +33,9 @@ class QuicFileReceiver(
   /** The WebSocket inbox, so an offer can take over what it half-received (stage 2.7). Set once by the service. */
   @Volatile var wsPartials: WsPartialSource? = null
 
+  /** The list [partials] returns may have changed (stage 2.9). Called while this object is locked: only pass the word on. */
+  @Volatile var onPartialsChanged: (() -> Unit)? = null
+
   sealed class Offer {
     /** Write the body after the first [have] bytes of [fd] (an open, detached descriptor: the core owns it from here on). */
     data class Accept(val have: Long, val fd: Int) : Offer()
@@ -109,6 +112,7 @@ class QuicFileReceiver(
         log("quic file: the register could not be written")
       }
       active[key] = Active(header.id, row, header)
+      onPartialsChanged?.invoke()
       log("quic file: accepted, ${header.size} B, resume at $have")
       return Offer.Accept(have, fd)
     } catch (e: Exception) {
@@ -126,8 +130,8 @@ class QuicFileReceiver(
    */
   @Synchronized
   fun written(key: Long): Written {
-    val a = active[key] ?: return Written.Failed(WireError.WRITE)
-    active.remove(key)
+    val a = active.remove(key) ?: return Written.Failed(WireError.WRITE)
+    onPartialsChanged?.invoke()
     return try {
       val length = store.length(a.row)
       if (length != a.header.size) {
@@ -205,6 +209,7 @@ class QuicFileReceiver(
       if (length > entry.size) return null
       val writer = store.openWriter(entry.row) ?: return null
       wsActive += id
+      onPartialsChanged?.invoke()
       journal.touch(id, now())
       WsContinuation(maxOf(0, minOf(CrossResume.chunks(length), count - 1)), writer)
     } catch (e: Exception) {
@@ -234,6 +239,7 @@ class QuicFileReceiver(
       null
     } finally {
       wsActive.remove(id)
+      onPartialsChanged?.invoke()
     }
   }
 
@@ -241,7 +247,12 @@ class QuicFileReceiver(
   override fun wsDone(id: String) {
     wsActive.remove(id)
     journal.touch(id, now())
+    onPartialsChanged?.invoke()
   }
+
+  /** The keys of the transfers running now. */
+  @Synchronized
+  fun running(): List<Long> = active.keys.toList()
 
   /** The header of a running transfer, or null. */
   @Synchronized
@@ -256,6 +267,7 @@ class QuicFileReceiver(
     val a = active.remove(key) ?: return null
     journal.touch(a.id, now())
     runCatching { sweepLocked() }
+    onPartialsChanged?.invoke()
     return a.header
   }
 
@@ -339,6 +351,27 @@ class QuicFileReceiver(
     } catch (e: Exception) {
       log("quic file: listing the partials failed (${e.javaClass.simpleName})")
       emptyList()
+    }
+  }
+
+  /**
+   * Deletes the partial of [id] because the user asked (stage 2.9). False when there is none or a transfer is writing it right now, over QUIC
+   * or over the WebSocket path. Only a row that is still pending and ours is deleted; a register entry without one just goes.
+   */
+  @Synchronized
+  fun discard(id: String): Boolean {
+    return try {
+      if (!ID.matches(id) || id in wsActive || active.values.any { it.id == id }) return false
+      val entry = journal.get(id) ?: return false
+      val row = store.inspect(entry.row)
+      if (row != null && row.pending && row.ours) store.delete(entry.row)
+      journal.remove(id)
+      log("quic file: a partial was removed by the user")
+      onPartialsChanged?.invoke()
+      true
+    } catch (e: Exception) {
+      log("quic file: removing a partial failed (${e.javaClass.simpleName})")
+      false
     }
   }
 

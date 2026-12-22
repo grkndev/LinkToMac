@@ -26,12 +26,14 @@
 //!   file-cut     (stage 2.4) sends half of --size N (default 8 MiB) and then closes the CONNECTION (not the stream): the Mac must keep what it got
 //!                (a `.qpart` to resume from), free its slot and save nothing
 //!   file-stall   (stage 2.4) --size N (default 1 MiB): header, a third of the body, then NOTHING for --wait SECS (default 5), then the rest: the
-//!                transfer must finish ok even when the session's idle limit is shorter than the pause (a transfer in progress is not idle)
+//!                transfer must finish ok even when the session's idle limit is shorter than the pause (a transfer in progress is not idle).
+//!                With --expect <code> (stage 2.9) the Mac must refuse with it DURING the pause (it cancelled); the rest is never sent
 //!   file-short   (stage 2.4) the header says --size N (default 100000) but only N-1 bytes follow before the stream is closed: the Mac must answer `size`
 //!   recv         (stage 2.5) the PHONE's side of a file the Mac sends: waits (--wait SECS, default 20) for a file stream, holds --have N bytes
 //!                already (default 0, a resume), receives the rest and checks it against the test pattern. --expect ok (default) | a code
 //!                (the phone refuses the file with it) | broken (the Mac drops the stream: this must see the stream break). --delay SECS
-//!                waits that long before answering the header. Prints `have=<n> bytes=<n> size=<n>` on ok.
+//!                waits that long before answering the header. --refuse-at N (stage 2.9): takes N bytes of the body and THEN refuses with the
+//!                --expect code (what a full disk or the Cancel button does): the Mac must report that refusal, not a lost connection. Prints `have=<n> bytes=<n> size=<n>` on ok.
 //!
 //! Not part of the Android library: an example, built only with `cargo build --example echo_client`.
 
@@ -40,7 +42,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use quic_core::file::{
-    classify_incoming, encode_header, message_length, parse_have, parse_result, pattern_byte, receive_file, send_file, FinalResult, HaveResult, Header, Incoming, PatternReader,
+    classify_incoming, encode_header, message_length, parse_have, parse_result, pattern_byte, receive_file, refuse, send_file, FinalResult, HaveResult, Header, Incoming, PatternReader,
     ReceiveError, Refusal, SendError, WireError,
 };
 use quic_core::params::decode_token;
@@ -64,6 +66,7 @@ struct Args {
     expect: Option<String>,
     have: Option<u64>,
     delay: Option<u64>,
+    refuse_at: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -88,6 +91,7 @@ fn parse_args() -> Result<Args, String> {
             "--expect" => args.expect = Some(value),
             "--have" => args.have = Some(value.parse().map_err(|e| format!("--have: {e}"))?),
             "--delay" => args.delay = Some(value.parse().map_err(|e| format!("--delay: {e}"))?),
+            "--refuse-at" => args.refuse_at = Some(value.parse().map_err(|e| format!("--refuse-at: {e}"))?),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -414,12 +418,36 @@ async fn file(args: &Args) -> Res<String> {
     })
 }
 
+/// A disk that takes `left` bytes and then never finishes the next write; `full` says when.
+struct StallAfter {
+    left: u64,
+    full: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl tokio::io::AsyncWrite for StallAfter {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        if self.left == 0 {
+            let _ = self.full.send(());
+            return std::task::Poll::Pending;
+        }
+        let n = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        self.left -= n as u64;
+        std::task::Poll::Ready(Ok(n))
+    }
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 async fn recv(args: &Args) -> Res<String> {
     use std::sync::{Arc, Mutex};
     let (addr, fp, tok) = need(args)?;
     let have = args.have.unwrap_or(0);
     let expect = args.expect.clone().unwrap_or_else(|| "ok".into());
-    let refuse = WireError::from_wire(&expect);
+    let refuse_code = WireError::from_wire(&expect);
     let delay = Duration::from_secs(args.delay.unwrap_or(0));
     let s = authenticate(addr, &fp, &tok).await?;
     // Network.framework reserves a byte-less server-initiated stream first (plan 2.2, item 7): `Ignored`, skipped like the real client does.
@@ -433,6 +461,26 @@ async fn recv(args: &Args) -> Res<String> {
             Incoming::Other(_) => return Err("the stream the Mac opened is not a file stream".into()),
         }
     };
+    if let Some(at) = args.refuse_at {
+        let code = refuse_code.ok_or("--refuse-at needs --expect <code>")?;
+        let (full, mut is_full) = tokio::sync::mpsc::unbounded_channel();
+        let body = StallAfter { left: at, full };
+        {
+            let accept = move |_: Header| async move { Ok((have, body)) };
+            let receiving = receive_file(&mut recv, &mut send, &seed, accept, |_: StallAfter, _: Header| async { Ok(()) });
+            tokio::select! {
+                early = receiving => return Err(format!("the transfer ended before {at} bytes: {early:?}").into()),
+                _ = is_full.recv() => {}
+            }
+        }
+        let _ = refuse::<_, ()>(&mut send, code).await;
+        // As the real client: the sender gets a moment to read the answer before its stream is stopped.
+        let stopped = matches!(timeout(Duration::from_secs(1), recv.received_reset()).await, Ok(Ok(Some(_))));
+        drop(recv);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        shutdown(&s.conn, &s.endpoint, 0, b"done").await;
+        return Ok(format!("refused in the middle ({expect}), reset seen: {stopped}"));
+    }
     type Kept = Arc<Mutex<Option<(Vec<u8>, Header)>>>;
     let kept: Kept = Arc::new(Mutex::new(None));
     let out = Arc::clone(&kept);
@@ -442,7 +490,7 @@ async fn recv(args: &Args) -> Res<String> {
         &seed,
         move |_: Header| async move {
             tokio::time::sleep(delay).await;
-            refuse.map_or(Ok((have, Vec::<u8>::new())), Err)
+            refuse_code.map_or(Ok((have, Vec::<u8>::new())), Err)
         },
         move |bytes: Vec<u8>, header: Header| async move {
             *out.lock().unwrap() = Some((bytes, header));
@@ -458,10 +506,10 @@ async fn recv(args: &Args) -> Res<String> {
     match (expect.as_str(), result) {
         ("broken", Err(ReceiveError::Io(_))) => Ok("the stream broke as expected".into()),
         ("broken", other) => Err(format!("expected a broken stream, got {other:?}").into()),
-        (_, Err(ReceiveError::Refused(code))) if refuse == Some(code) => Ok(format!("refused as expected ({expect})")),
+        (_, Err(ReceiveError::Refused(code))) if refuse_code == Some(code) => Ok(format!("refused as expected ({expect})")),
         (_, Err(e)) => Err(format!("receiving failed: {e:?}").into()),
         (_, Ok(received)) => {
-            if refuse.is_some() {
+            if refuse_code.is_some() {
                 return Err(format!("expected a refusal ({expect}) but the file was received").into());
             }
             let (body, header) = kept.lock().unwrap().take().ok_or("nothing was kept")?;
@@ -538,6 +586,15 @@ async fn file_stall(args: &Args) -> Res<String> {
     }
     let first = size / 3;
     send.write_all(&(0..first).map(pattern_byte).collect::<Vec<u8>>()).await?;
+    if let Some(code) = args.expect.as_deref().and_then(WireError::from_wire) {
+        let verdict = parse_result(&timeout(pause, read_msg(&mut recv)).await??);
+        let _ = send.reset(0u32.into());
+        shutdown(&s.conn, &s.endpoint, 0, b"done").await;
+        return match verdict {
+            FinalResult::Refused(Refusal::Known(got)) if got == code => Ok(format!("refused {} in the middle", got.wire())),
+            other => Err(format!("expected {}, got {other:?}", code.wire()).into()),
+        };
+    }
     tokio::time::sleep(pause).await;
     send.write_all(&(first..size).map(pattern_byte).collect::<Vec<u8>>()).await?;
     send.finish()?;

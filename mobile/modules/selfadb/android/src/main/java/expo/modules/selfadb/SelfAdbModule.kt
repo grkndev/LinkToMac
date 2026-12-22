@@ -105,7 +105,7 @@ class SelfAdbModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("SelfAdb")
 
-    Events("onClip", "onMacClip", "onMacStat", "onLog", "onStatus", "onRelay", "onFileTransfer", "onAppUpdate")
+    Events("onClip", "onMacClip", "onMacStat", "onLog", "onStatus", "onRelay", "onFileTransfer", "onPartialFiles", "onAppUpdate")
 
     // Attach UI callbacks to the (possibly already-running) service.
     // Each callback runs on ClipForegroundService's thread, not JS's — a sendEvent() that
@@ -119,6 +119,7 @@ class SelfAdbModule : Module() {
       ClipBus.onLog = { msg -> safeSendEvent("onLog", mapOf("message" to msg)) }
       ClipBus.onRelay = { payload -> safeSendEvent("onRelay", payload) }
       ClipBus.onFileTransfer = { entry -> safeSendEvent("onFileTransfer", entry) }
+      ClipBus.onPartialFiles = { safeSendEvent("onPartialFiles", emptyMap()) }
       ClipBus.onAppUpdate = { state -> safeSendEvent("onAppUpdate", state) }
     }
 
@@ -715,6 +716,12 @@ class SelfAdbModule : Module() {
     AsyncFunction("clearFileHistory") {
       FileHistory.clear(appCtx)
     }
+
+    /** Files the Mac started sending that are not complete yet (kept for a resume), newest first; one being written now is not listed. */
+    AsyncFunction("getPartialFiles") { ClipForegroundService.partialFiles() }
+
+    /** Delete one of them. False when it is gone already or arriving right now. */
+    AsyncFunction("clearPartialFile") { id: String -> ClipForegroundService.clearPartialFile(id) }
 
     /** Open a received file (a MediaStore URI) in whatever app handles its type. */
     AsyncFunction("openFile") { uri: String, mime: String ->
