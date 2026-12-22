@@ -24,6 +24,12 @@ enum class FileTransportChoice(val logWord: String) {
   /** The link the file would travel on right now (the caller does not ask when there is no link at all). */
   enum class Link { LAN, RELAY }
 
+  /**
+   * [TOO_LARGE] is only right for a peer that cannot do QUIC. While the links change over, the peer's capabilities are briefly unknown; when it
+   * spoke `q1` before ([PeerCaps.lastSpokeQuic]) the file waits for the LAN instead (stage 2.8). Every other verdict is left alone.
+   */
+  fun orWait(peerSpokeQuic: Boolean): FileTransportChoice = if (this == TOO_LARGE && peerSpokeQuic) WAIT_FOR_LAN else this
+
   companion object {
     /** `size` null (or negative) = not known. The limit is the WebSocket path's own constant, so there is no second "1 GiB" to drift. */
     fun choose(link: Link, peerCaps: Set<String>, size: Long?, isClipboardImage: Boolean): FileTransportChoice {

@@ -70,7 +70,7 @@ export type RelayEvent = {
   attempt?: number;
 };
 
-export type FileTransferStatus = 'queued' | 'active' | 'done' | 'failed' | 'cancelled';
+export type FileTransferStatus = 'queued' | 'active' | 'waitForLan' | 'done' | 'failed' | 'cancelled';
 
 /** One row of the Files screen: a file that came from the Mac or went to it. */
 export type FileTransferEntry = {

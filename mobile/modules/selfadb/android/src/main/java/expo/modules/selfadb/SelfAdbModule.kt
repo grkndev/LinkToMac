@@ -738,6 +738,8 @@ class SelfAdbModule : Module() {
 
     AsyncFunction("retryFileSend") { id: String -> ClipForegroundService.retrySend(appCtx, id) }
 
+    AsyncFunction("cancelWaitingFile") { id: String -> ClipForegroundService.cancelWaiting(appCtx, id) }
+
     AsyncFunction("cancelFileSend") { ClipForegroundService.cancelTransfer(appCtx) }
 
     /** Open this app's system "App info" page — where a permission Android won't prompt for can

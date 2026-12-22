@@ -50,6 +50,8 @@ function describe(e: FileTransferEntry): string {
       return `${folder}Waiting…`;
     case "active":
       return `${folder}Sending… ${e.progress}%`;
+    case "waitForLan":
+      return `${folder}Waiting for local network`;
     case "failed":
       return `${folder}${e.error ?? "Failed"}`;
     case "cancelled":
@@ -149,13 +151,15 @@ export default function FilesScreen() {
   const insets = useSafeAreaInsets();
   const colors = useM3Colors();
   const icons = useIcons();
-  const { items, clear, open, retry, cancel } = useFileHistory();
+  const { items, clear, open, retry, cancel, cancelWaiting } = useFileHistory();
   const { relay } = useRelayStatus();
   const connected = useConnectionStatus(relay).connected;
 
   const hasItems = !!items && items.length > 0;
   const inProgress = items?.filter((e) => e.status === "active" || e.status === "queued") ?? [];
   const finished = items?.filter((e) => e.status !== "active" && e.status !== "queued") ?? [];
+  // A file that waits for the local network is not history yet: Clear leaves it alone.
+  const clearable = finished.some((e) => e.status !== "waitForLan");
   const current = inProgress.find((e) => e.status === "active") ?? inProgress[0];
   // Latched so the card keeps its content while it animates out after the last transfer ends.
   const live = useLatched(current ? { current, waiting: inProgress.length - 1 } : null);
@@ -167,7 +171,7 @@ export default function FilesScreen() {
 
   useLayoutEffect(() => {
     navigation.setOptions({
-      headerRight: finished.length
+      headerRight: clearable
         ? () => (
             <HeaderTextButton
               label="Clear"
@@ -182,7 +186,7 @@ export default function FilesScreen() {
           )
         : undefined,
     });
-  }, [navigation, finished.length, clear, colors.primary]);
+  }, [navigation, clearable, clear, colors.primary]);
 
   return (
     <M3Host>
@@ -328,6 +332,7 @@ export default function FilesScreen() {
                   const openable = e.direction === "in" && e.status === "done" && !!e.uri;
                   const failed = e.status === "failed";
                   const cancelled = e.status === "cancelled";
+                  const waiting = e.status === "waitForLan";
                   return (
                     <GroupRow
                       key={e.id}
@@ -348,6 +353,16 @@ export default function FilesScreen() {
                       onClick={
                         openable
                           ? () => open(e)
+                          : waiting
+                            ? () =>
+                                Alert.alert(
+                                  "Waiting for local network",
+                                  `${e.name} is too large for the relay. It continues by itself when your phone is on the same Wi-Fi as your Mac.`,
+                                  [
+                                    { text: "Keep waiting", style: "cancel" },
+                                    { text: "Stop waiting", style: "destructive", onPress: () => cancelWaiting(e) },
+                                  ],
+                                )
                           : e.retryable
                             ? () => {
                                 haptic();
@@ -358,6 +373,8 @@ export default function FilesScreen() {
                       trailing={
                         openable ? (
                           <Icon source={icons.openInNew} size={20} tint={colors.onSurfaceVariant} />
+                        ) : waiting ? (
+                          <Icon source={icons.wifi} size={20} tint={colors.onSurfaceVariant} />
                         ) : e.retryable ? (
                           <Icon
                             source={icons.retry}

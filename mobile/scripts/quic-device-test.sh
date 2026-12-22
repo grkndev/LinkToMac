@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -54,6 +54,9 @@
 #   crossback2phone / crossback2mac (stage 2.7; CROSSBACK_AT bytes, default 20 000 000, is where mobile data is cut: a phone's mobile upload can be very slow) the other way: with Wi-Fi off the file starts over the WebSocket path (relay), mobile data is cut as
 #             well so the sender gives up, Wi-Fi comes back, the same file is sent again and QUIC must take over the WebSocket partial
 #             (`resume at` a positive multiple of 1 MiB): SHA-256 right.
+#   wait2mac / wait2phone (stage 2.8) a WAIT_MB (default 3000, must be above the relay's 1 GiB) megabyte file goes over QUIC, the phone's Wi-Fi is switched
+#             off at WAIT_AT bytes (default 200 000 000): the file must PAUSE (no failure, nothing more arrives although the relay is up), and go on BY
+#             ITSELF when Wi-Fi is back, from a positive multiple of 1 MiB, SHA-256 right. About 4 minutes each at 18 MB/s; needs WAIT_MB free twice on the phone.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
 #
@@ -928,6 +931,77 @@ scenario_crossback2mac() {
   "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
 }
 
+# ---- stage 2.8: a file too big for the relay waits for the LAN ----
+
+wait_log() { # pattern, seconds: until the phone logged it
+  for _ in $(seq 1 $(($2 * 2))); do phone_log | grep -q "$1" && return 0; sleep 0.5; done
+  return 1
+}
+check_have() { # bytes the transfer resumed at, bytes that were there when Wi-Fi went
+  if [[ "${1:-0}" -gt 0 && $(($1 % 1048576)) -eq 0 ]]; then ok "it went on at $(($1 / 1048576)) MiB"; else bad "it went on at '${1:-nothing}', expected a positive multiple of 1 MiB"; fi
+  [[ "${1:-0}" -ge $(($2 - 1048576)) ]] || bad "it lost data: $2 bytes were there"
+}
+check_steady() { # "command args" printing the partial's size: with the relay up nothing may arrive any more
+  local a b; relay_settle; a="$($1)"; sleep 10; b="$($1)"
+  if [[ -n "$a" && "$a" == "$b" ]]; then ok "nothing arrives while it waits ($((a / 1000000)) MB kept)"; else bad "the partial changed while waiting: ${a:-none} -> ${b:-none}"; fi
+}
+deliver_timeout() { echo $(($1 / 1500000 + 300)); }   # bytes -> seconds: a busy Wi-Fi was seen at 2-4 MB/s
+first_qpart_size() { local q; q="$(ls "$MAC_INBOX"/*.qpart 2>/dev/null | head -1)"; [[ -n "$q" ]] && mac_size "$q"; }
+
+scenario_wait2mac() {
+  need_debug_mac
+  local mb="${WAIT_MB:-3000}" size name got have; size=$((mb * 1000 * 1000)); name="ltm-wait-${RUN}.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  [[ "$(qparts)" == "0" ]] || { bad "the Mac's inbox already holds a .qpart: this scenario could not tell its own from it"; return; }
+  stage_phone_file "$name" "$size" || return
+  warm_quic
+  "${ADB[@]}" logcat -c
+  phone_send_staged "$name"
+  got="$(wait_size first_qpart_size "${WAIT_AT:-200000000}" 120)"
+  [[ "${got:-0}" -ge "${WAIT_AT:-200000000}" ]] || { bad "the transfer never got going over QUIC (${got:-0} B)"; keep_log; return; }
+  wifi disable
+  echo "   Wi-Fi off with about $((got / 1000000)) MB in the Mac's inbox"
+  wait_log 'files: a file is waiting for the LAN' 60 && ok "the file waits" || bad "the phone never said the file is waiting"
+  "${ADB[@]}" shell "run-as $PKG cat files/file-history.json" 2>/dev/null | grep -q '"status":"waitForLan"' && ok "the Files history says waitForLan" || bad "no waitForLan row in the Files history"
+  check_steady first_qpart_size
+  [[ -n "${ON_WAIT:-}" ]] && eval "$ON_WAIT"
+  wifi enable
+  wait_log 'files: the LAN is back, continuing 1 waiting file' 60 && ok "it went on by itself" || bad "it did not go on after Wi-Fi came back"
+  wait_log 'quic file send: delivered' "$(deliver_timeout "$size")" || bad "it was never delivered (last: $(send_line))"
+  keep_log
+  have="$(send_line | grep -o 'have=[0-9]*' | cut -d= -f2)"; check_have "$have" "$got"
+  phone_log | grep -q 'files: the link moved to the relay' && bad "the file was tried over the relay" || ok "the relay was never tried"
+  check_mac_named "$name" "$size" "$mb MB with a wait"
+  rm -f "$(mac_save)/$name"
+  "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
+}
+
+scenario_wait2phone() {
+  need_debug_mac
+  local mb="${WAIT_MB:-3000}" size name from v got have; size=$((mb * 1000 * 1000)); name="ltm-wait-${RUN}.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  warm_quic
+  "${ADB[@]}" logcat -c
+  from=$(( $(MAC_LOG_LINES) + 1 ))
+  mac_send_test "$name" "$size"
+  got="$(wait_size "phone_pending_size $name" "${WAIT_AT:-200000000}" 180)"
+  [[ "${got:-0}" -ge "${WAIT_AT:-200000000}" ]] || { bad "the transfer never got going over QUIC (${got:-0} B)"; keep_log; return; }
+  wifi disable
+  echo "   Wi-Fi off with about $((got / 1000000)) MB on the phone"
+  v=""; for _ in $(seq 1 120); do v="$(tail -n +"$from" "$MAC_LOG" | grep -o '\[QuicSendTest\] waiting: .*' | tail -1)"; [[ -n "$v" ]] && break; sleep 0.5; done
+  [[ "$v" == "[QuicSendTest] waiting: 1" ]] && ok "the Mac's file waits" || bad "the Mac said '${v:-nothing}' instead of waiting"
+  tail -n +"$from" "$MAC_LOG" | grep -q 'done: 0 sent, 0 failed, 0 not sent' && ok "and it is not a failure" || bad "the Mac reported: $(tail -n +"$from" "$MAC_LOG" | grep -o 'done: .*' | tail -1)"
+  check_steady "phone_pending_size $name"
+  [[ -n "${ON_WAIT:-}" ]] && eval "$ON_WAIT"
+  from=$(( $(MAC_LOG_LINES) + 1 ))
+  wifi enable
+  v="$(wait_mac_done "$from" "$(deliver_timeout "$size")")"; keep_log
+  [[ "$v" == "[QuicSendTest] done: 1 sent, 0 failed, 0 not sent" ]] && ok "it went on by itself and was delivered" || bad "the Mac said '${v:-nothing}'"
+  have="$(phone_log | grep 'quic file: accepted' | tail -1 | grep -o 'resume at [0-9]*' | grep -o '[0-9]*$')"; check_have "$have" "$got"
+  check_phone_named "$name" "$size" "$mb MB with a wait"
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name'" >/dev/null 2>&1
+}
+
 scenario_oldmac() {
   [[ -z "$(mac_debug_pid)" ]] || { echo "quit the Mac Debug app first: this scenario needs the installed (old) app instead"; exit 2; }
   pgrep -f "/Applications/LinkToMac.app/Contents/MacOS" >/dev/null || { echo "the installed Link to Mac app is not running"; exit 2; }
@@ -962,6 +1036,8 @@ case "$SCENARIO" in
   cross2mac) scenario_cross2mac ;;
   crossback2phone) scenario_crossback2phone ;;
   crossback2mac) scenario_crossback2mac ;;
+  wait2mac) scenario_wait2mac ;;
+  wait2phone) scenario_wait2phone ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;
   *) echo "unknown scenario '$SCENARIO'"; exit 2 ;;

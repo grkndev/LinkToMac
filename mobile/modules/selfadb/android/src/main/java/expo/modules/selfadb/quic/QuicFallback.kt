@@ -14,7 +14,7 @@ object QuicFallback {
     /** Still looks like the LAN when the time ran out: one more QUIC attempt, then give up. */
     QUIC,
 
-    /** Too big for the WebSocket path and no LAN: stage 2.8's case (today an honest sentence). */
+    /** Too big for the WebSocket path and no LAN: the file pauses and goes on when the LAN is back (stage 2.8, [LanWait]). */
     WAIT_FOR_LAN,
     TOO_LARGE,
     CANCELLED,

@@ -47,6 +47,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import expo.modules.selfadb.quic.FileTransportChoice
+import expo.modules.selfadb.quic.LanWait
 import expo.modules.selfadb.quic.MediaStorePendingStore
 import expo.modules.selfadb.quic.PendingJournal
 import expo.modules.selfadb.quic.PeerCaps
@@ -274,6 +275,9 @@ class ClipForegroundService : Service() {
     // The notification's Cancel button for an outgoing transfer. Handled on the main thread, so
     // it only flips a flag and wakes the sender; the send loop does the actual stopping.
     if (intent?.action == ACTION_CANCEL_TRANSFER) cancelShare()
+    if (intent?.action == ACTION_CANCEL_WAITING) {
+      intent.getStringExtra(EXTRA_HISTORY_ID)?.let { lanWait.cancel(it)?.staged?.delete() }
+    }
     // Debug builds only: the on-device QUIC check, started from `adb` (the action does nothing in a release build).
     if (intent?.action == ACTION_QUIC_SELFTEST && debuggable) runQuicSelfTest(intent.getStringExtra(EXTRA_TAMPER))
     return START_STICKY
@@ -409,6 +413,7 @@ class ClipForegroundService : Service() {
         rememberMacCaps(json)
         rememberLanHints(json)
         handleMediaCommand(json)
+        resumeWaiting() // the Mac's `caps` arrive in a stat, a moment after the LAN link itself
       },
       onFileReceived = { bytes -> applyFile(bytes) },
       onSmsReceived = { json -> handleInboundSms(json) },
@@ -426,6 +431,7 @@ class ClipForegroundService : Service() {
         }
         if (!peerOnline) macCaps.peerWentOffline()
         lastPeerOnline = peerOnline
+        resumeWaiting()
       },
       // A QUIC session needs the LAN-direct link: when it goes away the session ends (stage 1.8).
       onLanLost = { quicManager?.linkLost() },
@@ -800,6 +806,37 @@ class ClipForegroundService : Service() {
    *  start of each batch, so a Cancel can only ever stop the batch the user was looking at. */
   @Volatile private var shareCancelled = false
 
+  /** Files too big for the relay that wait for the LAN (stage 2.8). */
+  private val lanWait: LanWait<SendItem> by lazy {
+    LanWait(
+      rows = { FileHistory.list(this) },
+      record = { FileHistory.record(this, it) },
+      rebuild = { row -> row.source?.let { uriItem(Uri.parse(it), row.name, row.mime, row.dir, row.size, it).withHistoryId(row.id) } },
+    )
+  }
+
+  /** Which path a file of [size] bytes takes right now (stage 2.1's rule, plus the "it spoke QUIC a moment ago" of stage 2.8). */
+  private fun transportFor(size: Long): FileTransportChoice = FileTransportChoice.choose(
+    if (ClipBus.onLan()) FileTransportChoice.Link.LAN else FileTransportChoice.Link.RELAY, macCaps.caps, size, isClipboardImage = false,
+  ).orWait(macCaps.lastSpokeQuic)
+
+  /** Sends what waits for the LAN once QUIC is possible again: the same rows, the same transfer ids, so each continues where it stopped. Cheap to
+   *  call on every link change and stat; it runs on [shareExec], so a running batch finishes first and one file is never taken twice. */
+  private fun resumeWaiting() {
+    if (!quicAvailable()) return
+    try {
+      shareExec.execute {
+        if (conn == null) return@execute
+        val items = lanWait.take(ready = quicAvailable()).map { it.second }
+        if (items.isEmpty()) return@execute
+        ClipBus.log("files: the LAN is back, continuing ${items.size} waiting file(s)")
+        sendShared(items, FileFrame.DISP_SAVE, resumed = true)
+      }
+    } catch (e: java.util.concurrent.RejectedExecutionException) {
+      // The service is going down; the rows keep waiting for the next start.
+    }
+  }
+
   /** Stop the outgoing batch: nothing more is read or sent, and a sender blocked on the ack window
    *  (or the final drain) is woken at once — the same over-release trick a nack uses. There is no
    *  `cancel` frame: an old peer would parse an unknown `op` as a data chunk, so the Mac simply
@@ -932,12 +969,13 @@ class ClipForegroundService : Service() {
   /** Send what the user picked from the share sheet, then delete every staged copy. Toasts the
    *  outcome once, however many files there were: this is a fire-and-forget action with no app UI
    *  to update, and one toast per file would flash past unread. */
-  private fun sendShared(items: List<SendItem>, disp: String, problems: List<String> = emptyList()) {
+  private fun sendShared(items: List<SendItem>, disp: String, problems: List<String> = emptyList(), resumed: Boolean = false) {
     shareCancelled = false
     try {
       val link = conn
       when {
-        link == null || !ClipBus.peerOnline() -> toastOnMain(NOT_CONNECTED)
+        // A resumed file has its row already: if the link went away again just now, [sendAsFile] parks it again.
+        link == null || (!resumed && !ClipBus.peerOnline()) -> toastOnMain(NOT_CONNECTED)
         disp == FileFrame.DISP_SAVE -> toastOnMain(sendAllAsFiles(link, items, problems))
         else -> {
           // The clipboard holds one image, so there is nothing to batch: the clipboard entry
@@ -957,8 +995,10 @@ class ClipForegroundService : Service() {
       ClipBus.log("share send failed (${e.javaClass.simpleName})")
       toastOnMain("Couldn't send that")
     } finally {
-      items.forEach { it.staged?.delete() }
+      // A waiting file still needs its staged copy.
+      items.mapNotNull { it.staged }.forEach { copy -> if (!lanWait.anyHeld { it.staged == copy }) copy.delete() }
     }
+    resumeWaiting() // the LAN may have come back between a file's break and its pause
   }
 
   /** Send files one after another under ONE progress notification — the bar is the whole batch's
@@ -970,6 +1010,7 @@ class ClipForegroundService : Service() {
     val totalChunks = chunkCounts.sum()
     var chunksBefore = 0
     var sent = 0
+    var waiting = 0
     var cancelled = false
     val failures = ArrayList<String>()
 
@@ -1012,6 +1053,11 @@ class ClipForegroundService : Service() {
         if (failure == null) {
           sent++
           mark(i, "done", progress = 100)
+        } else if (failure == WAITING) {
+          // Not an error and not in the way: the next files go on, this one continues when the LAN is back.
+          waiting++
+          lanWait.park(rows[i], f.withHistoryId(rows[i].id))
+          ClipBus.log("files: a file is waiting for the LAN")
         } else if (failure == CANCELLED) {
           cancelled = true
           mark(i, "cancelled")
@@ -1037,6 +1083,8 @@ class ClipForegroundService : Service() {
     val note = if (problems.isEmpty()) "" else " · ${problems.first()}" + if (problems.size > 1) " (+${problems.size - 1} more)" else ""
     return when {
       cancelled -> "Cancelled — $sent of ${files.size} sent"
+      waiting == files.size -> if (waiting == 1) "${files[0].name} is waiting for your Mac's Wi-Fi" else "$waiting files are waiting for your Mac's Wi-Fi"
+      waiting > 0 -> "$sent of ${files.size} saved on your Mac · $waiting waiting for Wi-Fi$note"
       files.size == 1 -> if (sent == 1) "Saved ${files[0].name} on your Mac$note" else failures.first()
       failures.isEmpty() -> "Saved $sent files on your Mac$note"
       sent == 0 -> failures.first()
@@ -1078,34 +1126,38 @@ class ClipForegroundService : Service() {
     val total = item.size
     if (total <= 0L) return "$name is empty"
     // Which path this file takes (stage 2.1's rule, acted on since stage 2.5). A fixed sentence in the log: nothing about the file or the peer.
-    val verdict = FileTransportChoice.choose(
-      if (ClipBus.onLan()) FileTransportChoice.Link.LAN else FileTransportChoice.Link.RELAY, macCaps.caps, total, isClipboardImage = false,
-    )
+    val verdict = transportFor(total)
     ClipBus.log("files: transport choice ${verdict.logWord}")
     when (verdict) {
       FileTransportChoice.QUIC -> {
         // No size limit here. When no session can be had the file still goes the old way if that way can carry it.
-        when (val sent = sendOverQuic(item, onChunk)) {
-          is QuicSend.Done -> return sent.failure
-          QuicSend.Unavailable -> Unit
-          QuicSend.LinkLost -> {
+        // A file only QUIC can carry settles and tries once more even when there was no session at all (stage 2.8): right after the LAN comes
+        // back the link state can be stale for a moment, and there is no other path to try.
+        val tooBigForWs = total > FileFrame.MAX_TRANSFER_BYTES
+        val sent = sendOverQuic(item, onChunk)
+        when {
+          sent is QuicSend.Done -> return sent.failure
+          sent == QuicSend.LinkLost || tooBigForWs -> {
             // Stage 2.7: the stream broke part way. The Mac keeps what it got; which path is right NOW decides what happens.
-            val now = { FileTransportChoice.choose(if (ClipBus.onLan()) FileTransportChoice.Link.LAN else FileTransportChoice.Link.RELAY, macCaps.caps, total, isClipboardImage = false) }
-            when (QuicFallback.settle(now, { shareCancelled })) {
+            when (QuicFallback.settle({ transportFor(total) }, { shareCancelled })) {
               QuicFallback.Settled.WS -> ClipBus.log("files: the link moved to the relay, continuing over the WebSocket path")
               QuicFallback.Settled.QUIC -> when (val again = sendOverQuic(item, onChunk)) {
                 is QuicSend.Done -> return again.failure
-                QuicSend.Unavailable, QuicSend.LinkLost -> return MAC_STOPPED
+                QuicSend.Unavailable, QuicSend.LinkLost ->
+                  return when {
+                    transportFor(total) == FileTransportChoice.WAIT_FOR_LAN -> WAITING
+                    sent == QuicSend.Unavailable -> "$name needs your Mac on the same Wi-Fi"
+                    else -> MAC_STOPPED
+                  }
               }
-              QuicFallback.Settled.WAIT_FOR_LAN -> return "$name is too large to send away from home: join your Mac's Wi-Fi"
+              QuicFallback.Settled.WAIT_FOR_LAN -> return WAITING
               QuicFallback.Settled.TOO_LARGE -> return "$name is too large"
               QuicFallback.Settled.CANCELLED -> return CANCELLED
             }
           }
         }
-        if (total > FileFrame.MAX_TRANSFER_BYTES) return "$name needs your Mac on the same Wi-Fi"
       }
-      FileTransportChoice.WAIT_FOR_LAN -> return "$name is too large to send away from home: join your Mac's Wi-Fi"
+      FileTransportChoice.WAIT_FOR_LAN -> return WAITING
       FileTransportChoice.TOO_LARGE -> return "$name is too large"
       FileTransportChoice.WS -> if (total > FileFrame.MAX_TRANSFER_BYTES) return "$name is too large"
     }
@@ -2034,6 +2086,7 @@ class ClipForegroundService : Service() {
     /** Start-intent action behind the outgoing progress notification's Cancel button. */
     private const val ACTION_CANCEL_TRANSFER = "expo.modules.selfadb.CANCEL_TRANSFER"
     private const val ACTION_SUBMIT_PICK = "expo.modules.selfadb.SUBMIT_PICK"
+    private const val ACTION_CANCEL_WAITING = "expo.modules.selfadb.CANCEL_WAITING"
     private const val ACTION_RETRY_SEND = "expo.modules.selfadb.RETRY_SEND"
 
     /** Debug-only start-intent action: run the QUIC echo self-test (`--es tamper none|fp|tok`). */
@@ -2081,6 +2134,14 @@ class ClipForegroundService : Service() {
       ContextCompat.startForegroundService(
         ctx,
         Intent(ctx, ClipForegroundService::class.java).setAction(ACTION_RETRY_SEND).putExtra(EXTRA_HISTORY_ID, historyId),
+      )
+    }
+
+    /** Give up on a file that waits for the LAN (the row becomes cancelled). */
+    fun cancelWaiting(ctx: Context, historyId: String) {
+      ContextCompat.startForegroundService(
+        ctx,
+        Intent(ctx, ClipForegroundService::class.java).setAction(ACTION_CANCEL_WAITING).putExtra(EXTRA_HISTORY_ID, historyId),
       )
     }
 
@@ -2176,6 +2237,9 @@ class ClipForegroundService : Service() {
     /** What [sendAsFile] returns (and what a cancelled [Transfer] records) when the user pressed
      *  Cancel — never shown as a failure, it ends the batch quietly. */
     private const val CANCELLED = "Cancelled"
+
+    /** Not a failure (stage 2.8): the file is too big for the relay and continues when the LAN is back. */
+    private const val WAITING = "Waiting for local network"
 
 
     // Direct Share ids + categories. The categories must match res/xml/selfadb_shortcuts.xml
@@ -2326,6 +2390,7 @@ class ClipForegroundService : Service() {
       ctx: Context, url: String, token: String, room: String, key: String, peerName: String?,
       lanEnabled: Boolean, lanPort: Int, lanHost: String?,
     ) {
+      if (ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("room", null).let { it != null && it != room }) dropWaiting(ctx)
       ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
         .putString("url", url)
         .putString("token", token)
@@ -2338,8 +2403,14 @@ class ClipForegroundService : Service() {
         .apply()
     }
 
+    /** The pairing is gone or another one took its place: a file that waited for the old Mac must never go to a new one by itself. */
+    private fun dropWaiting(ctx: Context) {
+      FileHistory.list(ctx).filter { it.status == HistoryEntry.WAIT_FOR_LAN }.forEach { FileHistory.record(ctx, it.copy(status = "cancelled")) }
+    }
+
     /** Forget the persisted relay config (unpair); safe to call with the service down. */
     fun clearConfig(ctx: Context) {
+      dropWaiting(ctx)
       ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
     }
 

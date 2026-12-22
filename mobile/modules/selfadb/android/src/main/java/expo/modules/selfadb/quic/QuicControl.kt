@@ -414,9 +414,20 @@ class PeerCaps(caps: Set<String> = emptySet()) {
   var caps: Set<String> = caps
     private set
 
+  /**
+   * Whether the peer spoke `q1` the last time it said anything about it. Unlike [caps] this outlives the peer going offline: between the LAN link
+   * dropping and the relay joining nothing is known, and a big file must not be called "too large" in that gap (stage 2.8).
+   */
+  @Volatile
+  var lastSpokeQuic: Boolean = QuicCaps.Q1 in caps
+    private set
+
   fun applyStat(stat: JSONObject) {
     val update = QuicCaps.parse(stat)
-    if (update is QuicCaps.Update.Known) caps = update.caps
+    if (update is QuicCaps.Update.Known) {
+      caps = update.caps
+      lastSpokeQuic = QuicCaps.Q1 in update.caps
+    }
   }
 
   /** The peer is gone (the active link says so). */

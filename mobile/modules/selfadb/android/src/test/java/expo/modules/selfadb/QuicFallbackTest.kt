@@ -37,7 +37,16 @@ class QuicFallbackTest {
     assertEquals("asked every 500 ms for 20 s, then one last time at the deadline", 41, asked)
   }
 
-  @Test fun aBigFileThatCannotFollowIsReportedForStage28() {
+  @Test fun aBigFileInTheGapBetweenTheLinksWaitsInsteadOfFailing() {
+    // The LAN is gone, the relay has not joined: the Mac's capabilities are unknown and the bare rule says "too large" (stage 2.8).
+    val big = FileFrame.MAX_TRANSFER_BYTES.toLong() + 1
+    val gap = FileTransportChoice.choose(FileTransportChoice.Link.RELAY, emptySet(), big, isClipboardImage = false)
+    assertEquals(FileTransportChoice.TOO_LARGE, gap)
+    assertEquals(Settled.WAIT_FOR_LAN, run(listOf(FileTransportChoice.QUIC, gap.orWait(peerSpokeQuic = true))).first)
+    assertEquals("a Mac that never spoke QUIC", FileTransportChoice.TOO_LARGE, gap.orWait(peerSpokeQuic = false))
+  }
+
+  @Test fun aBigFileThatCannotFollowWaits() {
     assertEquals(Settled.WAIT_FOR_LAN, run(listOf(FileTransportChoice.QUIC, FileTransportChoice.WAIT_FOR_LAN)).first)
     assertEquals(Settled.TOO_LARGE, run(listOf(FileTransportChoice.TOO_LARGE)).first)
   }

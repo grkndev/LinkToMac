@@ -66,6 +66,27 @@ class FileHistoryTest {
     assertEquals("done", again.find("d")?.status) // a finished one is untouched
   }
 
+  @Test fun aFileWaitingForTheLanKeepsWaitingAcrossARestartWhenItsSourceIsReadable() {
+    FileHistoryStore(file()).apply {
+      upsert(entry("w", status = HistoryEntry.WAIT_FOR_LAN, direction = "out", source = "content://x/1"))
+      upsert(entry("gone", status = HistoryEntry.WAIT_FOR_LAN, direction = "out"))
+    }
+    val again = FileHistoryStore(file())
+    assertEquals(HistoryEntry.WAIT_FOR_LAN, again.find("w")?.status)
+    assertNull(again.find("w")?.error)
+    assertEquals("failed", again.find("gone")?.status)
+    assertEquals("Interrupted", again.find("gone")?.error)
+  }
+
+  @Test fun clearAndTheRowLimitKeepWaitingFiles() {
+    val store = FileHistoryStore(file(), max = 2)
+    store.upsert(entry("w", status = HistoryEntry.WAIT_FOR_LAN, direction = "out", source = "content://x/1"))
+    (1..4).forEach { store.upsert(entry("e$it")) }
+    assertEquals(listOf("e4", "w"), store.list().map { it.id })
+    store.clear()
+    assertEquals(listOf("w"), FileHistoryStore(file()).list().map { it.id })
+  }
+
   @Test fun aProgressTickIsNotPersisted() {
     val store = FileHistoryStore(file())
     store.upsert(entry("a", status = "active", direction = "out"), persist = false)

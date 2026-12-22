@@ -110,6 +110,8 @@ declare class SelfAdbModule extends NativeModule<SelfAdbModuleEvents> {
   retryFileSend(id: string): Promise<void>;
   /** stop the outgoing batch (what the progress notification's Cancel does). */
   cancelFileSend(): Promise<void>;
+  /** give up on a file that waits for the local network (its row becomes cancelled). */
+  cancelWaitingFile(id: string): Promise<void>;
   /** hide/show the FGS notification's status-bar icon (re-posts on a MIN/LOW importance channel). */
   setStatusNotificationVisible(visible: boolean): Promise<void>;
   /** whether the status-bar icon is currently shown (persisted, default true). */
