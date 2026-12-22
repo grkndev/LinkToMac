@@ -9,13 +9,13 @@ under 640 KiB then waited out a 30 s timeout).
 |---|---|---|---|
 | `file-frame.json` | the `file` frame plaintext: `u16 BE header-len ‖ header JSON ‖ raw bytes` | `mac/Tests/FileFrameVectorTests.swift` | `mobile/modules/selfadb/android/src/test/…/FileFrameVectorTest.kt` |
 | `dir-sanitize.json` | how a peer-supplied `dir` (folder path) is made safe to write under the download folder | `FileFrameVectorTests.dirSanitizeVectors` (→ `FileDropStore.sanitizeDir`) | `FileFrameVectorTest.dirSanitizeVectors` (→ `FileSink.sanitizeDir`) |
-| `quic-control.json` | the QUIC control plane: the `q.*` actions, stream channel header, ALPN and shared constants, handshake rules, `stat.caps`, the session gate | `mac/Tests/QuicControlVectorTests.swift`, `QuicCapsVectorTests.swift` | `…/QuicControlVectorTest.kt`, `QuicCapsVectorTest.kt` (the Rust core also checks the ALPN: `mobile/native-src/quic-core/tests/vectors.rs`) |
+| `quic-control.json` | the QUIC control plane: the `q.*` actions, stream channel header, ALPN and shared constants, handshake rules, `stat.caps`, the session gate; and for files the choice of path, the bytes of the QUIC file stream and resuming across the two paths | `mac/Tests/QuicControlVectorTests.swift`, `QuicCapsVectorTests.swift` | `…/QuicControlVectorTest.kt`, `QuicCapsVectorTest.kt` (the Rust core also checks the ALPN: `mobile/native-src/quic-core/tests/vectors.rs`) |
 | `stat-lan.json` | the Mac's LAN address hint in `stat`: `lan` (strict `a.b.c.d:port` parsing, RFC 1918 only) and which addresses the Mac writes | `mac/Tests/StatLanVectorTests.swift` (`parse` and `pick`) | `…/StatLanVectorTest.kt` (`parse`) |
 | `stat-media.json` | the media fields inside the `stat` plaintext: `media` / `mediaArt` (phone → Mac) and `mediaCmd` (Mac → phone) | `mac/Tests/NowPlayingTests.swift` (→ `NowPlaying.parse`, `MediaCommand`) | `…/MediaStateTest.kt` (→ `MediaState.toJson`, `parseCommand`) |
 
 Not a vector but a contract in the same spirit: **`FileFrame.maxTransferBytes` (Swift) and
 `FileFrame.MAX_TRANSFER_BYTES` (Kotlin) must be equal** (1 GiB) — otherwise one side accepts a file the
-other then drops. Both receivers stream chunks to disk, so it is a time/space limit, not a memory one.
+other then drops. It is the limit of the WebSocket path only; a file over QUIC has none but free space. Both receivers stream chunks to disk, so it is a time/space limit, not a memory one.
 
 ## `file-frame.json`
 
@@ -63,7 +63,8 @@ The `title`/`artist` in these vectors are made up; the log-privacy rule applies 
 
 ## `quic-control.json`
 
-The QUIC control plane (plan `docs/plans/2026-11-14-quic-data-plane.md`, stages 1.3–1.5). Each section is `{ description, cases }` like the
+The QUIC data plane (plan `docs/plans/2026-11-14-quic-data-plane.md`): the control plane's sections in detail here, all sections with their case counts in the
+table below. Each section is `{ description, cases }` like the
 other files (`constants` has `values` instead). **This file is the only copy of these rules' expected results** — the Swift and Kotlin tests
 hold no case tables of their own — so a rule changes by changing the file, and then both implementations must follow.
 
@@ -98,20 +99,21 @@ hold no case tables of their own — so a rule changes by changing the file, and
 Run them: Swift and Kotlin as above; Rust with `cd mobile/native-src/quic-core && cargo test --test vectors`. (Kotlin's `build.gradle` declares this
 folder as an input of the test task — without that, editing a vector left Gradle's test task UP-TO-DATE and the Kotlin run silently skipped.)
 
-## `quic-control.json`
+### All sections of `quic-control.json`
 
-The control plane of the QUIC data plane (plan `docs/plans/2026-11-14-quic-data-plane.md`, stages 1.3–1.8; the design is in TECHNICAL.md §5.6). It is the **only** copy of the expected results: neither test suite keeps a case table of its own, so a rule change is a change to this file plus both implementations. Eight top-level keys; each section has a `description` (the authoritative statement of its case format) and a list of `cases`:
+The control plane of the QUIC data plane (stages 1.3–1.8) and of the file stream (stages 2.1–2.9; the design is in TECHNICAL.md §5.6). It is the **only** copy of the expected results: neither test suite keeps a case table of its own, so a rule change is a change to this file plus both implementations. Nine sections; each has a `description` (the authoritative statement of its case format) and a list of `cases`:
 
 | Section | Pins | Cases (`kind`) | Run by |
 |---|---|---|---|
-| `constants` | `alpn` (`ltm/1`), `max_action_bytes` (4096), `accept_timeout_ms` (60000), `ws_file_limit_bytes` (1 GiB: Swift `FileFrame.maxTransferBytes` and Kotlin `FileFrame.MAX_TRANSFER_BYTES` must both equal it, which both suites now check), and the QUIC file stream's `file_header_max_bytes` (4096), `file_name_max_bytes` (200), `file_mime_max_bytes` (255), `file_first_byte_timeout_ms` (2000) and `file_size_max` (2^53 − 1), which all three suites check | — (`values`) | Swift, Kotlin; the Rust core checks `alpn` |
+| `constants` | `alpn` (`ltm/1`), `max_action_bytes` (4096), `accept_timeout_ms` (60000), `ws_file_limit_bytes` (1 GiB: Swift `FileFrame.maxTransferBytes` and Kotlin `FileFrame.MAX_TRANSFER_BYTES` must both equal it, which both suites now check), and the QUIC file stream's `file_header_max_bytes` (4096), `file_name_max_bytes` (200), `file_mime_max_bytes` (255), `file_first_byte_timeout_ms` (2000) and `file_size_max` (2^53 − 1), which all three suites check; `ws_chunk_bytes` (640 KiB) and `quic_block_bytes` (1 MiB), the two resume units | — (`values`) | Swift, Kotlin; the Rust core checks `alpn` |
 | `actions` | the five `q.*` actions inside a `cmd`: what parses, what is `invalid` (with a short `code`), what is `unknown` (ignored quietly), and the canonical encoding | `parse` (95), `encode` (15) | Swift, Kotlin |
 | `channels` | the first varint of a data stream (1 file / 2 screen / 3 camera): the bytes a sender writes and how a receiver reads any of the four varint lengths, an unknown value, or too few bytes | `header` (3), `parse` (16) | Swift, Kotlin, Rust (`tests/vectors.rs`) |
 | `stat` | the optional `caps` field of a `stat`: absent keeps what is known, an array sets it, offline clears it; `quicAvailable`; what a side advertises | `parse`, `sequence`, `available`, `advertise` | Swift, Kotlin |
 | `handshake` | who may send what, when (per side and per asker), including timeouts | `scenario` (29): `initial` phase, `steps` of `send` / `receive` / `tick` with `expect` and `then` | Swift, Kotlin |
 | `gate` | who may open a session (`busy` > `relay` > `unsupported` > `proceed`), when the controls show, and the outgoing variant (adds `hidden`) | `incoming` (8), `visible` (8), `outgoing` (32): the whole truth table | Swift, Kotlin |
-| `file_stream` | **the bytes of one QUIC file stream**: the header message (canonical JSON, limits, strict integers, escapes), the first answer (`have` or a refusal), the last answer (`ok` or a refusal), how many raw bytes follow (`size − have`) and the verdict when the sender closes its side; the header decoder is fed split at every position and must always answer the same | `header_encode` (9), `header_parse` (71), `have_parse` (23), `result_parse` (14), `have_encode` (3), `result_encode` (8), `body_length` (7), `finish_verdict` (5) | Swift (`QuicFileStreamTests`), Kotlin (`QuicFileStreamVectorTest`), Rust (`tests/vectors.rs`, module `file_stream`) |
+| `file_stream` | **the bytes of one QUIC file stream**: the header message (canonical JSON, limits, strict integers, escapes), the first answer (`have` or a refusal), the last answer (`ok` or a refusal), how many raw bytes follow (`size − have`) and the verdict when the sender closes its side; the header decoder is fed split at every position and must always answer the same | `header_encode` (9), `header_parse` (71), `have_parse` (24), `result_parse` (15), `have_encode` (3), `result_encode` (9), `body_length` (7), `finish_verdict` (5) | Swift (`QuicFileStreamTests`), Kotlin (`QuicFileStreamVectorTest`), Rust (`tests/vectors.rs`, module `file_stream`) |
 | `transport` | which path one file takes: `quic` (LAN-direct link and a `q1` peer, no size limit), `ws` (the existing WebSocket path, up to 1 GiB), `waitForLan` (above 1 GiB on the relay with a `q1` peer) or `tooLarge`; clipboard images always `ws`; an unknown size is `ws` unless QUIC applies | `choose` (72): the full cross product 2 links × 3 capability sets × 6 sizes × 2 kinds, including the limit itself and the limit plus one byte | Swift (`FileTransportChoiceTests`), Kotlin (`FileTransportChoiceVectorTest`) |
+| `cross_resume` | one half-received file across the two paths (stage 2.7): how many bytes QUIC may count from WebSocket chunks and the reverse, always rounded down | `ws_to_quic` (10), `quic_to_ws` (13) | Swift (`CrossResumeTests`), Kotlin (`CrossResumeVectorTest`) |
 
 Two rules that make the `actions` cases portable: a case's `text` may carry a `{PAD}` marker that is expanded to an exact UTF-8 byte length (so the 4096-byte limit is tested at exactly 4096 and at 4097, and counted in bytes rather than characters, without a 4 KiB literal), and `encoded` is the canonical form — keys in alphabetical order, no whitespace, the session id lower case — which both sides must also parse back to itself (the two codecs write identical bytes because neither relies on its JSON library's key order).
 
@@ -134,7 +136,7 @@ The Mac's LAN address hint (TECHNICAL.md §5.1, "Finding the Mac without mDNS"):
 
 The hint is untrusted input on the phone (the LAN handshake still authenticates whoever answers); change the rules in the vectors and **both** parsers (`StatLan` in `mac/Sources/LinkToMac/LanAddressHint.swift`, `StatLan.kt` in the module) together.
 
-### The QUIC file stream (`file_stream`)
+## `quic-control.json`: the QUIC file stream (`file_stream`)
 
 One bidirectional stream per file (plan stage 2.2, Faz 2):
 
@@ -147,4 +149,4 @@ receiver ->  {"ok":true}  (only after the file is in its final place)  or  {"err
 
 Every message is `u16 BE length ‖ JSON` (at most 4096 bytes). A sender writes **canonical** JSON (keys alphabetical, no whitespace, `"` `\` and control characters escaped — `\b \f \n \r \t` short, the rest `\u00xx` lower case — everything else raw UTF-8), so the bytes are identical in all three languages; a receiver reads any JSON with the same meaning. Header: `id` (8 lower-case hex), `mime` (1–255 bytes), `mtime` (integer ≥ 0), `name` (1–200 UTF-8 bytes), `size` (integer 0 … 2^53 − 1), optional `dir`; other fields are ignored. A number is an integer only when it is written as one (`1.5`, `5.0`, `1e3`, `"5"`, `true` are not). `header_parse` results: `header` (with the bytes it used; later bytes are the body), `needMore`, or `invalid` — `not-file` (another channel: nothing is answered), `bad-header` (structure or limits) or `bad-id` (checked last, so a structural fault wins). Refusal codes: `space`, `busy`, `bad-id`, `write`, `too-many`, `bad-header`, `size`, `cancelled` (the receiver pressed Cancel, stage 2.9); an unknown or missing code is read as `unknown`. Not pinned: lone surrogate escapes and duplicate keys (JSON libraries differ).
 
-What the three implementations share beyond the codec: the **receiver's rule for a stream that sends no first byte** (Network.framework's reserved, byte-less server-initiated stream) — ignore it after `file_first_byte_timeout_ms` and serve real streams in parallel — lives in the Rust drivers (`classify_incoming`, `tests/file_stream.rs`, 20 loopback tests on real quinn streams); Swift and Kotlin carry only the constant.
+What the three implementations share beyond the codec: the **receiver's rule for a stream that sends no first byte** (Network.framework's reserved, byte-less server-initiated stream) — ignore it after `file_first_byte_timeout_ms` and serve real streams in parallel — lives in the Rust drivers (`classify_incoming`, `tests/file_stream.rs`, 23 loopback tests on real quinn streams); Swift and Kotlin carry only the constant.
