@@ -135,8 +135,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "cancel-receive": client.cancelIncoming()
             case "clear-partials": client.partialFiles.forEach(client.clearPartial)
             case "transfer-state":
-                NSLog("[QuicSendTest] state: incoming=%d%% cancellable=%d partials=%d", client.incomingFile?.percent ?? -1,
-                      client.incomingFile?.cancellable == true ? 1 : 0, client.partialFiles.count)
+                NSLog("[QuicSendTest] state: incoming=%d%% cancellable=%d notes=%d battery=%d partials=%d", client.incomingFile?.percent ?? -1,
+                      client.incomingFile?.cancellable == true ? 1 : 0, client.notifications.count, client.phoneBatteryLevel ?? -1,
+                      client.partialFiles.count)
             default: break
             }
         }

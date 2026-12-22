@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -62,6 +62,11 @@
 #   reject2mac / reject2phone (stage 2.9) the same, but the RECEIVER cancels: the sender must say "cancelled" (not a lost link) and must NOT send the
 #             file again by itself; sending it again by hand resumes, SHA-256 right.
 #   folder2mac / folder2phone (stage 2.9) a folder of FOLDER_N (default 50) small files is one batch: every file arrives, in its folder.
+#   relaylimit (stage 2.11) Wi-Fi off: 20 MB goes over the WebSocket path both ways, 1100 MB waits from the start both ways and not a byte of it is
+#             sent; Wi-Fi back: both big files go by themselves, SHA-256 right. Uses about 40 MB of mobile data.
+#   regress   (stage 2.11) what QUIC must not have broken: clipboard text both ways, a clipboard image, a mirrored notification, the battery.
+#             It overwrites both clipboards.
+#   MEM=1 with send2mac / send2phone samples both apps' memory every 5 s and fails when it grows; STAGE_DIR=<dir> stages big files on another disk.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
 #
@@ -401,7 +406,7 @@ scenario_filebig() {
   echo "   free before: $((before / 1024)) MB; pushing $mb MB"
   pull "$size" "$id"
   local waited=0
-  while [[ -z "$(pushed_line)" && $waited -lt 900 ]]; do
+  while [[ -z "$(pushed_line)" && $waited -lt $(deliver_timeout "$size") ]]; do
     sleep 2; waited=$((waited + 2))
     local f; f="$(free_kb)"; [[ "$f" -lt "$min_free" ]] && min_free="$f"
   done
@@ -435,7 +440,7 @@ scenario_fileresume() {
   hold_file_session || { bad "the session did not open (no HOLDING)"; keep_log; return; }
   pull "$size" "$id"
   # wait until at least 200 MB are on the phone, then kill the app the hard way
-  for _ in $(seq 1 240); do
+  for _ in $(seq 1 1200); do
     sleep 0.5
     pending="$("${ADB[@]}" shell "ls -A '$DOWNLOADS' | grep 'pull-$id.bin'" 2>/dev/null | head -1 | tr -d '\r')"
     [[ -n "$pending" ]] && got="$("${ADB[@]}" shell "stat -c %s '$DOWNLOADS/$pending'" 2>/dev/null | tr -d '\r')"
@@ -453,7 +458,7 @@ scenario_fileresume() {
   wait_for_lan_up 90 || { bad "the LAN link did not come back after the restart"; keep_log; return; }
   hold_file_session || { bad "the second session did not open (no HOLDING)"; keep_log; return; }
   pull "$size" "$id"
-  v="$(wait_pushed 300)"; echo "   second try: ${v:-no verdict}"
+  v="$(wait_pushed "$(deliver_timeout "$size")")"; echo "   second try: ${v:-no verdict}"
   keep_log
   if [[ "$v" == "quic-file-pull: PUSHED ok have="* ]]; then ok "the Mac heard ok"; else bad "'${v:-no verdict}'"; return; fi
   have="$(echo "$v" | sed -n 's/.*have=\([0-9]*\) .*/\1/p')"
@@ -546,7 +551,7 @@ scenario_macfilebig() {
   "${ADB[@]}" logcat -c
   push "$size" "$id"
   local waited=0
-  while [[ -z "$(sent_line)" && $waited -lt 900 ]]; do sleep 2; waited=$((waited + 2)); done
+  while [[ -z "$(sent_line)" && $waited -lt $(deliver_timeout "$size") ]]; do sleep 2; waited=$((waited + 2)); done
   v="$(sent_line)"; echo "   verdict: ${v:-none}"
   keep_log
   [[ "$v" == "quic-file-push: SENT ok have=0 "* ]] || { bad "$mb MB: '${v:-no verdict}'"; return; }
@@ -580,7 +585,7 @@ scenario_macfileresume() {
   "${ADB[@]}" logcat -c
   push "$size" "$id"
   # wait until at least 200 MB are in the Mac's inbox, then kill the Mac app the hard way
-  for _ in $(seq 1 240); do
+  for _ in $(seq 1 1200); do
     sleep 0.5
     got="$(mac_size "$MAC_INBOX/$id.qpart")"
     [[ "${got:-0}" -ge 200000000 ]] && break
@@ -603,7 +608,7 @@ scenario_macfileresume() {
   hold_file_session || { bad "the second session did not open (no HOLDING)"; keep_log; return; }
   "${ADB[@]}" logcat -c
   push "$size" "$id"
-  v="$(wait_sent 300)"; echo "   second try: ${v:-no verdict}"
+  v="$(wait_sent "$(deliver_timeout "$size")")"; echo "   second try: ${v:-no verdict}"
   keep_log
   if [[ "$v" == "quic-file-push: SENT ok have="* ]]; then ok "the phone heard ok"; else bad "'${v:-no verdict}'"; return; fi
   have="$(echo "$v" | sed -n 's/.*have=\([0-9]*\) .*/\1/p')"
@@ -616,12 +621,13 @@ scenario_macfileresume() {
 # ---- stage 2.5: the REAL senders (no held session: the sender asks for its own) ----
 
 mac_app() { local pid; pid="$(mac_debug_pid)"; ps -o command= -p "$pid" 2>/dev/null | sed -n 's|^\(.*/LinkToMac\.app\)/Contents/MacOS/LinkToMac.*|\1|p'; }
+deliver_timeout() { echo $(($1 / 1500000 + 300)); }   # bytes -> seconds: a busy Wi-Fi was seen at 2-4 MB/s
 MAC_LOG_LINES() { wc -l <"$MAC_LOG" | tr -d ' '; }
 # A pattern file of `size` bytes, staged in the app's cache/outbox with a FIXED modification time (the transfer id includes it, so staging
 # the same name again is the same transfer: what a resume needs).
 stage_phone_file() { # name, size
   local name="$1" size="$2" local_file
-  local_file="$(mktemp -t ltm-send)"
+  local_file="$(mktemp "${STAGE_DIR:-${TMPDIR:-/tmp}}/ltm-send.XXXXXX")"   # STAGE_DIR: another disk when the Mac's own one is short of space
   python3 - "$size" "$local_file" <<'PY'
 import sys
 size, path = int(sys.argv[1]), sys.argv[2]
@@ -686,6 +692,35 @@ kill_phone_app() {
   fi
 }
 
+# --- stage 2.11: memory while a big file goes, the Files history row ---
+MEMLOG=""; MEMPID=""
+watch_memory() { # every 5 s: what the Mac app and the phone app hold (resident memory, KB)
+  local mac phone; mac="$(mac_debug_pid)"; phone="$("${ADB[@]}" shell pidof "$PKG" | tr -d '\r')"; MEMLOG="$(mktemp)"
+  ( while sleep 5; do echo "$(ps -o rss= -p "$mac" | tr -d ' ') $("${ADB[@]}" shell "run-as $PKG cat /proc/$phone/status" 2>/dev/null | awk '/VmRSS/{print $2}')"; done >"$MEMLOG" ) &
+  MEMPID=$!
+}
+judge_memory() { # constant = the last third is not more than 64 MB above the first third (medians), and no sample is 256 MB above it
+  kill "$MEMPID" 2>/dev/null; wait "$MEMPID" 2>/dev/null
+  python3 - "$MEMLOG" <<'PY' && ok "memory stayed flat on both sides" || bad "memory grew during the transfer"
+import statistics as st, sys
+rows = [l.split() for l in open(sys.argv[1])]; rows = [(int(a) / 1024, int(b) / 1024) for a, b in (r for r in rows if len(r) == 2)]
+if len(rows) < 9: print(f"   only {len(rows)} memory samples: too few to judge"); sys.exit(1)
+good = True; k = len(rows) // 3
+for side, v in (("Mac", [r[0] for r in rows]), ("phone", [r[1] for r in rows])):
+    first, last = st.median(v[:k]), st.median(v[-k:])
+    print(f"   {side}: {first:.0f} MB in the first third, {last:.0f} MB in the last, at most {max(v):.0f} MB ({len(v)} samples)")
+    good &= last - first <= 64 and max(v) - first <= 256
+sys.exit(0 if good else 1)
+PY
+}
+check_history() { # name, size, out|in: the phone's Files history has one finished row for it
+  local row
+  row="$("${ADB[@]}" shell "run-as $PKG cat files/file-history.json" 2>/dev/null | python3 -c 'import json,sys
+d=json.load(sys.stdin); d=d if isinstance(d,list) else d.get("items",[]); r=[e for e in d if e["name"]==sys.argv[1]]
+print(len(r), *([r[0]["status"], r[0]["size"]] if r else []))' "$1")"
+  [[ "$row" == "1 done $2" ]] && ok "the phone's Files history has one finished row with the right size ($3)" || bad "the phone's Files history says '${row:-nothing}' ($3)"
+}
+
 scenario_send2mac() {
   need_debug_mac
   local mb="${SEND_MB:-200}" size name v; size=$((mb * 1000 * 1000)); name="ltm-send-${RUN}.bin"
@@ -694,11 +729,14 @@ scenario_send2mac() {
   stage_phone_file "$name" "$size" || return
   "${ADB[@]}" logcat -c
   phone_send_staged "$name"
-  v="$(wait_send_line 600)"; echo "   verdict: ${v:-none}"
+  [[ -n "${MEM:-}" ]] && watch_memory
+  v="$(wait_send_line "$(deliver_timeout "$size")")"; echo "   verdict: ${v:-none}"
+  [[ -n "${MEM:-}" ]] && judge_memory
   keep_log
   phone_log | grep -q 'files: transport choice quic' && ok "the file took the QUIC path" || bad "the phone did not choose QUIC for it"
   if [[ "$v" == "quic file send: delivered have=0" ]]; then ok "the Mac said the file is in its final place"; else bad "verdict '${v:-none}'"; fi
   check_mac_named "$name" "$size" "$mb MB"
+  check_history "$name" "$size" out
   rm -f "$(mac_save)/$name"
   "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
 }
@@ -711,11 +749,14 @@ scenario_send2phone() {
   "${ADB[@]}" logcat -c
   from=$(( $(MAC_LOG_LINES) + 1 ))
   mac_send_test "$name" "$size"
-  v="$(wait_mac_done "$from" 900)"; echo "   Mac: ${v:-no verdict}"
+  [[ -n "${MEM:-}" ]] && watch_memory
+  v="$(wait_mac_done "$from" "$(deliver_timeout "$size")")"; echo "   Mac: ${v:-no verdict}"
+  [[ -n "${MEM:-}" ]] && judge_memory
   keep_log
   if [[ "$v" == "[QuicSendTest] done: 1 sent, 0 failed, 0 not sent" ]]; then ok "the Mac's own sender reports the file sent"; else bad "the Mac said '${v:-nothing}'"; fi
   phone_log | grep -q 'quic file: accepted' && ok "the phone's QUIC receiver took it (not the WebSocket path)" || bad "no 'quic file: accepted' in the phone log"
   check_phone_named "$name" "$size" "$mb MB"
+  check_history "$name" "$size" in
   "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name'" >/dev/null 2>&1
 }
 
@@ -892,6 +933,9 @@ scenario_crossback2phone() {
   "${ADB[@]}" logcat -c
   wifi enable; mobile_data enable
   wait_for_lan_up 90 || { bad "the LAN link did not come back"; return; }
+  # The relay needs up to 100 s to notice a phone that vanished without a goodbye, and until then the Mac prefers it over the LAN: a send in
+  # that window goes nowhere. CROSSBACK_SETTLE=110 waits it out; without it the scenario shows that window.
+  [[ "${CROSSBACK_SETTLE:-0}" -gt 0 ]] && sleep "$CROSSBACK_SETTLE"
   from=$(( $(MAC_LOG_LINES) + 1 ))
   mac_send_test "$name" "$size"
   v="$(wait_mac_done "$from" 600)"; echo "   Mac, second try: ${v:-no verdict}"
@@ -950,7 +994,6 @@ check_steady() { # "command args" printing the partial's size: with the relay up
   local a b; relay_settle; a="$($1)"; sleep 10; b="$($1)"
   if [[ -n "$a" && "$a" == "$b" ]]; then ok "nothing arrives while it waits ($((a / 1000000)) MB kept)"; else bad "the partial changed while waiting: ${a:-none} -> ${b:-none}"; fi
 }
-deliver_timeout() { echo $(($1 / 1500000 + 300)); }   # bytes -> seconds: a busy Wi-Fi was seen at 2-4 MB/s
 first_qpart_size() { local q; q="$(ls "$MAC_INBOX"/*.qpart 2>/dev/null | head -1)"; [[ -n "$q" ]] && mac_size "$q"; }
 
 scenario_wait2mac() {
@@ -1009,7 +1052,7 @@ scenario_wait2phone() {
 
 # --- stage 2.9: cancelling from either side, and folders ---
 mac_url() { open -g -a "$(mac_app)" "linktomac://$1"; }
-mac_state() { # "incoming=<percent or -1> cancellable=<0|1> partials=<n>", asked through a debug URL
+mac_state() { # "incoming=<percent or -1> cancellable=<0|1> notes=<n> battery=<percent or -1> partials=<n>", asked through a debug URL
   local from; from=$(( $(MAC_LOG_LINES) + 1 )); mac_url transfer-state
   for _ in $(seq 1 20); do
     sleep 0.25
@@ -1149,6 +1192,62 @@ scenario_oldmac() {
   [[ "$(mac_locked)" == "unlocked" ]] && ok "the old Mac ignored the request and did not lock" || bad "the Mac LOCKED"
 }
 
+# --- stage 2.11: the relay keeps its rules, and the other features still work ---
+scenario_relaylimit() {
+  need_debug_mac
+  local small=$((20 * 1000 * 1000)) big=$((1100 * 1000 * 1000)) a="ltm-rl-${RUN}a.bin" b="ltm-rl-${RUN}b.bin" c="ltm-rl-${RUN}c.bin" d="ltm-rl-${RUN}d.bin" from v
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  stage_phone_file "$a" "$small" || return
+  stage_phone_file "$b" "$big" || return
+  wifi disable; relay_settle; lan_is_up && { bad "the phone still says it is on the LAN"; return; }
+  "${ADB[@]}" logcat -c
+  phone_send_staged "$a"
+  wait_mac_complete "$a" "$small" 120; phone_log | grep -q 'files: transport choice ws' && ok "relay, phone -> Mac: 20 MB took the WebSocket path" || bad "20 MB did not take the WebSocket path"
+  check_mac_named "$a" "$small" "20 MB over the relay"
+  from=$(( $(MAC_LOG_LINES) + 1 )); mac_send_test "$c" "$small"; v="$(wait_mac_done "$from" 120)"
+  [[ "$v" == *"done: 1 sent, 0 failed, 0 not sent" ]] && ok "relay, Mac -> phone: 20 MB sent" || bad "the Mac said '${v:-nothing}'"
+  phone_log | grep -q 'quic file: accepted' && bad "a QUIC file arrived although the phone is on the relay" || ok "and nothing came over QUIC"
+  check_phone_named "$c" "$small" "20 MB over the relay"
+  phone_send_staged "$b"
+  wait_log 'files: a file is waiting for the LAN' 60 && ok "relay, phone -> Mac: 1100 MB waits from the start" || bad "the phone never said the big file is waiting"
+  from=$(( $(MAC_LOG_LINES) + 1 )); mac_send_test "$d" "$big"
+  v=""; for _ in $(seq 1 120); do v="$(tail -n +"$from" "$MAC_LOG" | grep -o '\[QuicSendTest\] waiting: .*' | tail -1)"; [[ -n "$v" ]] && break; sleep 0.5; done
+  [[ "$v" == *"waiting: 1" ]] && ok "relay, Mac -> phone: 1100 MB waits from the start" || bad "the Mac said '${v:-nothing}' instead of waiting"
+  sleep 5
+  [[ "$(qparts)" == "0" && -z "$(mac_ws_partial_size)" && -z "$(phone_pending_size "$d")" ]] && ok "no byte of either big file went over the relay" || bad "part of a big file arrived over the relay"
+  keep_log; "${ADB[@]}" logcat -c
+  from=$(( $(MAC_LOG_LINES) + 1 )); wifi enable
+  wait_mac_complete "$b" "$big" "$(deliver_timeout $((2 * big)))"; v="$(wait_mac_done "$from" "$(deliver_timeout "$big")")"; keep_log
+  [[ "$v" == *"done: 1 sent, 0 failed, 0 not sent" ]] && ok "back on the LAN: the Mac's file went by itself" || bad "the Mac said '${v:-nothing}'"
+  sleep 3; check_mac_named "$b" "$big" "1100 MB after the wait"
+  check_phone_named "$d" "$big" "1100 MB after the wait"
+  rm -f "$(mac_save)/$a" "$(mac_save)/$b"
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS/$c' '$DOWNLOADS/$d'; run-as $PKG rm -f cache/outbox/$a cache/outbox/$b" >/dev/null 2>&1
+}
+
+# Clipboard text both ways, a clipboard image, a mirrored notification and the phone's battery. OVERWRITES both clipboards: the Mac's is put back
+# by the caller if it matters (this only knows text).
+scenario_regress() {
+  need_debug_mac
+  local t="ltm-regress-${RUN}" st before after png
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" logcat -c
+  printf '%s' "$t-down" | pbcopy
+  wait_log "clip -> clipboard .*(${#t}\|$((${#t} + 5)))" 15 && ok "clipboard text: Mac -> phone" || bad "the Mac's text never reached the phone's clipboard"
+  "${ADB[@]}" shell am start -a android.intent.action.PROCESS_TEXT -t text/plain -n "$PKG/expo.modules.selfadb.ProcessTextActivity" --es android.intent.extra.PROCESS_TEXT "$t-up" >/dev/null 2>&1
+  for _ in $(seq 1 20); do [[ "$(pbpaste)" == "$t-up" ]] && break; sleep 0.5; done
+  [[ "$(pbpaste)" == "$t-up" ]] && ok "clipboard text: phone -> Mac" || bad "the phone's text never reached the Mac's clipboard"
+  png="$(cd "$(dirname "$0")/.." && pwd)/assets/images/icon.png"; [[ -f "$png" ]] || png="$(find "$(dirname "$0")/../assets" -name '*.png' -size +2k | head -1)"
+  osascript -e "set the clipboard to (read (POSIX file \"$png\") as «class PNGf»)" >/dev/null
+  wait_log 'file -> clipboard image' 20 && ok "clipboard image: Mac -> phone" || bad "the Mac's image never reached the phone"
+  before="$(mac_state | grep -o 'notes=[0-9]*' | cut -d= -f2)"
+  "${ADB[@]}" shell "cmd notification post -t 'Link test' ltm-$RUN 'mirrored'" >/dev/null 2>&1; sleep 4
+  st="$(mac_state)"; after="$(echo "$st" | grep -o 'notes=[0-9]*' | cut -d= -f2)"
+  [[ "${after:-0}" -gt "${before:-0}" ]] && ok "a phone notification is mirrored to the Mac" || bad "notes on the Mac: ${before:-?} -> ${after:-?}"
+  [[ "$(echo "$st" | grep -o 'battery=-*[0-9]*' | cut -d= -f2)" -ge 0 ]] && ok "the Mac knows the phone's battery" || bad "no battery on the Mac ($st)"
+  keep_log
+}
+
 case "$SCENARIO" in
   basic) scenario_basic ;;
   link) scenario_link ;;
@@ -1180,6 +1279,8 @@ case "$SCENARIO" in
   reject2phone) scenario_reject2phone ;;
   folder2mac) scenario_folder2mac ;;
   folder2phone) scenario_folder2phone ;;
+  relaylimit) scenario_relaylimit ;;
+  regress) scenario_regress ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;
   *) echo "unknown scenario '$SCENARIO'"; exit 2 ;;
