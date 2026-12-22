@@ -105,17 +105,55 @@ import Testing
 
     // MARK: which link is in use (stage 2.7)
 
-    @Test func aPhoneOnTheRelayHasLeftTheLanWhateverTheLanSocketStillSays() {
-        #expect(FileTransportChoice.link(lanConnected: true, relayOnline: false) == .lan, "only the LAN: the LAN")
-        #expect(FileTransportChoice.link(lanConnected: true, relayOnline: true) == .relay, "both look up: the phone keeps one link, so the LAN socket is stale")
-        #expect(FileTransportChoice.link(lanConnected: false, relayOnline: true) == .relay)
-        #expect(FileTransportChoice.link(lanConnected: false, relayOnline: false) == .relay, "neither: nothing to route on, the relay is the default")
+    @Test func withOneLinkUpThatLinkIsUsed() {
+        var links = PhoneLinks()
+        #expect(links.active == .relay, "neither: nothing to route on, the relay is the default")
+        links.lanReported(true)
+        #expect(links.active == .lan)
+        links.lanReported(false)
+        links.relayReported(online: true)
+        #expect(links.active == .relay)
     }
 
-    @Test func aStaleLanSocketNoLongerMakesAFileGoQuic() {
-        let stale = FileTransportChoice.link(lanConnected: true, relayOnline: true)
-        #expect(FileTransportChoice.choose(link: stale, peerCaps: ["q1"], size: 10_000_000, isClipboardImage: false) == .ws)
-        #expect(FileTransportChoice.choose(link: stale, peerCaps: ["q1"], size: Int64(FileFrame.maxTransferBytes) + 1, isClipboardImage: false) == .waitForLan)
+    @Test func aPhoneThatMovedToTheRelayHasLeftTheLanWhateverTheLanSocketStillSays() {
+        var links = PhoneLinks()
+        links.lanReported(true)
+        links.relayReported(online: true)   // the Wi-Fi vanished; the LAN socket has not timed out yet
+        #expect(links.lanConnected && links.active == .relay)
+        #expect(FileTransportChoice.choose(link: links.active, peerCaps: ["q1"], size: 10_000_000, isClipboardImage: false) == .ws)
+        #expect(FileTransportChoice.choose(link: links.active, peerCaps: ["q1"], size: Int64(FileFrame.maxTransferBytes) + 1, isClipboardImage: false) == .waitForLan)
+    }
+
+    @Test func aPhoneThatCameBackToTheLanIsNotSentToAStaleRelay() {
+        var links = PhoneLinks()
+        links.relayReported(online: true)
+        links.lanReported(true)   // mobile data vanished without a goodbye: the relay still says online for up to 100 s
+        #expect(links.relayOnline && links.active == .lan)
+        #expect(FileTransportChoice.choose(link: links.active, peerCaps: ["q1"], size: 10_000_000, isClipboardImage: false) == .quic)
+        links.relayReported(online: false)   // the relay noticed at last
+        #expect(links.active == .lan)
+    }
+
+    @Test func everyJoinIsFreshNewsAlsoOnALinkThatAlreadyLookedUp() {
+        var links = PhoneLinks()
+        links.relayReported(online: true)
+        links.lanReported(true)
+        links.relayReported(online: true)   // back on the relay, replacing its own stale socket there; the LAN socket is the stale one now
+        #expect(links.active == .relay)
+        links.lanReported(true)             // re-authenticated on the LAN, replacing its stale socket there
+        #expect(links.active == .lan)
+    }
+
+    @Test func losingALinkIsNoReasonToPreferTheOther() {
+        var links = PhoneLinks()
+        links.lanReported(true)
+        links.relayReported(online: true)
+        links.lanReported(false)
+        #expect(links.active == .relay)
+        links.relayReported(online: false)
+        links.lanReported(true)
+        links.relayReported(online: false)
+        #expect(links.active == .lan)
     }
 
     @Test func theLogWordsAreFixedSentencesWithNothingAboutTheFile() {

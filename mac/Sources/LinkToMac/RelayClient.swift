@@ -21,13 +21,16 @@ final class RelayClient {
     }
 
     private(set) var status: Status = .disconnected
-    private(set) var peerOnline = false
+    /// Both links to the phone as last reported, and which one it is really on (`PhoneLinks`).
+    private var phoneLinks = PhoneLinks()
+    /// Whether the relay shows the phone online. Can be stale for up to 100 s after the phone vanished; `lanIsActive` decides where to send.
+    var peerOnline: Bool { phoneLinks.relayOnline }
     private(set) var lastError: String?
 
     /// Whether a phone is connected over the **LAN-direct** server (set by the app from
     /// `LanServer.onPeerChange`). Independent of `peerOnline` (the relay peer); the menu reflects
     /// whichever transport is live, and this is a real connection even when the relay is unset.
-    var lanPeerConnected = false
+    var lanPeerConnected: Bool { phoneLinks.lanConnected }
 
     /// What the phone told us it can do (`stat.caps`, stage 1.4). Empty until a stat carrying `caps` arrives, so an old phone is "not
     /// supported", and emptied once the phone has left BOTH links (`peerLinksChanged`).
@@ -373,7 +376,7 @@ final class RelayClient {
         reconnectTask = nil
         teardown()
         status = .disconnected
-        peerOnline = false
+        phoneLinks.relayReported(online: false)
         peerLinksChanged()
         lastError = nil
     }
@@ -1091,7 +1094,7 @@ final class RelayClient {
     /// capabilities are forgotten once the phone has left both links.
     func lanPeerChanged(_ connected: Bool) {
         let wasConnected = lanPeerConnected
-        lanPeerConnected = connected
+        phoneLinks.lanReported(connected)
         peerLinksChanged()
         if wasConnected && !connected { onLanPeerLost?() }
     }
@@ -1490,14 +1493,14 @@ final class RelayClient {
         case let .joined(peers):
             status = .joined
             reconnectAttempt = 0
-            peerOnline = peers.contains(Config.peerDevice)
+            phoneLinks.relayReported(online: peers.contains(Config.peerDevice))
             peerLinksChanged()
             log("joined; peers=\(peers)")
             if peerOnline { pushStatNow() } // give the phone a fresh value without waiting for the poll
         case let .peer(state, device):
             if device == Config.peerDevice {
                 let cameOnline = (state == "online") && !peerOnline
-                peerOnline = (state == "online")
+                phoneLinks.relayReported(online: state == "online")
                 peerLinksChanged()
                 if cameOnline { pushStatNow() }
             }
@@ -1700,9 +1703,9 @@ extension RelayClient {
     /// Drives the menu-bar icon's brightness (full when linked, dimmed when not).
     var isLinked: Bool { peerOnline || lanPeerConnected }
 
-    /// The LAN-direct link counts as the one in use only while the phone is not also online on the relay (stage 2.7): see
-    /// `FileTransportChoice.link`. Files and QUIC sessions are routed by this, not by the bare `lanPeerConnected`, which can be stale.
-    var lanIsActive: Bool { FileTransportChoice.link(lanConnected: lanPeerConnected, relayOnline: peerOnline) == .lan }
+    /// The phone is really on the LAN-direct link: it is the only one up, or the one it joined last (`PhoneLinks`, stages 2.7 and 2.11). Files
+    /// and QUIC sessions are routed by this, not by the bare `lanPeerConnected`, which can be stale.
+    var lanIsActive: Bool { phoneLinks.active == .lan }
 
     /// JSON payload encoded into the pairing QR shown to the phone.
     var pairingQRPayload: String { PairingStore.qrPayload(pairing) }

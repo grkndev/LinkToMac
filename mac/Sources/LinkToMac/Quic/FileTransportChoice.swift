@@ -24,14 +24,6 @@ enum FileTransportChoice: Equatable, Sendable {
         case relay
     }
 
-    /// The link a file travels on right now, from what the Mac can see (stage 2.7). The phone keeps exactly ONE link joined (`ConnectionManager`:
-    /// a joined LAN link stops the relay), so a phone that is online on the RELAY has left the LAN, however long the Mac's LAN socket takes to
-    /// notice (a Wi-Fi that went away never says goodbye: it is found out by a timeout, and until then the socket still looks connected).
-    /// While both look up, the relay is the one that works: a briefly overlapping phone still hears it, a vanished one only hears that.
-    static func link(lanConnected: Bool, relayOnline: Bool) -> Link {
-        (lanConnected && !relayOnline) ? .lan : .relay
-    }
-
     /// `size` nil (or negative) = not known. The limit is the WebSocket path's own constant, so there is no second "1 GiB" to drift.
     static func choose(link: Link, peerCaps: Set<String>, size: Int64?, isClipboardImage: Bool) -> FileTransportChoice {
         if isClipboardImage { return .ws }
@@ -56,5 +48,33 @@ enum FileTransportChoice: Equatable, Sendable {
         case .waitForLan: return "wait-for-lan"
         case .tooLarge: return "too-large"
         }
+    }
+}
+
+/// What the Mac knows about the phone's two links, and which one it really uses (stages 2.7 and 2.11). The phone keeps exactly ONE link joined
+/// (`ConnectionManager`: a joined LAN link stops the relay), but either can look up after it is gone: a phone that vanishes says no goodbye, the
+/// LAN socket is found dead by a timeout and the relay needs 50-100 s to notice. So while both look up, **the newest news wins**: whichever
+/// link the phone joined last is the one it is on. The relay reports the phone on every join, also when it replaces its own stale socket.
+struct PhoneLinks: Equatable, Sendable {
+    private(set) var lanConnected = false
+    private(set) var relayOnline = false
+    private var newest: FileTransportChoice.Link = .relay
+
+    /// `true` on EVERY authentication (a phone that re-authenticates is fresh news), `false` when the LAN peer is gone.
+    mutating func lanReported(_ connected: Bool) {
+        lanConnected = connected
+        if connected { newest = .lan }
+    }
+
+    /// `true` for every `peer online` and for a `joined` that lists the phone, `false` when it is not there (or the Mac left the relay).
+    mutating func relayReported(online: Bool) {
+        relayOnline = online
+        if online { newest = .relay }
+    }
+
+    /// The link to send on. With neither up there is nothing to route on and the relay is the default.
+    var active: FileTransportChoice.Link {
+        guard lanConnected else { return .relay }
+        return relayOnline ? newest : .lan
     }
 }

@@ -933,9 +933,8 @@ scenario_crossback2phone() {
   "${ADB[@]}" logcat -c
   wifi enable; mobile_data enable
   wait_for_lan_up 90 || { bad "the LAN link did not come back"; return; }
-  # The relay needs up to 100 s to notice a phone that vanished without a goodbye, and until then the Mac prefers it over the LAN: a send in
-  # that window goes nowhere. CROSSBACK_SETTLE=110 waits it out; without it the scenario shows that window.
-  [[ "${CROSSBACK_SETTLE:-0}" -gt 0 ]] && sleep "$CROSSBACK_SETTLE"
+  # On purpose no wait here: the relay needs up to 100 s to notice a phone that vanished without a goodbye, and the Mac must use the LAN the
+  # phone just joined, not that stale relay entry (`PhoneLinks`, stage 2.11).
   from=$(( $(MAC_LOG_LINES) + 1 ))
   mac_send_test "$name" "$size"
   v="$(wait_mac_done "$from" 600)"; echo "   Mac, second try: ${v:-no verdict}"
