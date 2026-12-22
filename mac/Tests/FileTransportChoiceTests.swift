@@ -124,4 +124,24 @@ import Testing
         #expect(FileTransportChoice.waitForLan.logWord == "wait-for-lan")
         #expect(FileTransportChoice.tooLarge.logWord == "too-large")
     }
+
+    /// Between the LAN link dropping and the relay taking over the phone's capabilities are unknown (stage 2.8).
+    @Test func inTheGapBetweenTheLinksABigFileWaitsAndASmallOneDoesNot() {
+        let limit = Int64(FileFrame.maxTransferBytes)
+        var caps = PeerCaps()
+        func rule(_ size: Int64) -> FileTransportChoice {
+            FileTransportChoice.choose(link: .relay, peerCaps: caps.caps, size: size, isClipboardImage: false).orWait(peerSpokeQuic: caps.lastSpokeQuic)
+        }
+        #expect(rule(limit + 1) == .tooLarge, "a phone that never spoke QUIC")
+        caps.applyStat(["caps": ["q1"]])
+        caps.linksChanged(relayOnline: false, lanConnected: false)
+        #expect(caps.caps.isEmpty)
+        #expect(rule(limit + 1) == .waitForLan)
+        #expect(rule(limit) == .ws)
+        #expect(!caps.quicAvailable(onLan: true), "the LAN link alone, before the phone's caps, resumes nothing")
+        caps.applyStat(["caps": ["q1"]])
+        #expect(caps.quicAvailable(onLan: true))
+        caps.applyStat(["caps": [String]()])
+        #expect(rule(limit + 1) == .tooLarge, "it said it cannot any more")
+    }
 }

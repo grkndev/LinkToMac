@@ -42,6 +42,12 @@ enum FileTransportChoice: Equatable, Sendable {
         return (link == .relay && peerQuic) ? .waitForLan : .tooLarge
     }
 
+    /// `.tooLarge` is only right for a phone that cannot do QUIC. While the links change over its capabilities are briefly unknown; when it spoke
+    /// `q1` before (`PeerCaps.lastSpokeQuic`) the file waits for the LAN instead (stage 2.8). Every other verdict is left alone.
+    func orWait(peerSpokeQuic: Bool) -> FileTransportChoice {
+        self == .tooLarge && peerSpokeQuic ? .waitForLan : self
+    }
+
     /// A fixed word for the log (nothing about the file or the peer).
     var logWord: String {
         switch self {

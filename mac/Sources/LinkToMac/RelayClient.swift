@@ -233,6 +233,9 @@ final class RelayClient {
     /// the sender's name-only result into history rows that can be retried.
     @ObservationIgnored private var batchItems: [OutgoingItem] = []
 
+    /// The files behind the `.waitingForLan` rows, by row id (stage 2.8). In memory, like the history they belong to.
+    @ObservationIgnored private var waitingItems: [UUID: OutgoingItem] = [:]
+
     /// Reasons files were left out of the batch (empty, too large, unreadable), held until the
     /// batch ends so they land in its single summary notification instead of one banner each.
     @ObservationIgnored private var batchProblems: [String] = []
@@ -768,7 +771,8 @@ final class RelayClient {
     /// Add a row to the Files history (newest first, capped).
     private func record(_ row: FileTransferRecord) {
         fileHistory.insert(row, at: 0)
-        if fileHistory.count > Self.fileHistoryCap { fileHistory.removeLast(fileHistory.count - Self.fileHistoryCap) }
+        // The oldest goes first, but never a row whose file is still going to be sent.
+        while fileHistory.count > Self.fileHistoryCap, let at = fileHistory.lastIndex(where: { $0.status != .waitingForLan }) { fileHistory.remove(at: at) }
     }
 
     /// Retry a failed row: send its sources again (same transfer ids, so the phone resumes a
@@ -779,7 +783,30 @@ final class RelayClient {
         sendFilesToPhone(row.resumeSources)
     }
 
-    func clearFileHistory() { fileHistory.removeAll() }
+    /// Empties the history, except for the files that wait for the LAN: a send that is still going to happen must stay visible.
+    func clearFileHistory() { fileHistory.removeAll { $0.status != .waitingForLan } }
+
+    /// The user gave up on a file that waits for the LAN.
+    func cancelWaiting(_ row: FileTransferRecord) {
+        guard let item = waitingItems.removeValue(forKey: row.id), let at = fileHistory.firstIndex(where: { $0.id == row.id }) else { return }
+        fileHistory[at].status = .failed("Cancelled")
+        // A retry sends the bare file, which would lose the folder it came from: offered only for a loose one.
+        if item.dir == nil { fileHistory[at].resumeSources = [item.url] }
+    }
+
+    /// Sends what waits for the LAN once QUIC is possible again (stage 2.8): the same files, so the same transfer ids, so each continues where it
+    /// stopped. Called on every link change and `caps`; the items leave `waitingItems` here, on the main actor, so nothing is sent twice.
+    private func resumeWaiting() {
+        guard !waitingItems.isEmpty, lanIsActive, quicAvailable else { return }
+        let rows = fileHistory.filter { waitingItems[$0.id] != nil }.reversed()   // oldest first
+        let items = rows.compactMap { waitingItems.removeValue(forKey: $0.id) }
+        waitingItems.removeAll()
+        fileHistory.removeAll { $0.status == .waitingForLan }
+        guard let first = items.first else { return }
+        log("files -> phone: the LAN is back, continuing \(items.count) waiting file(s)")
+        if outgoingBatch == nil { outgoingBatch = .starting(name: first.name, count: items.count) }
+        startBatch(FileBatchPlanner.Plan(items: items))
+    }
 
     /// Abandon the batch in flight (the drop zone's Cancel).
     func cancelOutgoing() { fileSender.cancel() }
@@ -830,6 +857,7 @@ final class RelayClient {
                     MainActor.assumeIsolated {
                         guard let self else { return .ws }
                         return FileTransportChoice.choose(link: self.lanIsActive ? .lan : .relay, peerCaps: self.peerCaps.caps, size: Int64(size), isClipboardImage: false)
+                            .orWait(peerSpokeQuic: self.peerCaps.lastSpokeQuic)
                     }
                 }
             },
@@ -852,18 +880,31 @@ final class RelayClient {
         let problems = batchProblems
         batchProblems = []
         for row in FileHistoryBuilder.sentRecords(items: batchItems, result: result).reversed() { record(row) }
+        // Only files of this pairing's batch (unpairing empties `batchItems`): one that waited for the old phone must never go to a new one.
+        for item in result.waiting where batchItems.contains(item) {
+            let row = FileHistoryBuilder.waitingRow(for: item)
+            waitingItems[row.id] = item
+            record(row)
+        }
         batchItems = []
-        log("file batch done: \(result.sent.count) sent, \(result.failures.count) failed, \(result.notSent) not sent")
+        log("file batch done: \(result.sent.count) sent, \(result.failures.count) failed, \(result.notSent) not sent, \(result.waiting.count) waiting for the LAN")
         #if DEBUG
         NSLog("[QuicSendTest] done: %d sent, %d failed, %d not sent", result.sent.count, result.failures.count, result.notSent)   // stderr is unbuffered: the device script reads it
+        if !result.waiting.isEmpty { NSLog("[QuicSendTest] waiting: %d", result.waiting.count) }
         #endif
+        defer { resumeWaiting() }   // the LAN may have come back between a file's break and its pause
 
-        let total = result.sent.count + result.failures.count + result.notSent
+        let total = result.sent.count + result.failures.count + result.notSent + result.waiting.count
         let title: String
         var body: String
         if result.cancelled {
             title = "Sending cancelled"
             body = "\(result.sent.count) of \(total) sent"
+        } else if !result.waiting.isEmpty, result.failures.isEmpty, result.notSent == 0 {
+            title = "Waiting for local network"
+            let what = result.waiting.count == 1 ? result.waiting[0].name : "\(result.waiting.count) files"
+            body = "\(what) will continue when your phone is on the same Wi-Fi"
+            if !result.sent.isEmpty { body += " · \(result.sent.count) sent" }
         } else if result.failures.isEmpty && result.notSent == 0 {
             if result.sent.count == 1 {
                 title = "Sent to your phone"
@@ -979,6 +1020,7 @@ final class RelayClient {
     private func applyCaps(_ json: String) {
         guard let raw = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] else { return }
         peerCaps.applyStat(raw)
+        resumeWaiting()   // the phone's `caps` arrive a moment after the LAN link itself
     }
 
     /// The LAN server tells us whether a phone is connected over the LAN-direct link. Set through here (not the bare flag) so the
@@ -993,6 +1035,7 @@ final class RelayClient {
     /// One phone can be on the relay AND on the LAN; its capabilities are forgotten only when it is gone from both.
     private func peerLinksChanged() {
         peerCaps.linksChanged(relayOnline: peerOnline, lanConnected: lanPeerConnected)
+        resumeWaiting()
     }
 
     /// The media fields of a phone `stat`. A stat that carries none (battery, name…) leaves the card
@@ -1234,6 +1277,7 @@ final class RelayClient {
         clipHistory.removeAll()
         fileHistory.removeAll()
         batchItems.removeAll()
+        waitingItems.removeAll()
         notifications.removeAll()
         messages.removeAll()
         pendingReplies.removeAll()

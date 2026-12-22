@@ -424,9 +424,32 @@ private func runRouted(_ sender: FileSender, _ items: [OutgoingItem], _ phone: F
         #expect(phone.frames.isEmpty)
     }
 
-    @Test func waitForLanAndTooLargeAreSentencesNotAttempts() async throws {
+    @Test func aBigFileWithoutALanWaitsAndTheNextFilesGoOn() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let big = OutgoingItem(url: URL(fileURLWithPath: "/nonexistent/big.bin"), name: "big.bin", dir: "Trip", size: FileFrame.maxTransferBytes + 1)
+        let small = try makeFile(10, in: dir)
+        let log = RouteLog()
+        let result = await runRouted(FileSender(config: config()), [big, small], FakePhone(.acks), log: log,
+                                     choose: { $0 > FileFrame.maxTransferBytes ? .waitForLan : .ws }, quic: { _, _, _, _, _ in .delivered })
+        #expect(result.waiting == [big])
+        #expect(result.sent == ["f.bin"])
+        #expect(result.failures.isEmpty)
+        #expect(result.notSent == 0)
+        #expect(log.progress.last?.waitingLabel == "1 waiting for Wi-Fi")
+    }
+
+    @Test func withoutASessionABigFileWaitsWhenTheLinkTurnsOutToBeGone() async throws {
         let big = OutgoingItem(url: URL(fileURLWithPath: "/nonexistent/big.bin"), name: "big.bin", dir: nil, size: FileFrame.maxTransferBytes + 1)
-        for verdict in [FileTransportChoice.waitForLan, .tooLarge] {
+        let asked = LockedCounter()
+        let result = await runRouted(FileSender(config: config()), [big], FakePhone(.acks),
+                                     choose: { _ in asked.next() == 0 ? .quic : .waitForLan }, quic: { _, _, _, _, _ in .unavailable })
+        #expect(result.waiting == [big])
+        #expect(result.failures.isEmpty)
+    }
+
+    @Test func tooLargeIsASentenceNotAnAttempt() async throws {
+        let big = OutgoingItem(url: URL(fileURLWithPath: "/nonexistent/big.bin"), name: "big.bin", dir: nil, size: FileFrame.maxTransferBytes + 1)
+        for verdict in [FileTransportChoice.tooLarge] {
             let log = RouteLog()
             let result = await runRouted(FileSender(config: config()), [big], FakePhone(.acks), log: log, choose: { _ in verdict }, quic: { _, _, _, _, _ in
                 log.add(call: ("x", "x")); return .delivered
@@ -530,13 +553,14 @@ private func runRouted(_ sender: FileSender, _ items: [OutgoingItem], _ phone: F
         #expect(tried.next() == 2, "one attempt and one more, no endless loop")
     }
 
-    @Test func aBigFileThatCannotFollowToTheRelayIsASentenceNotAWebSocketAttempt() async throws {
+    @Test func aBigFileThatCannotFollowToTheRelayWaitsAndNeverTouchesTheWebSocketPath() async throws {
         let big = OutgoingItem(url: URL(fileURLWithPath: "/nonexistent/big.bin"), name: "big.bin", dir: nil, size: FileFrame.maxTransferBytes + 1)
         let phone = FakePhone(.acks)
         let asked = LockedCounter()
         let result = await runRouted(FileSender(config: config()), [big], phone,
                                      choose: { _ in asked.next() == 0 ? .quic : .waitForLan }, quic: { _, _, _, _, _ in .linkLost })
-        #expect(result.failures.first?.reason.contains("away from home") == true)
+        #expect(result.waiting == [big])
+        #expect(result.failures.isEmpty)
         #expect(phone.frames.isEmpty)
     }
 

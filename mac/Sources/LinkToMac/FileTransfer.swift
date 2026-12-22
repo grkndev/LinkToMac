@@ -29,6 +29,11 @@ struct BatchProgress: Equatable {
     var count: Int
     var doneBytes: Int
     var totalBytes: Int
+    /// Files of this batch that paused until the phone is back on the LAN (stage 2.8).
+    var waiting = 0
+
+    /// "1 waiting for Wi-Fi", or nil when nothing waits.
+    var waitingLabel: String? { waiting > 0 ? "\(waiting) waiting for Wi-Fi" : nil }
 
     var currentFraction: Double { currentTotal > 0 ? min(1, Double(currentDone) / Double(currentTotal)) : 0 }
     var currentPercent: Int { Int((currentFraction * 100).rounded()) }
@@ -275,6 +280,8 @@ struct BatchResult: Equatable, Sendable {
     /// Files never attempted because the batch was cancelled or the link died.
     var notSent = 0
     var cancelled = false
+    /// Too big for the relay while the phone is away: they paused and go on when the LAN is back (stage 2.8). Not failures.
+    var waiting: [OutgoingItem] = []
 }
 
 /// Streams local files to the phone in `FileFrame.chunkRawBytes` chunks — the Mac→phone mirror of
@@ -348,6 +355,8 @@ final class FileSender: @unchecked Sendable {
         var transfer: Transfer?
         var totalBytes: Int
         var doneBytes = 0
+        /// Files that paused for the LAN so far (stage 2.8); only counted here, for the progress label.
+        var waiting = 0
         /// When the last relay chunk left, across files: the relay's rate limit is per connection.
         var lastRelayAt = Date.distantPast
         /// The last progress reported for the file in flight (its index and bytes), so a callback
@@ -375,10 +384,12 @@ final class FileSender: @unchecked Sendable {
         }
     }
 
-    private enum ItemOutcome {
+    private enum ItemOutcome: Equatable {
         case sent
         /// `fatal`: the link or the phone is gone, so trying the rest would only repeat the wait.
         case failed(String, fatal: Bool)
+        /// Paused until the phone is back on the LAN (stage 2.8); the next files go on.
+        case waiting
     }
 
     private let config: Config
@@ -513,6 +524,11 @@ final class FileSender: @unchecked Sendable {
             case let .failed(reason, fatal):
                 if !cancelled { result.failures.append(.init(name: item.name, reason: reason)) }
                 if fatal { stopped = true }
+            case .waiting:
+                // A cancel that raced the pause wins: the user asked for nothing more to be sent.
+                if cancelled { break }
+                result.waiting.append(item)
+                lock.lock(); batch.waiting += 1; lock.unlock()
             }
         }
         batch.done(result)
@@ -524,10 +540,14 @@ final class FileSender: @unchecked Sendable {
             switch choose(item.size) {
             case .quic:
                 if let quic = batch.quic {
-                    switch sendOverQuic(item, index: index, batch: batch, quic: quic) {
+                    let tooBigForWS = item.size > FileFrame.maxTransferBytes
+                    let first = sendOverQuic(item, index: index, batch: batch, quic: quic)
+                    switch first {
                     case let .done(outcome): return outcome
-                    case .unavailable: break   // no session could be had: the WebSocket path may still carry it
-                    case .linkLost:
+                    case .unavailable where !tooBigForWS: break   // no session could be had: the WebSocket path can still carry it
+                    case .unavailable, .linkLost:
+                        // (A file only QUIC can carry gets here without a session too, stage 2.8: right after the LAN comes back the link state can
+                        // be stale for a moment, and there is no other path to try.)
                         // Stage 2.7: the stream broke part way. The phone keeps what it got; which path is right NOW decides what happens.
                         switch settleAfterBreak(item, batch: batch, choose: choose) {
                         case .ws: break   // the link is on the relay: this file continues over the WebSocket path, from the phone's `have`
@@ -535,10 +555,13 @@ final class FileSender: @unchecked Sendable {
                             // Still looks like the LAN: one more QUIC attempt (it opens a new session and resumes), then give up.
                             switch sendOverQuic(item, index: index, batch: batch, quic: quic) {
                             case let .done(outcome): return outcome
-                            case .unavailable, .linkLost: return .failed("Lost the connection to your phone", fatal: true)
+                            case .unavailable, .linkLost:
+                                if choose(item.size) == .waitForLan { return .waiting }
+                                if first == .unavailable { return .failed("\(item.name) needs your phone on the same Wi-Fi", fatal: false) }
+                                return .failed("Lost the connection to your phone", fatal: true)
                             }
                         case .waitForLan:
-                            return .failed("\(item.name) is too large to send away from home: join your phone's Wi-Fi", fatal: false)
+                            return .waiting
                         case .tooLarge:
                             return .failed("\(item.name) is too large", fatal: false)
                         case .cancelled:
@@ -548,7 +571,7 @@ final class FileSender: @unchecked Sendable {
                 }
                 if item.size > FileFrame.maxTransferBytes { return .failed("\(item.name) needs your phone on the same Wi-Fi", fatal: false) }
             case .waitForLan:
-                return .failed("\(item.name) is too large to send away from home: join your phone's Wi-Fi", fatal: false)
+                return .waiting
             case .tooLarge:
                 return .failed("\(item.name) is too large", fatal: false)
             case .ws:
@@ -624,7 +647,7 @@ final class FileSender: @unchecked Sendable {
         }
     }
 
-    private enum QuicAttempt {
+    private enum QuicAttempt: Equatable {
         case done(ItemOutcome)
         case unavailable
         case linkLost
@@ -693,7 +716,7 @@ final class FileSender: @unchecked Sendable {
         let progress = BatchProgress(
             currentName: item.name, currentDone: sent, currentTotal: item.size,
             index: index, count: batch.items.count,
-            doneBytes: batch.doneBytes + sent, totalBytes: batch.totalBytes
+            doneBytes: batch.doneBytes + sent, totalBytes: batch.totalBytes, waiting: batch.waiting
         )
         lock.unlock()
         batch.progress(progress)

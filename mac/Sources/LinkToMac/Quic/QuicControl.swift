@@ -400,11 +400,20 @@ enum QuicCaps {
 /// "not supported", and emptied again when the peer goes offline so a stale answer cannot outlive the session it came from.
 struct PeerCaps: Equatable, Sendable {
     private(set) var caps: Set<String>
+    /// Whether the phone spoke `q1` the last time it said anything about it. Unlike `caps` this outlives the phone leaving both links: between
+    /// the LAN link dropping and the relay taking over nothing is known, and a big file must not be called "too large" in that gap (stage 2.8).
+    private(set) var lastSpokeQuic: Bool
 
-    init(caps: Set<String> = []) { self.caps = caps }
+    init(caps: Set<String> = []) {
+        self.caps = caps
+        lastSpokeQuic = caps.contains(QuicCaps.q1)
+    }
 
     mutating func applyStat(_ stat: [String: Any]) {
-        if case let .set(set) = QuicCaps.parse(stat: stat) { caps = set }
+        if case let .set(set) = QuicCaps.parse(stat: stat) {
+            caps = set
+            lastSpokeQuic = set.contains(QuicCaps.q1)
+        }
     }
 
     /// The peer is gone (the only link it had).

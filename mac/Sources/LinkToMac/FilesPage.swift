@@ -49,7 +49,8 @@ struct FilesPage: View {
     private func sendingDetail(_ batch: BatchProgress) -> String {
         let phone = client.phoneName ?? "your phone"
         let files = batch.count > 1 ? "\(batch.index) / \(batch.count) files · " : ""
-        return "\(files)to \(phone) · Downloads"
+        let waiting = batch.waitingLabel.map { " · \($0)" } ?? ""
+        return "\(files)to \(phone) · Downloads\(waiting)"
     }
 
     private func receivingCard(_ file: TransferProgress) -> some View {
@@ -111,7 +112,8 @@ struct FilesPage: View {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         FileRow(row: row, folder: client.fileDrop.folder.lastPathComponent,
                                 position: dashGroupPosition(index, count: rows.count)) {
-                            if row.canResume { client.resumeTransfer(row) }
+                            if row.status == .waitingForLan { client.cancelWaiting(row) }
+                            else if row.canResume { client.resumeTransfer(row) }
                             else if let url = row.location { FileRow.open(url) }
                         }
                     }
@@ -127,10 +129,12 @@ struct FilesPage: View {
         let action: () -> Void
 
         private var failed: Bool { if case .failed = row.status { return true } else { return false } }
-        private var interactive: Bool { row.canResume || row.location != nil }
+        private var waiting: Bool { row.status == .waitingForLan }
+        private var interactive: Bool { waiting || row.canResume || row.location != nil }
 
         private var subtitle: String {
             let when = DashTime.relative(row.date)
+            if waiting { return "Waiting for local network · continues on your phone's Wi-Fi · click to stop" }
             if case let .failed(reason) = row.status {
                 return row.canResume ? "Failed: \(reason) · click to resume" : "Failed: \(reason) · \(when)"
             }
@@ -151,7 +155,9 @@ struct FilesPage: View {
                                  fill: failed ? M3.error.opacity(0.18) : M3.surfaceContainerHigh,
                                  ink: failed ? M3.error : M3.onSurfaceVariant)
                 } trailing: {
-                    if row.canResume {
+                    if waiting {
+                        Image(systemName: "wifi").font(.system(size: 14)).foregroundStyle(M3.outline)
+                    } else if row.canResume {
                         Image(systemName: "arrow.clockwise").font(.system(size: 15, weight: .medium))
                             .foregroundStyle(M3.error)
                     } else if row.location != nil {
