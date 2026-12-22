@@ -397,6 +397,74 @@ import Testing
         for url in urls { #expect(FileManager.default.fileExists(atPath: url.path), "\(url.lastPathComponent) must be left alone") }
     }
 
+    // MARK: what a partial is (stage 2.9)
+
+    private func sidecar(_ r: Rig, _ id: String = "0123abcd") -> URL { r.qpartDir.appendingPathComponent("\(id).json") }
+    private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+    private func discard(_ r: Rig, _ id: String) async -> Bool {
+        await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in r.inbox.discard(id) { c.resume(returning: $0) } }
+    }
+
+    @Test func aStoppedTransferIsListedWithItsNameFolderAndWholeSize() async throws {
+        let r = rig(); defer { r.cleanUp() }
+        let a = try #require(accepted(await offer(r, header(size: 100, name: "tatil.mov", dir: "Film/2024"))))
+        #expect(await write(r, a.ticket, bytes(40)) == .ok)
+        await abandon(r, a.ticket)
+        let found = try #require(await scan(r).partials.first)
+        #expect(found.name == "tatil.mov" && found.dir == "Film/2024" && found.total == 100 && found.size == 40)
+    }
+
+    @Test func theDescriptionGoesWithThePartialHoweverItEnds() async throws {
+        let r = rig(); defer { r.cleanUp() }
+        let done = try #require(accepted(await offer(r, header(size: 10))))
+        #expect(exists(sidecar(r)))
+        _ = await write(r, done.ticket, bytes(10))
+        _ = await finish(r, done.ticket)
+        #expect(!exists(sidecar(r)), "saved")
+        let short = try #require(accepted(await offer(r, header(size: 10))))
+        _ = await write(r, short.ticket, bytes(3))
+        _ = await finish(r, short.ticket)
+        #expect(!exists(sidecar(r)), "short: the partial is deleted")
+        let long = try #require(accepted(await offer(r, header(size: 10))))
+        _ = await write(r, long.ticket, bytes(11))
+        #expect(!exists(sidecar(r)), "overflow: the partial is deleted")
+    }
+
+    @Test func anExpiredPartialTakesItsDescriptionAlongAndAnOrphanIsRemoved() async throws {
+        let r = rig(); defer { r.cleanUp() }
+        let now = Date()
+        _ = try plant(r, "aaaaaaaa.qpart", age: 7, now: now)
+        for name in ["aaaaaaaa.json", "bbbbbbbb.json", "notes.json", "ABCDEFAB.json"] { _ = try plant(r, name, age: 0, now: now) }
+        let result = await scan(r, now: now)
+        #expect(result.removed == 1 && result.partials.isEmpty)
+        #expect(!exists(sidecar(r, "aaaaaaaa")) && !exists(sidecar(r, "bbbbbbbb")))
+        #expect(exists(r.qpartDir.appendingPathComponent("notes.json")) && exists(sidecar(r, "ABCDEFAB")), "not ours: left alone")
+    }
+
+    @Test func aPartialWithoutOrWithABrokenDescriptionIsStillListed() async throws {
+        let r = rig(); defer { r.cleanUp() }
+        let now = Date()
+        _ = try plant(r, "aaaaaaaa.qpart", bytes: 5, age: 1, now: now)
+        _ = try plant(r, "bbbbbbbb.qpart", bytes: 6, age: 2, now: now)
+        try Data("{\"name\":".utf8).write(to: sidecar(r, "bbbbbbbb"))
+        let found = await scan(r, now: now).partials
+        #expect(found.map(\.id) == ["aaaaaaaa", "bbbbbbbb"])
+        #expect(found.allSatisfy { $0.name == nil && $0.total == nil })
+    }
+
+    @Test func discardRemovesAQuietPartialAndNeverARunningOne() async throws {
+        let r = rig(); defer { r.cleanUp() }
+        let a = try #require(accepted(await offer(r, header(size: 10))))
+        _ = await write(r, a.ticket, bytes(4))
+        #expect(await discard(r, "0123abcd") == false, "it is arriving")
+        #expect(exists(r.qpart("0123abcd")) && exists(sidecar(r)))
+        await abandon(r, a.ticket)
+        #expect(await discard(r, "0123abcd"))
+        #expect(!exists(r.qpart("0123abcd")) && !exists(sidecar(r)))
+        #expect(await discard(r, "0123abcd") == false, "gone already")
+        #expect(await discard(r, "../../etc") == false, "an id never becomes a path")
+    }
+
     @Test func aTransferInProgressIsNeitherDeletedNorListed() async throws {
         let r = rig(); defer { r.cleanUp() }
         let a = try #require(accepted(await offer(r, header(size: 10))))

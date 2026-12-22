@@ -38,9 +38,11 @@ final class QuicService {
         // One file can continue on the other path (stage 2.7): the two receivers hand a half-received file to each other.
         client.connectQuicInbox(files)
         // At launch the inbox folder is scanned (stage 2.6): partials older than six hours are deleted, the others stay for a resume.
-        files.scan { result in
+        files.scan { [weak client] result in
             if result.removed > 0 { NSLog("[LinkToMac] quic inbox: expired partial files removed") }   // a fixed sentence: no count, no name
+            Task { @MainActor in client?.refreshPartialsSoon() }   // what is left is listed as "Incomplete" (stage 2.9)
         }
+        client.onCancelIncoming = { [weak self] in self?.server?.cancelReceive() }
         // Files this Mac sends to the phone go through QUIC when the rule says so (stage 2.5): the blocking send runs on the file sender's queue.
         client.quicFileRoute = { [weak self] item, id, mime, progress, isCancelled in
             let endpoint = DispatchQueue.main.sync { MainActor.assumeIsolated { self?.fileEndpoint() } }
@@ -148,6 +150,13 @@ final class QuicService {
         }
         created.onFileFailed = { [weak self] in
             Task { @MainActor in self?.client?.reportReceivedFileFailure() }
+        }
+        // In order: a hop per event, all on the main queue (separate Tasks may overtake each other).
+        created.onFileProgress = { [weak self] progress in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.client?.quicFileProgress(progress) } }
+        }
+        created.onFileEnded = { [weak self] key in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.client?.quicFileEnded(key) } }
         }
         server = created
         return created

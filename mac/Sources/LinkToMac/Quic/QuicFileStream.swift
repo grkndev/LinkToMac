@@ -35,6 +35,8 @@ enum QuicFileStream {
         case badId = "bad-id"
         case tooMany = "too-many"
         case badHeader = "bad-header"
+        /// The person on the receiving side pressed Cancel (stage 2.9): not a failure, and never sent again by itself. The partial file stays.
+        case cancelled
     }
 
     /// A refusal the peer sent: a code we know, or one a newer peer invented (or none at all).

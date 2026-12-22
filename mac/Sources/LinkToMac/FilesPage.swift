@@ -12,6 +12,7 @@ struct FilesPage: View {
                 if let batch = client.outgoingBatch { sendingCard(batch) }
                 if let incoming = client.incomingFile { receivingCard(incoming) }
                 dropHint
+                incomplete
                 history
             }
         }
@@ -32,18 +33,22 @@ struct FilesPage: View {
                     Text(sendingDetail(batch)).font(.system(size: 12)).foregroundStyle(M3.onSurfaceVariant).lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                Button(action: client.cancelOutgoing) {
-                    Text("Cancel").font(.system(size: 13, weight: .medium)).foregroundStyle(M3.onSurface)
-                        .padding(.horizontal, 16).frame(height: 30)
-                        .background(Capsule().fill(M3.surfaceContainerHigh))
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
+                cancelButton(client.cancelOutgoing)
             }
             DSProgressBar(fraction: batch.overallFraction, height: 6)
         }
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(M3.surfaceContainer))
+    }
+
+    private func cancelButton(_ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text("Cancel").font(.system(size: 13, weight: .medium)).foregroundStyle(M3.onSurface)
+                .padding(.horizontal, 16).frame(height: 30)
+                .background(Capsule().fill(M3.surfaceContainerHigh))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private func sendingDetail(_ batch: BatchProgress) -> String {
@@ -63,7 +68,8 @@ struct FilesPage: View {
                     Text("from \(client.phoneName ?? "your phone") · \(file.percent)%")
                         .font(.system(size: 12)).foregroundStyle(M3.onSurfaceVariant)
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 8)
+                if file.cancellable { cancelButton(client.cancelIncoming) }
             }
             DSProgressBar(fraction: file.fraction, height: 6)
         }
@@ -83,6 +89,41 @@ struct FilesPage: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(M3.outlineVariant, style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
         )
+    }
+
+    // MARK: - Incomplete
+
+    /// Files from the phone that stopped part way. Sending the same file again continues it.
+    @ViewBuilder private var incomplete: some View {
+        let rows = client.partialFiles
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Incomplete").font(.system(size: 12, weight: .semibold)).foregroundStyle(M3.onSurfaceVariant)
+                    .padding(.horizontal, 4)
+                VStack(spacing: 3) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, partial in
+                        DSListRow(title: partial.name ?? "Unknown file", subtitle: Self.incompleteDetail(partial),
+                                  subtitleColor: M3.onSurfaceVariant,
+                                  position: dashGroupPosition(index, count: rows.count), interactive: false) {
+                            DSCircleIcon(icon: "arrow.down", fill: M3.surfaceContainerHigh, ink: M3.onSurfaceVariant)
+                        } trailing: {
+                            Button { client.clearPartial(partial) } label: {
+                                Text("Clear").font(.system(size: 12.5, weight: .medium)).foregroundStyle(M3.primary)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func incompleteDetail(_ partial: QuicFileInbox.Partial) -> String {
+        let held = ByteCountFormatter.string(fromByteCount: partial.size, countStyle: .file)
+        let folder = partial.dir.map { "\($0) · " } ?? ""
+        guard let total = partial.total else { return "\(folder)\(held) received" }
+        return "\(folder)\(held) of \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file)) · send it again to continue"
     }
 
     // MARK: - History

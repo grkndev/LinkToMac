@@ -20,6 +20,14 @@ import Security
 
 private let quicLog = Logger(subsystem: "dev.grkn.LinkToMac", category: "quic")
 
+/// A file on its way in over QUIC (stage 2.9). `key` is the same for one accepted transfer from its first report to its end.
+struct QuicFileProgress: Equatable, Sendable {
+    let key: UInt64
+    let name: String
+    let done: Int64
+    let size: Int64
+}
+
 /// Called on the listener's queue.
 protocol QuicListenerDelegate: AnyObject {
     func quicListenerReady(port: Int)
@@ -38,6 +46,10 @@ protocol QuicListenerDelegate: AnyObject {
     func quicFileSaved(_ url: URL)
     /// A received file could not be written (the phone was told `write`). Not called for a transfer that merely broke off.
     func quicFileFailed()
+    /// A file is arriving: once when it is accepted (`done` = what was already there), then at most four times a second, and when all is there.
+    func quicFileProgress(_ progress: QuicFileProgress)
+    /// The transfer reported under this key is over, however it ended. Exactly once per key.
+    func quicFileEnded(_ key: UInt64)
 }
 
 final class QuicListener: @unchecked Sendable {
@@ -94,6 +106,13 @@ final class QuicListener: @unchecked Sendable {
         var fileDecoder = QuicFileStream.HeaderDecoder()
         var fedBytes = 0
         var fileTicket: QuicFileInbox.Ticket?
+        var fileHeader: QuicFileStream.Header?
+        /// Bytes on disk, `have` included, and when that was last reported (stage 2.9). `fileKey` is set while the owner shows this transfer.
+        var fileDone: Int64 = 0
+        var fileReportedNs: UInt64 = 0
+        var fileKey: UInt64?
+        /// The user cancelled while the inbox was still deciding: answered as soon as it has.
+        var fileCancelled = false
         /// The sender closed its side (or the stream failed): no more bytes will come.
         var peerEnded = false
         /// The stream ended with an ERROR (the connection was lost), not with the sender's FIN. A transfer that broke off is not a finished
@@ -550,6 +569,7 @@ final class QuicListener: @unchecked Sendable {
                     // What follows the header in the bytes already read is the start of the body.
                     state.buffer = Data(bytes.suffix(state.fedBytes - consumed))
                     state.filePhase = .offering
+                    state.fileHeader = header
                     state.paused = true
                     files.offer(header) { [weak self] result in
                         self?.queue.async { self?.fileOffered(state, of: peer, result) }
@@ -565,16 +585,18 @@ final class QuicListener: @unchecked Sendable {
                 }
                 if !state.buffer.isEmpty, state.buffer.count >= Self.fileBatch || state.peerEnded {
                     let chunk = state.buffer
+                    let count = Int64(chunk.count)
                     state.buffer = Data()
                     state.paused = true
                     files.write(ticket, chunk) { [weak self] result in
-                        self?.queue.async { self?.fileWritten(state, of: peer, result) }
+                        self?.queue.async { self?.fileWritten(state, of: peer, count, result) }
                     }
                     return .waiting
                 }
                 if state.peerEnded {
                     state.filePhase = .finishing
                     state.paused = true
+                    reportFile(state, force: true)
                     files.finish(ticket) { [weak self] result in
                         self?.queue.async { self?.fileFinished(state, of: peer, result) }
                     }
@@ -604,18 +626,26 @@ final class QuicListener: @unchecked Sendable {
                 return
             }
             state.fileTicket = ticket
+            if state.fileCancelled { return refuseCancelled(state, of: peer) }
             state.filePhase = .body
+            state.fileKey = ticket.serial
+            state.fileDone = have
+            reportFile(state, force: true)
             state.conn.send(content: Data(QuicFileStream.encodeHave(have)), contentContext: .defaultMessage, isComplete: false,
                             completion: .contentProcessed { _ in })
             resumeFile(state, of: peer)
         }
     }
 
-    private func fileWritten(_ state: StreamState, of peer: Peer, _ result: QuicFileInbox.WriteResult) {
+    private func fileWritten(_ state: StreamState, of peer: Peer, _ count: Int64, _ result: QuicFileInbox.WriteResult) {
+        guard state.filePhase == .body else { return }   // cancelled while this block was written: the answer is out already
         state.paused = false
         guard !state.finished else { return }
         switch result {
-        case .ok: resumeFile(state, of: peer)
+        case .ok:
+            state.fileDone += count
+            reportFile(state, force: false)
+            resumeFile(state, of: peer)
         case .overflow: replyFile(state, of: peer, QuicFileStream.encodeResult(ok: false, err: .size))
         case .failed: replyFile(state, of: peer, QuicFileStream.encodeResult(ok: false, err: .write))
         }
@@ -640,6 +670,7 @@ final class QuicListener: @unchecked Sendable {
     private func replyFile(_ state: StreamState, of peer: Peer, _ message: [UInt8]) {
         state.filePhase = .done
         state.paused = true
+        endFileReport(state)
         state.conn.send(content: Data(message), contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { _ in })
         state.conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
         queue.asyncAfter(deadline: .now() + Self.fileCloseDelay) { [weak self] in self?.finish(state, of: peer) }
@@ -650,6 +681,44 @@ final class QuicListener: @unchecked Sendable {
         guard state.role == .file, state.filePhase != .done, let ticket = state.fileTicket else { return }
         state.fileTicket = nil
         files?.abandon(ticket)
+        endFileReport(state)   // after the abandon: whoever looks at the partials now finds this one
+    }
+
+    /// The user does not want what is arriving (stage 2.9): every file still coming in is refused with `cancelled`, its `.qpart` stays for a
+    /// resume. A file whose last byte is here is not stopped: it is being moved into place and the phone hears `ok`.
+    func cancelReceives() {
+        for peer in peers.values {
+            for state in peer.fileStates.values where !state.finished {
+                switch state.filePhase {
+                case .offering: state.fileCancelled = true
+                case .body: refuseCancelled(state, of: peer)
+                case .header, .finishing, .done: break
+                }
+            }
+        }
+    }
+
+    /// The answer goes first and the stream is dropped a moment later (`replyFile`): a stopped stream alone looks like a lost connection to
+    /// the phone, which would send the file again by itself.
+    private func refuseCancelled(_ state: StreamState, of peer: Peer) {
+        abandonFile(state)
+        replyFile(state, of: peer, QuicFileStream.encodeResult(ok: false, err: .cancelled))
+    }
+
+    private static let fileReportEveryNs: UInt64 = 250_000_000
+
+    private func reportFile(_ state: StreamState, force: Bool) {
+        guard let key = state.fileKey, let header = state.fileHeader else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard force || now - state.fileReportedNs >= Self.fileReportEveryNs else { return }
+        state.fileReportedNs = now
+        delegate?.quicFileProgress(QuicFileProgress(key: key, name: header.name, done: state.fileDone, size: header.size))
+    }
+
+    private func endFileReport(_ state: StreamState) {
+        guard let key = state.fileKey else { return }
+        state.fileKey = nil
+        delegate?.quicFileEnded(key)
     }
 
     private func abandonFiles(of peer: Peer) {
@@ -714,6 +783,9 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
     /// Told (on this server's queue) when a file received over QUIC is in its final place, and when one could not be written (stage 2.4).
     var onFileSaved: (@Sendable (URL) -> Void)?
     var onFileFailed: (@Sendable () -> Void)?
+    /// The same for the progress of files coming in, and the end of each one that was reported (stage 2.9).
+    var onFileProgress: (@Sendable (QuicFileProgress) -> Void)?
+    var onFileEnded: (@Sendable (UInt64) -> Void)?
 
     /// `send` delivers a `q.*` action to the phone (it is called on this server's queue).
     init(identity: QuicIdentity,
@@ -824,6 +896,11 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
         }
     }
 
+    /// Stops every file still coming in (stage 2.9); the phone hears `cancelled` and does not send it again by itself.
+    func cancelReceive() {
+        queue.async { [self] in listener.cancelReceives() }
+    }
+
     /// Bytes per second for every file being sent and for the next ones; 0 = unlimited. Faz 6.1's delay controller drives this.
     func setFileRate(_ bytesPerSecond: Double) {
         queue.async { [self] in
@@ -926,6 +1003,10 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
 
     func quicFileFailed() { onFileFailed?() }
 
+    func quicFileProgress(_ progress: QuicFileProgress) { onFileProgress?(progress) }
+
+    func quicFileEnded(_ key: UInt64) { onFileEnded?(key) }
+
     func quicDatagram(_ conn: Int, _ data: Data) {
         session.touch(nowMs: now())
         #if DEBUG
@@ -948,7 +1029,12 @@ private final class NWFileStream: QuicFileStreamIO, @unchecked Sendable {
 
     func receiveMessage(_ done: @escaping @Sendable ([UInt8]?) -> Void) { read(Data(), done) }
 
-    func cancel() { stream.cancel() }
+    /// With an application error set the stream is RESET. A plain `cancel()` ends it with a FIN, which tells the phone "that was the whole file":
+    /// it answered `size` and showed "Couldn't save file" for a send the user had cancelled (stage 2.9, found on a device).
+    func cancel() {
+        (stream.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata)?.streamApplicationErrorCode = 1
+        stream.cancel()
+    }
 
     private func read(_ buffer: Data, _ done: @escaping @Sendable ([UInt8]?) -> Void) {
         stream.receive(minimumIncompleteLength: 1, maximumLength: QuicFileStream.headerMaxBytes + 2) { [weak self] data, _, isComplete, error in

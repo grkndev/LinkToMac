@@ -271,6 +271,19 @@ final class FileInbox {
         return (p.name ?? "File", p.seen.count, p.count)
     }
 
+    /// QUIC partials this inbox is writing right now (a chunk within `quietFor`): they are not "incomplete", they are arriving (stage 2.9).
+    func activeQuicIds(quietFor: TimeInterval = 3) -> Set<String> {
+        let cutoff = Date().addingTimeInterval(-quietFor)
+        return Set(partials.filter { $0.value.backedByQuic && $0.value.touched > cutoff }.keys)
+    }
+
+    /// Closes the QUIC partial of `id` when this inbox was continuing in it and it has gone quiet, so its file can be deleted. False: it is
+    /// being written right now. A WebSocket partial of its own is not touched.
+    func letGoOfQuicPartial(_ id: String) -> Bool {
+        guard partials[id]?.backedByQuic == true else { return true }
+        return release(id) == .none
+    }
+
     /// Take one decoded data frame: store it, complete the transfer, or reject it (the log says
     /// why).
     func accept(_ frame: FileFrame.Parsed) -> Result {

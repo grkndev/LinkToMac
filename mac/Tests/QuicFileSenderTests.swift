@@ -235,12 +235,57 @@ import Testing
     // MARK: things that break
 
     @Test func aFailedSendIsABrokenTransferAndTheStreamIsDropped() {
-        let rig = Rig(size: Int64(4 * mib))
+        let rig = Rig(size: Int64(4 * mib), config: .init(answerGrace: .milliseconds(50)))
         rig.sender.start(); rig.settle()
         rig.answerHave(0)
         rig.stream.complete(1, ok: false); rig.settle()
+        #expect(rig.recorder.outcomes.isEmpty, "the phone's answer may still be on its way")
+        Thread.sleep(forTimeInterval: 0.3); rig.settle()
         #expect(rig.recorder.outcomes == [.broke])
         #expect(rig.stream.cancels >= 1)
+    }
+
+    // MARK: the phone says no in the middle (stage 2.9)
+
+    @Test func aRefusalWhileTheBodyFlowsIsARefusalAndNothingMoreIsRead() {
+        for code in [QuicFileStream.WireError.cancelled, .write, .space] {
+            let rig = Rig(size: Int64(20 * mib))
+            rig.sender.start(); rig.settle()
+            rig.answerHave(0)
+            rig.stream.answer(QuicFileStream.encodeResult(ok: false, err: code)); rig.settle()
+            #expect(rig.recorder.outcomes == [.refused(code)])
+            let reads = rig.source.reads.count
+            rig.stream.complete(4); rig.settle()
+            #expect(rig.source.reads.count == reads && rig.recorder.outcomes.count == 1)
+            #expect(rig.stream.cancels >= 1)
+        }
+    }
+
+    @Test func anAnswerThatComesAfterTheStreamWasStoppedStillCounts() {
+        let rig = Rig(size: Int64(20 * mib))
+        rig.sender.start(); rig.settle()
+        rig.answerHave(0)
+        let sent = rig.stream.sent.count
+        rig.stream.complete(1, ok: false); rig.settle()
+        #expect(rig.stream.sent.count == sent, "a stream that failed gets no more data")
+        rig.stream.answer(QuicFileStream.encodeResult(ok: false, err: .cancelled)); rig.settle()
+        #expect(rig.recorder.outcomes == [.refused(.cancelled)], "not a broken link: that would send the file again by itself")
+    }
+
+    @Test func aStreamThatEndsWithoutAnAnswerMidBodyIsBrokenAtOnce() {
+        let rig = Rig(size: Int64(20 * mib))
+        rig.sender.start(); rig.settle()
+        rig.answerHave(0)
+        rig.stream.answer(nil); rig.settle()
+        #expect(rig.recorder.outcomes == [.broke])
+    }
+
+    @Test func anOkBeforeTheBodyEndedIsNotADelivery() {
+        let rig = Rig(size: Int64(20 * mib))
+        rig.sender.start(); rig.settle()
+        rig.answerHave(0)
+        rig.answerOk()
+        #expect(rig.recorder.outcomes == [.broke])
     }
 
     @Test func aSourceThatCannotBeReadEndsAsChangedAndDropsTheStream() {

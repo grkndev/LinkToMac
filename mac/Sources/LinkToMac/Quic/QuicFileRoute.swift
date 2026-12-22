@@ -48,6 +48,7 @@ enum QuicFileRoute {
         case .sourceChanged: return .failed("\(item.name) changed while sending", fatal: false)
         case let .refused(code):
             switch code {
+            case .cancelled: return .cancelled   // on the phone, by the person holding it (stage 2.9)
             case .space: return .failed("\(item.name): your phone is out of space", fatal: false)
             case .busy, .tooMany: return .failed("\(item.name): your phone is busy receiving files", fatal: false)
             default: return .failed("\(item.name): your phone couldn't save it", fatal: false)

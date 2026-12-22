@@ -786,7 +786,7 @@ Cihaz: 3 GB transferin ortasında uygulamayı öldür (Android: `kill -9`, ve `a
 
 **Bitti ölçütü.** Büyük dosya relay'de hata vermeden bekliyor ve LAN'a dönünce sürüyor. *(Sonuç, 2026-12-22: **geçti.** **Paketler:** Mac birim 404, QUIC entegrasyon 44, JVM 363, bun 138; lint, `tsc` ve log gizliliği temiz. **Cihaz (Galaxy S24 Ultra ↔ Mac Debug; `quic-device-test.sh` yeni `wait2mac` / `wait2phone`):** telefon → Mac 1,1 GB: Wi-Fi kesilince bekledi, beklerken veri gelmedi, kendiliğinden 191 MiB'tan sürdü, relay denenmedi, SHA-256 eşit. Mac → telefon 3 GB: aynı, 197 MiB'tan sürdü, SHA-256 eşit. Telefon → Mac 3 GB: bekleme, geçmiş satırı ve kendiliğinden devam betikte geçti; Mac'in Wi-Fi'ı kısa süre başka ağa geçince dosya ikinci kez bekleyip yine kendiliğinden 713 MiB'tan sürdü. Ağ o sırada yavaştı; betik, sabit 600 sn'lik teslim sınırı yetmeyeceği için aktarım sürerken elle durduruldu, teslim ve SHA-256 eşitliği ayrıca doğrulandı (sınır artık dosya boyutuna göre). Regresyon `cross2mac` ve `cross2phone` (100 MB) geçti. Files ekranının bekleme hâli ekran görüntüsüyle görüldü. **Cihazda denenmeyen:** "Stop waiting", servis yeniden başlarken bekleyen satır ve Mac'teki bekleme arayüzü; ilk ikisinin kuralları birim testlerinde. **Bulgu (2.8'den önce de vardı, düzeltilmedi):** `lan error` satırı, istisna metni yüzünden Mac'in yerel adresini telefon loguna yazıyor.)*
 
-### [ ] 2.9 İptal, eş zamanlılık, bildirim/ilerleme, geçmiş uyumu
+### [x] 2.9 İptal, eş zamanlılık, bildirim/ilerleme, geçmiş uyumu
 
 **Amaç.** Kullanıcıya görünen davranışı QUIC yolunda da aynı tutmak.
 
@@ -798,11 +798,16 @@ Cihaz: 3 GB transferin ortasında uygulamayı öldür (Android: `kill -9`, ve `a
 
 5. **Yarım dosyaları göster ve temizlet (2.6'dan taşındı, kullanıcı onaylı 2026-12-01).** Mac: kabul anında `<id>.json` yan dosyası (özgün ad, `dir`, toplam boyut, `mtime`; aynı kalıp ve süre kuralı; `<id>.qpart` ile birlikte silinir), Files sayfasında "Incomplete" satırları (ad, `bayt / toplam`) ve her satır için Clear; `scan()`'in döndürdüğü liste kaynaktır. Android: `PendingJournal.all()`'dan (ad ve boyut zaten kayıtlı) JS'e liste ve temizleme çağrısı (temizleme = bekleyen satırın ve kaydın silinmesi), Files ekranında satırlar. Süre dolunca silme kuralı değişmez.
 
+*(Netleştirmeler, kullanıcı onaylı 2026-12-22.)*
+- **Alan tarafta da Cancel düğmesi** vardır (telefonda "Receiving from your Mac" bildirimi, Mac'te alma kartı), yalnız QUIC ile gelen dosyada.
+- **Alan taraf iptal edince gönderenin bütün partisi durur**; satırlar "Cancelled" olur, hata bildirimi çıkmaz.
+- **Telde yeni kod: `{"ok":false,"err":"cancelled"}`** (JNI numarası 8). Yalnız `STOP_SENDING` "bağlantı koptu"dan ayırt edilemez ve 2.7'nin yeniden göndermesini tetiklerdi. Önce cevap yazılır, akış yaklaşık 1 sn sonra durdurulur. Bunun için iki gönderici cevabı gövde akarken de dinler; son bayttan sonra gelen iptal yok sayılır.
+
 **Dosyalar.** `ClipForegroundService.kt`, `FileHistory.kt`, `RelayClient.swift` (bildirim/ilerleme yolu), `Quic/QuicFileSender.swift`.
 
 **Testler (beklenen sonuç).** Birim: iptal sonrası yarım dosya korunur ve aynı `id` ile devam eder; ilerleme olayı hız sınırı (1 sn'de ≤ 4); üçüncü eş zamanlı transfer reddedilir. Cihaz: iptal iki yönde de karşı tarafı temiz bırakır (stream kapanır, bildirim kalkar); 50 dosyalık klasör tek bildirim ve tek özetle biter.
 
-**Bitti ölçütü.** Kullanıcı arayüzü ve bildirimler WS yoluyla birebir aynı hissettiriyor.
+**Bitti ölçütü.** Kullanıcı arayüzü ve bildirimler WS yoluyla birebir aynı hissettiriyor. *(Sonuç, 2026-12-22: **geçti.** **Paketler:** Mac 465 (QUIC entegrasyon dahil), `quic-it.sh` 50, JVM 380, bun 140, Rust `cargo test` ve `clippy` temiz; lint, `tsc`, log gizliliği temiz; yeni debug komutları Release derlemesinde yok. `file_stream` vektörleri 143. **Cihaz (Galaxy S24 Ultra ↔ Mac Debug, 150–200 MB):** `cancel2mac`, `cancel2phone`, `reject2mac`, `reject2phone`: aktarım durur, parça kalır, kendiliğinden yeniden gönderilmez, elle gönderince kaldığı yerden sürer, SHA-256 eşit; `folder2mac`, `folder2phone`: 50 dosya, tek parti, tek bildirim. Telefondaki Cancel düğmesine, "Incomplete" satırının Remove'una ve 2.8'den kalan "Stop waiting"e gerçekten dokunuldu; Mac'in alma, Incomplete ve bekleme görünümleri uygulamanın kendi çizdiği görüntüyle görüldü. Regresyon: `send2mac`, `send2phone`, `cross2mac`, `cross2phone`, `wait2phone` (1,1 GB) geçti. Mac kapalıyken telefonun ham logunda Mac'in adresi ve relay adı yok. **Cihazda bulunup düzeltilen iki hata:** (1) Mac gönderirken iptal edince telefon "Couldn't save file" diyordu: `NWConnection.cancel()` akışı FIN ile bitiriyor; `streamApplicationErrorCode` ile artık sıfırlıyor. (2) 50 dosya geldiği hâlde bildirim "16 files"de kalıyordu; bildirim güncellemeleri artık saniyede bire indirilip sonuncusu her zaman gösteriliyor (Android'in fazla güncellemeyi düşürdüğü logla değil, düzeltmenin sonucu değiştirmesiyle anlaşıldı). **Koddan bulunup düzeltilen:** dosyanın ortasında gelen ret (ör. dolu disk) kopma sanılıp dosya yeniden gönderiliyordu. **Cihazda denenmeyen:** Mac'teki Cancel ve Clear düğmelerine fareyle basmak (aynı işlevler debug komutuyla çağrıldı) ve servis yeniden başlarken bekleyen satır.)*
 
 ### [ ] 2.10 Dokümantasyon güncellemesi (Faz 2)
 

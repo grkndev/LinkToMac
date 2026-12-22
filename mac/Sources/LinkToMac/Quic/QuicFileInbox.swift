@@ -205,6 +205,7 @@ final class QuicFileInbox: @unchecked Sendable {
             }
             let ticket = Ticket(id: header.id, serial: nextSerial)
             nextSerial += 1
+            writeSidecar(header)
             active[header.id] = Active(header: header, ticket: ticket, file: file, handle: handle, expected: header.size - have)
             setActiveCount()
             return .accepted(have: have, ticket: ticket)
@@ -289,6 +290,7 @@ final class QuicFileInbox: @unchecked Sendable {
                 }
                 queue.async { [self] in
                     if active[ticket.id]?.ticket == ticket {
+                        if case .saved = result { removeSidecar(ticket.id) }
                         active[ticket.id] = nil
                         setActiveCount()
                     }
@@ -308,7 +310,10 @@ final class QuicFileInbox: @unchecked Sendable {
 
     private func drop(_ transfer: Active, deleteFile: Bool) {
         try? transfer.handle.close()
-        if deleteFile { try? FileManager.default.removeItem(at: transfer.file) }
+        if deleteFile {
+            try? FileManager.default.removeItem(at: transfer.file)
+            removeSidecar(transfer.ticket.id)
+        }
         if active[transfer.ticket.id]?.ticket == transfer.ticket { active[transfer.ticket.id] = nil }
         setActiveCount()
     }
@@ -318,10 +323,15 @@ final class QuicFileInbox: @unchecked Sendable {
     /// A half-received file that is still worth resuming: what the scan found on disk after a restart.
     struct Partial: Equatable, Sendable {
         let id: String
-        /// How many bytes the `.qpart` holds (its length: nothing else is recorded).
+        /// How many bytes the `.qpart` holds (its length).
         let size: Int64
         /// Its modification time: the last time bytes were written.
         let lastWrite: Date
+        /// From the sidecar (stage 2.9); nil when there is none (a partial of an older build).
+        var name: String?
+        var dir: String?
+        /// The whole file's size.
+        var total: Int64?
     }
 
     struct ScanResult: Equatable, Sendable {
@@ -334,7 +344,7 @@ final class QuicFileInbox: @unchecked Sendable {
     /// Looks at the inbox folder (run at launch, the one place the in-memory picture is rebuilt from the disk): only `<id>.qpart` with a real id
     /// (`^[0-9a-f]{8}$`) is recognised, everything else in the folder is left alone (never deleted, never listed). A recognised partial nobody
     /// wrote to for longer than `QuicFileReceiverRules.staleAge` (6 h; exactly 6 h is still kept) is deleted; the rest are returned. A transfer
-    /// that is running is neither deleted nor listed. **Nothing else deletes a partial silently**: a failed or cut-off transfer keeps its file.
+    /// that is running is neither deleted nor listed. An `<id>.json` whose `.qpart` is gone is removed too. **Nothing else deletes a partial silently**: a failed or cut-off transfer keeps its file.
     func scan(now: Date = Date(), completion: (@Sendable (ScanResult) -> Void)? = nil) {
         queue.async { [self] in
             let fm = FileManager.default
@@ -351,11 +361,56 @@ final class QuicFileInbox: @unchecked Sendable {
                 if modified < cutoff {
                     if (try? fm.removeItem(at: item)) != nil { result.removed += 1 }
                 } else {
-                    result.partials.append(Partial(id: id, size: Int64(values.fileSize ?? 0), lastWrite: modified))
+                    let about = readSidecar(id)
+                    result.partials.append(Partial(id: id, size: Int64(values.fileSize ?? 0), lastWrite: modified,
+                                                   name: about?.name, dir: about?.dir, total: about?.size))
                 }
+            }
+            // A description without its file: expired above, or finished by the WebSocket path, which only knows the `.qpart`.
+            for item in items where item.pathExtension == "json" {
+                let id = item.deletingPathExtension().lastPathComponent
+                guard item.lastPathComponent == "\(id).json", QuicFileStream.isId(id), active[id] == nil,
+                      !fm.fileExists(atPath: directory.appendingPathComponent("\(id).qpart").path) else { continue }
+                try? fm.removeItem(at: item)
             }
             result.partials.sort { ($0.lastWrite, $1.id) > ($1.lastWrite, $0.id) }
             completion?(result)
+        }
+    }
+
+    // MARK: what a partial is (stage 2.9)
+
+    /// `<id>.json` next to the `.qpart`: what the list of incomplete files shows. A resume never reads it (the new offer says everything).
+    private struct Sidecar: Codable {
+        let name: String
+        let dir: String?
+        let size: Int64
+        let mtime: Int64
+    }
+
+    private func sidecar(_ id: String) -> URL { directory.appendingPathComponent("\(id).json") }
+
+    /// Best effort: without it the partial is listed without a name, nothing else depends on it.
+    private func writeSidecar(_ header: QuicFileStream.Header) {
+        let about = Sidecar(name: header.name, dir: header.dir, size: header.size, mtime: header.mtime)
+        try? JSONEncoder().encode(about).write(to: sidecar(header.id), options: .atomic)
+    }
+
+    private func readSidecar(_ id: String) -> Sidecar? {
+        guard let data = try? Data(contentsOf: sidecar(id)) else { return nil }
+        return try? JSONDecoder().decode(Sidecar.self, from: data)
+    }
+
+    private func removeSidecar(_ id: String) { try? FileManager.default.removeItem(at: sidecar(id)) }
+
+    /// Deletes a partial because the user asked. `completion(false)`: there is none, or it is being received right now (over QUIC; the caller
+    /// has to know about the WebSocket path, see `RelayClient.clearPartial`).
+    func discard(_ id: String, completion: @escaping @Sendable (Bool) -> Void) {
+        queue.async { [self] in
+            guard QuicFileStream.isId(id), active[id] == nil else { return completion(false) }
+            let removed = (try? FileManager.default.removeItem(at: directory.appendingPathComponent("\(id).qpart"))) != nil
+            if removed { removeSidecar(id) }
+            completion(removed)
         }
     }
 }

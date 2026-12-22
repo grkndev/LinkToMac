@@ -192,4 +192,16 @@ import Testing
         #expect(r.ws.release("88888888", quietFor: 0) == .none, "a partial that already lives in a .qpart is just let go")
         #expect(FileManager.default.fileExists(atPath: r.qpart("88888888").path))
     }
+
+    @Test func clearingAnIncompleteFileWaitsForTheWebSocketPathToLetGoOfIt() async throws {
+        let r = rig(); defer { r.cleanUp() }
+        try plant(r, id: "99999999", whole(count: 6, lastSize: 5).prefix(2 * mib))
+        _ = r.ws.accept(frame(id: "99999999", seq: 4, count: 6, lastSize: 5))
+        #expect(r.ws.activeQuicIds() == ["99999999"] && r.ws.activeQuicIds(quietFor: 0).isEmpty, "arriving, so not incomplete")
+        #expect(!r.ws.letGoOfQuicPartial("99999999"), "a chunk came a moment ago: not deletable")
+        _ = r.ws.accept(frame(id: "aaaa0000", seq: 0, count: 5, lastSize: 10))
+        #expect(r.ws.activeQuicIds() == ["99999999"], "a partial of the WebSocket path's own is not a QUIC one")
+        #expect(r.ws.letGoOfQuicPartial("aaaa0000") && r.ws.release("aaaa0000") == .busy, "and it is not let go by this")
+        #expect(r.ws.letGoOfQuicPartial("bbbb0000"), "nothing to let go of")
+    }
 }

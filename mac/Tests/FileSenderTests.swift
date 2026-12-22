@@ -489,6 +489,20 @@ private func runRouted(_ sender: FileSender, _ items: [OutgoingItem], _ phone: F
         #expect(phone.frames.allSatisfy { $0.name == "b.bin" } && !phone.frames.isEmpty, "the second file took the WebSocket path")
     }
 
+    @Test func aCancelOnThePhoneStopsTheWholeBatchAndIsNotAFailure() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let a = try makeFile(10, name: "a.bin", in: dir), b = try makeFile(10, name: "b.bin", in: dir), c = try makeFile(10, name: "c.bin", in: dir)
+        let asked = LockedCounter()
+        let result = await runRouted(FileSender(config: config()), [a, b, c], FakePhone(.acks), choose: { _ in .quic },
+                                     quic: { _, _, _, _, _ in asked.next() == 0 ? .delivered : .cancelled })   // nobody cancelled on this side
+        #expect(result.cancelled)
+        #expect(result.sent == ["a.bin"])
+        #expect(result.failures.isEmpty, "a cancel is not a failure")
+        #expect(result.notSent == 1 && asked.next() == 2, "the third file was never tried")
+        let rows = FileHistoryBuilder.sentRecords(items: [a, b, c], result: result)
+        #expect(rows.filter { $0.status == .failed("Cancelled") }.count == 2, "\(rows.map(\.status))")
+    }
+
     @Test func aCancelIsSeenByTheRouteThroughItsFlagAndEndsTheFileAsCancelled() async throws {
         let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
         let item = try makeFile(10, in: dir)

@@ -11,6 +11,8 @@ struct TransferProgress: Equatable {
     let name: String
     var done: Int
     var total: Int
+    /// The receiving side may stop it: only a file that arrives over QUIC and still has bytes to come (stage 2.9).
+    var cancellable = false
 
     var fraction: Double { total > 0 ? min(1, Double(done) / Double(total)) : 0 }
     var percent: Int { Int((fraction * 100).rounded()) }
@@ -79,6 +81,7 @@ struct OutgoingItem: Equatable, Sendable {
 /// How one file's QUIC attempt ended (stage 2.5), as `FileSender` needs it.
 enum QuicRouteResult: Equatable, Sendable {
     case delivered
+    /// Here or on the phone: the whole batch stops.
     case cancelled
     /// The attempt failed with a sentence for the user; `fatal` = the link or the phone is gone, so the rest of the batch would only repeat it.
     case failed(String, fatal: Bool)
@@ -692,7 +695,11 @@ final class FileSender: @unchecked Sendable {
         case .delivered:
             report(batch, item, index: index, sent: item.size)
             return .done(.sent)
-        case .cancelled: return .done(.failed("Cancelled", fatal: false))
+        case .cancelled:
+            // Cancelled on the phone (stage 2.9) looks the same as cancelled here: it means the whole batch, or a folder of 50 files would
+            // have to be cancelled 50 times.
+            lock.lock(); batch.cancelled = true; lock.unlock()
+            return .done(.failed("Cancelled", fatal: false))
         case let .failed(reason, fatal): return .done(.failed(reason, fatal: fatal))
         case .unavailable: return .unavailable
         case .linkLost: return .linkLost

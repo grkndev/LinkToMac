@@ -34,7 +34,7 @@ if [[ "${1:-}" == "--release" ]]; then
   rm -rf "$dbg"
   if [[ $found -ne 1 ]]; then echo "FAIL: the marker is not in the Debug build, so this check cannot tell anything"; rm -rf "$out"; exit 1; fi
   # The same marker, plus the other Debug-only strings of the file sender's test hooks (stage 2.5): none may be in a Release binary.
-  for marker in "debug echo kind is enabled" "PUSHED" "send-test" "QuicSendTest"; do
+  for marker in "debug echo kind is enabled" "PUSHED" "send-test" "QuicSendTest" "cancel-receive" "clear-partials" "transfer-state"; do
     if [[ "$(strings "$app" | grep -c "$marker" || true)" -gt 0 ]]; then echo "FAIL: the debug-only string '$marker' is in the Release binary"; rm -rf "$out"; exit 1; fi
   done
   echo "ok: the debug echo and the debug send hooks are in Debug and not in Release"

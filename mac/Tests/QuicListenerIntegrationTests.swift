@@ -656,6 +656,75 @@ struct QuicFileReceiveIntegrationTests {
         #expect(try Data(contentsOf: try #require(rig.saved.urls.first)) == pattern(1_048_576))
     }
 
+    // MARK: the user cancels what is arriving (stage 2.9)
+
+    @Test func cancellingAnArrivingFileAnswersCancelledKeepsThePartialAndASecondAttemptResumes() throws {
+        let size = 9 * 1_048_576
+        let first = try Rig()
+        let progress = ReceiveBox()
+        first.harness.server.onFileProgress = { progress.add($0) }
+        first.harness.server.onFileEnded = { progress.end($0) }
+        let server = first.harness.server
+        // The sender stops after a third of the body; the Mac's Cancel comes while it is quiet.
+        Thread.detachNewThread {
+            // (The 3 MiB arrive within one report interval on localhost, so the reports cannot say when they are all here.)
+            _ = waitFor(10) { !progress.seen.isEmpty }
+            Thread.sleep(forTimeInterval: 1)
+            server.cancelReceive()
+        }
+        let r = first.run("file-stall", ["--size", "\(size)", "--wait", "8", "--expect", "cancelled"], limit: 40)
+        #expect(r.passed, "\(r.line)")
+        #expect(waitFor(5) { progress.ended.count == 1 })
+        #expect(progress.seen.first?.done == 0 && progress.seen.allSatisfy { $0.size == Int64(size) && $0.name == "test.bin" })
+        #expect(progress.ended == [progress.seen[0].key])
+        #expect(waitFor(5) { !first.inbox.hasActive })
+        let held = (try? FileManager.default.attributesOfItem(atPath: first.qpart("0a1b2c3d").path)[.size] as? NSNumber)?.intValue ?? -1
+        #expect(held >= 2 * 1_048_576 && held < size, "a cancel keeps what arrived (found \(held))")
+        #expect(first.saved.urls.isEmpty && first.saved.failed == 0, "neither saved nor an error")
+        first.close(keepingFiles: true)
+
+        let second = try Rig(reusing: first); defer { second.close() }
+        let again = second.run("file", ["--size", "\(size)"])
+        #expect(again.passed, "\(again.line)")
+        #expect(again.line.contains("have=\(held / 1_048_576 * 1_048_576) "), "\(again.line)")
+        #expect(waitFor(10) { second.saved.urls.count == 1 })
+        #expect(try Data(contentsOf: try #require(second.saved.urls.first)) == pattern(size))
+    }
+
+    @Test func aCancelAfterTheLastByteDoesNotTakeTheFileBack() throws {
+        let rig = try Rig(mover: { file, folder, header in
+            Thread.sleep(forTimeInterval: 2)
+            return try QuicFileInbox.systemMover(file, folder, header)
+        })
+        defer { rig.close() }
+        let progress = ReceiveBox()
+        rig.harness.server.onFileProgress = { progress.add($0) }
+        rig.harness.server.onFileEnded = { progress.end($0) }
+        let server = rig.harness.server
+        Thread.detachNewThread {
+            _ = waitFor(10) { progress.seen.last?.done == 4000 }
+            server.cancelReceive()
+        }
+        let r = rig.run("file", ["--size", "4000"], limit: 40)
+        #expect(r.passed, "\(r.line)")
+        #expect(waitFor(5) { rig.saved.urls.count == 1 && progress.ended.count == 1 })
+    }
+
+    @Test func theProgressOfAnArrivingFileIsAtMostFourReportsASecondAndEndsAtItsSize() throws {
+        let rig = try Rig(); defer { rig.close() }
+        let progress = ReceiveBox()
+        rig.harness.server.onFileProgress = { progress.add($0) }
+        rig.harness.server.onFileEnded = { progress.end($0) }
+        let started = Date()
+        let size = 64 * 1_048_576
+        #expect(rig.run("file", ["--size", "\(size)"]).passed)
+        let seconds = Date().timeIntervalSince(started)
+        let done = progress.seen.map(\.done)
+        #expect(done.first == 0 && done.last == Int64(size) && done == done.sorted())
+        #expect(Double(done.count) <= seconds * 4 + 3, "\(done.count) reports in \(seconds) s")
+        #expect(waitFor(5) { progress.ended.count == 1 })
+    }
+
     @Test func aSlowMoveIntoTheSaveFolderDoesNotLetTheSessionGoIdle() throws {
         // The idle limit is 2 s and the move takes 6 s with not one byte on the connection (a copy to another disk): the session must live on and
         // the phone must still hear ok. Found on a device with a 2 GB file and an external disk: the session was ended during the copy.
@@ -803,18 +872,53 @@ struct QuicFileSendIntegrationTests {
         #expect(phone.result().passed)
     }
 
+    @Test func aPhoneThatCancelsInTheMiddleOfTheBodyIsCancelledNotALostLink() throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let h = try Harness(kinds: [.file]); defer { h.close() }
+        let item = try patternFile(64 * 1_048_576, in: dir)
+        let phone = PhoneSim(h, ["--refuse-at", "\(5 * 1_048_576)", "--expect", "cancelled"])
+        #expect(send(h, item) == .cancelled, "linkLost would make the app send the file again by itself")
+        let seen = phone.result()
+        #expect(seen.passed, "\(seen.line)")
+    }
+
+    @Test func aPhoneWhoseDiskFailsInTheMiddleIsASentenceNotALostLink() throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let h = try Harness(kinds: [.file]); defer { h.close() }
+        let item = try patternFile(64 * 1_048_576, in: dir)
+        let phone = PhoneSim(h, ["--refuse-at", "\(5 * 1_048_576)", "--expect", "write"])
+        guard case let .failed(sentence, fatal) = send(h, item) else { Issue.record("expected a failure"); return }
+        #expect(sentence.contains("couldn't save it") && !fatal, "\(sentence)")
+        #expect(phone.result().passed)
+    }
+
     @Test func aCancelWhileThePhoneIsStillThinkingEndsCancelledAndTheStreamBreaks() throws {
         let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
         let h = try Harness(kinds: [.file]); defer { h.close() }
         let item = try patternFile(2 * 1_048_576, in: dir)
         let phone = PhoneSim(h, ["--delay", "6", "--expect", "broken"])
         let flag = CancelFlag()
-        Thread.detachNewThread { Thread.sleep(forTimeInterval: 1.5); flag.set() }
+        // After 3.5 s: the example client looks at one stream at a time and spends 2 s on Network.framework's empty one first; a stream that is
+        // reset before anyone read it never surfaces (the shipping client looks at each stream on its own).
+        Thread.detachNewThread { Thread.sleep(forTimeInterval: 3.5); flag.set() }
         let started = Date()
         #expect(send(h, item, isCancelled: { flag.value }) == .cancelled)
-        #expect(Date().timeIntervalSince(started) < 5, "the cancel must not wait for the phone's answer")
+        #expect(Date().timeIntervalSince(started) < 5.5, "the cancel must not wait for the phone's answer")
         let seen = phone.result()
         #expect(seen.passed, "the phone must see the stream break: \(seen.line)")
+    }
+
+    /// Found on a device: `cancel()` alone ends the stream with a FIN, and the phone took the cancelled file for one that "arrived incomplete".
+    @Test func aCancelInTheMiddleOfTheBodyLooksLikeABreakToThePhoneNotLikeAShortFile() throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let h = try Harness(kinds: [.file]); defer { h.close() }
+        let item = try patternFile(32 * 1_048_576, in: dir)
+        h.server.setFileRate(8_000_000)
+        let phone = PhoneSim(h, ["--expect", "broken"])
+        let moved = ProgressBox()
+        #expect(send(h, item, isCancelled: { (moved.all.last ?? 0) > 2 * 1_048_576 }, progress: { moved.add($0) }) == .cancelled)
+        let seen = phone.result()
+        #expect(seen.passed, "\(seen.line)")
     }
 
     @Test func offTheLanThereIsNoSessionAndNothingIsSent() throws {
@@ -843,6 +947,16 @@ struct QuicFileSendIntegrationTests {
         #expect(box.all == [0])
         #expect(h.actions.all.isEmpty)
     }
+}
+
+private final class ReceiveBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reports: [QuicFileProgress] = []
+    private var ends: [UInt64] = []
+    func add(_ p: QuicFileProgress) { lock.lock(); reports.append(p); lock.unlock() }
+    func end(_ key: UInt64) { lock.lock(); ends.append(key); lock.unlock() }
+    var seen: [QuicFileProgress] { lock.lock(); defer { lock.unlock() }; return reports }
+    var ended: [UInt64] { lock.lock(); defer { lock.unlock() }; return ends }
 }
 
 private final class ProgressBox: @unchecked Sendable {

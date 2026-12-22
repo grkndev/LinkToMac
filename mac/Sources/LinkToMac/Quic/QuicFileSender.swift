@@ -29,6 +29,9 @@ protocol QuicFileSource: AnyObject, Sendable {
 ///    data left the tail undelivered when other sends were in flight);
 ///  - a `have` from the phone skips those bytes (the source is read from there); `have == size` sends nothing but the FIN;
 ///  - exactly one outcome, whatever races: a cancel, a failed send and the receipt can all arrive in any order;
+///  - the phone's answer is listened for WHILE the body flows (stage 2.9): a refusal in the middle (no space left, a write error, the person
+///    pressed Cancel) ends the transfer as `refused`. A failed send alone does not say why, so the sender stops and waits `answerGrace` for
+///    that answer before it says `broke` (which would make the app send the file again by itself). An `ok` before the body ended is nonsense;
 ///  - a source that gives fewer bytes than the header promised ends the transfer as `sourceChanged` and the stream is dropped, so the phone
 ///    keeps its partial file rather than taking a short one for a whole one.
 ///
@@ -51,6 +54,8 @@ final class QuicFileSender: @unchecked Sendable {
         var limitedBlock = 65_536
         var limitedInFlightBytes = 1_048_576
         var burst = 65_536
+        /// How long the phone's answer may still take after a send failed (the refusal and the stopped stream travel separately).
+        var answerGrace: DispatchTimeInterval = .seconds(2)
     }
 
     private let io: QuicFileStreamIO
@@ -71,6 +76,8 @@ final class QuicFileSender: @unchecked Sendable {
     private var inFlightBytes = 0
     private var reading = false
     private var finalQueued = false
+    /// A send failed: nothing more is sent, only the phone's answer is still awaited (for `answerGrace`).
+    private var sendFailed = false
     private var bucket: TokenBucket?
     private var rate: Double = 0
 
@@ -93,7 +100,7 @@ final class QuicFileSender: @unchecked Sendable {
             guard phase == .idle else { return }
             phase = .header
             io.send(Data(QuicFileStream.encodeHeader(header)), final: false) { [self] ok in
-                queue.async { [self] in if !ok { fail(.broke) } }
+                queue.async { [self] in if !ok { sendBroke() } }
             }
             io.receiveMessage { [self] bytes in queue.async { [self] in gotHave(bytes) } }
         }
@@ -130,6 +137,7 @@ final class QuicFileSender: @unchecked Sendable {
             offset = held
             processed = held
             phase = .body
+            io.receiveMessage { [self] bytes in queue.async { [self] in gotResult(bytes) } }
             progress(held)
             pump()
         case let .refused(.known(code)): fail(.refused(code))
@@ -139,7 +147,7 @@ final class QuicFileSender: @unchecked Sendable {
     }
 
     private func pump() {
-        guard phase == .body, !reading else { return }
+        guard phase == .body, !reading, !sendFailed else { return }
         guard offset < header.size else { return queueFinal() }
         let limited = rate > 0
         let n = Int(min(Int64(limited ? config.limitedBlock : config.block), header.size - offset))
@@ -162,7 +170,7 @@ final class QuicFileSender: @unchecked Sendable {
         source.read(offset: at, count: n) { [self] data in
             queue.async { [self] in
                 reading = false
-                guard phase == .body else { return }
+                guard phase == .body, !sendFailed else { return }
                 guard let data, data.count == n else { return fail(.sourceChanged) }
                 offset += Int64(n)
                 inFlightBlocks += 1
@@ -172,7 +180,7 @@ final class QuicFileSender: @unchecked Sendable {
                         inFlightBlocks -= 1
                         inFlightBytes -= n
                         guard phase == .body || phase == .result else { return }
-                        guard ok else { return fail(.broke) }
+                        guard ok else { return sendBroke() }
                         processed += Int64(n)
                         progress(processed)
                         if phase == .body { pump() }
@@ -183,21 +191,28 @@ final class QuicFileSender: @unchecked Sendable {
         }
     }
 
-    /// Right after the last data was queued: the FIN as its own empty final message, then wait for the phone's receipt.
+    /// Right after the last data was queued: the FIN as its own empty final message, then only the phone's receipt is missing.
     private func queueFinal() {
         guard !finalQueued else { return }
         finalQueued = true
         phase = .result
         io.send(nil, final: true) { [self] ok in
-            queue.async { [self] in if !ok { fail(.broke) } }
+            queue.async { [self] in if !ok { sendBroke() } }
         }
-        io.receiveMessage { [self] bytes in queue.async { [self] in gotResult(bytes) } }
+    }
+
+    /// The stream takes no more bytes: the phone stopped it (its answer says why and may still be on its way) or it is gone.
+    private func sendBroke() {
+        guard phase != .done, !sendFailed else { return }
+        sendFailed = true
+        queue.asyncAfter(deadline: .now() + config.answerGrace) { [self] in fail(.broke) }   // does nothing when the answer came first
     }
 
     private func gotResult(_ bytes: [UInt8]?) {
-        guard phase == .result else { return }
+        guard phase == .body || phase == .result else { return }
         guard let bytes else { return fail(.broke) }
         switch QuicFileStream.parseResult(bytes) {
+        case .ok where phase == .body: fail(.broke)   // the phone cannot have a file that is still being sent
         case .ok: finish(.delivered(have: have))
         case let .refused(.known(code)): fail(.refused(code))
         case .refused(.unknown): fail(.refused(nil))

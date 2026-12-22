@@ -128,6 +128,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Debug builds only (stage 2.5): `linktomac://send-test?size=<bytes>&name=<file name>` sends a pattern file to the phone through the REAL
         // sender (`sendFilesToPhone`, the one a drop uses). The file is kept between calls with a fixed mtime, so asking again for the same name
         // and size is the same transfer id (a resume). `mobile/scripts/quic-device-test.sh send2phone` drives it.
+        // Debug builds only (stage 2.9): what the Cancel buttons and an incomplete file's Clear do, for the same script.
+        for url in urls where url.scheme == "linktomac" {
+            switch url.host {
+            case "cancel-send": client.cancelOutgoing()
+            case "cancel-receive": client.cancelIncoming()
+            case "clear-partials": client.partialFiles.forEach(client.clearPartial)
+            case "transfer-state":
+                NSLog("[QuicSendTest] state: incoming=%d%% cancellable=%d partials=%d", client.incomingFile?.percent ?? -1,
+                      client.incomingFile?.cancellable == true ? 1 : 0, client.partialFiles.count)
+            default: break
+            }
+        }
+        // `linktomac://send-test-folder?name=<folder>&count=<n>&size=<bytes>`: a folder of small files as one batch.
+        for url in urls where url.scheme == "linktomac" && url.host == "send-test-folder" {
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            func number(_ key: String) -> Int? { items.first(where: { $0.name == key })?.value.flatMap(Int.init) }
+            guard let count = number("count"), (1...500).contains(count), let size = number("size"), (1...10_000_000).contains(size),
+                  let name = items.first(where: { $0.name == "name" })?.value, !name.isEmpty, !name.contains("/"), !name.hasPrefix(".")
+            else { NSLog("[QuicSendTest] bad send-test URL"); continue }
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LinkToMacDebugSend/\(name)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let bytes = Data((0..<size).map { UInt8(($0 % 251 * 31 + 7) % 251) })
+            for i in 1...count { try? bytes.write(to: folder.appendingPathComponent(String(format: "file-%03d.bin", i))) }
+            NSLog("[QuicSendTest] sending a test folder")
+            client.sendFilesToPhone([folder])
+        }
         for url in urls where url.scheme == "linktomac" && url.host == "send-test" {
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
             guard let size = items.first(where: { $0.name == "size" })?.value.flatMap(Int.init), size > 0,

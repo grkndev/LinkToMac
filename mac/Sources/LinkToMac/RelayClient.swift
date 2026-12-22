@@ -216,9 +216,20 @@ final class RelayClient {
     /// Streams a local file to the phone in chunks. Not `@MainActor` — it blocks on an ack window.
     let fileSender = FileSender()
 
-    /// The file currently arriving from the phone, or nil. Counted in chunks — the receiver only
-    /// learns the real size when the last one lands.
+    /// The file currently arriving from the phone, or nil. Counted in chunks on the WebSocket path (the receiver only
+    /// learns the real size when the last one lands), in bytes over QUIC.
     var incomingFile: TransferProgress?
+
+    /// Files from the phone that stopped part way over QUIC, newest first (stage 2.9). The disk is the list; this is the last look at it.
+    private(set) var partialFiles: [QuicFileInbox.Partial] = []
+
+    /// Files arriving over QUIC, oldest first; the card shows the first one.
+    @ObservationIgnored private var quicIncoming: [(key: UInt64, progress: TransferProgress)] = []
+    @ObservationIgnored private var quicInbox: QuicFileInbox?
+    @ObservationIgnored private var incomingRefresh: Task<Void, Never>?
+
+    /// Stops the files arriving over QUIC, set by `QuicService`.
+    @ObservationIgnored var onCancelIncoming: (() -> Void)?
 
     /// The batch currently being sent to the phone (one file or many), or nil. Drives the
     /// drop-zone progress UI: one bar for the whole batch, labelled with the file in flight.
@@ -294,6 +305,7 @@ final class RelayClient {
     /// the QUIC inbox holds a partial for continues in it, and a QUIC offer for an id the WebSocket inbox holds a partial for takes it over.
     func connectQuicInbox(_ quic: QuicFileInbox) {
         fileInbox.quic = quic
+        quicInbox = quic
         quic.setWSPartialClaim { [weak self] id in
             // From the QUIC inbox's queue; the main actor never waits on that queue, so the hop cannot deadlock.
             DispatchQueue.main.sync { MainActor.assumeIsolated { self?.fileInbox.release(id) ?? .none } }
@@ -652,23 +664,74 @@ final class RelayClient {
         }
     }
 
+    // MARK: files arriving over QUIC (stage 2.9)
+
+    /// `QuicService` reports every accepted file here, at most four times a second.
+    func quicFileProgress(_ progress: QuicFileProgress) {
+        let shown = TransferProgress(name: progress.name, done: Int(progress.done), total: Int(progress.size), cancellable: progress.done < progress.size)
+        if let at = quicIncoming.firstIndex(where: { $0.key == progress.key }) {
+            quicIncoming[at].progress = shown
+        } else {
+            quicIncoming.append((progress.key, shown))
+            refreshPartialsSoon()   // a resumed file is not "incomplete" any more
+        }
+        incomingFile = currentIncoming()
+    }
+
+    func quicFileEnded(_ key: UInt64) {
+        quicIncoming.removeAll { $0.key == key }
+        // Not cleared at once: the next file of a folder starts a moment later, and the card would flicker 50 times.
+        if quicIncoming.isEmpty { refreshPartialsSoon() } else { incomingFile = currentIncoming() }
+    }
+
+    func cancelIncoming() { onCancelIncoming?() }
+
+    private func currentIncoming() -> TransferProgress? {
+        quicIncoming.first?.progress ?? fileInbox.progress.map { TransferProgress(name: $0.name, done: $0.received, total: $0.total) }
+    }
+
+    /// Looks at the inbox folder again, once for everything that happens within 300 ms.
+    func refreshPartialsSoon() {
+        guard incomingRefresh == nil else { return }
+        incomingRefresh = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self else { return }
+            self.incomingRefresh = nil
+            self.incomingFile = self.currentIncoming()
+            self.quicInbox?.scan { [weak self] result in
+                Task { @MainActor in self?.showPartials(result.partials) }
+            }
+        }
+    }
+
+    private func showPartials(_ found: [QuicFileInbox.Partial]) {
+        let arriving = fileInbox.activeQuicIds()
+        let shown = found.filter { !arriving.contains($0.id) }
+        if shown != partialFiles { partialFiles = shown }
+    }
+
+    /// "Clear" on an incomplete file. Nothing happens to one that is arriving right now, over either path.
+    func clearPartial(_ partial: QuicFileInbox.Partial) {
+        guard fileInbox.letGoOfQuicPartial(partial.id) else { return }
+        quicInbox?.discard(partial.id) { [weak self] _ in
+            Task { @MainActor in self?.refreshPartialsSoon() }
+        }
+    }
+
     /// Mirror the inbox's progress into the observable `incomingFile`, and keep a sweeper running
     /// for as long as something is arriving.
     private func publishIncoming() {
-        incomingFile = fileInbox.progress.map {
-            TransferProgress(name: $0.name, done: $0.received, total: $0.total)
-        }
-        guard incomingFile != nil, incomingSweeper == nil else { return }
+        incomingFile = currentIncoming()
+        guard fileInbox.progress != nil, incomingSweeper == nil else { return }
         incomingSweeper = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(15))
                 guard let self else { return }
                 self.fileInbox.sweep()
-                self.incomingFile = self.fileInbox.progress.map {
-                    TransferProgress(name: $0.name, done: $0.received, total: $0.total)
-                }
-                if self.incomingFile == nil {
+                self.incomingFile = self.currentIncoming()
+                if self.fileInbox.progress == nil {
                     self.incomingSweeper = nil
+                    self.refreshPartialsSoon()   // a QUIC partial this path was continuing in may have stopped again
                     return
                 }
             }
@@ -719,6 +782,7 @@ final class RelayClient {
     /// Everything that follows a received file being in its final place: the log line, the (burst-grouped) banner and the Files history
     /// row. The WebSocket path (`saveIncomingFile`) and the QUIC path (`QuicService`) both end here, so a file looks the same either way.
     func recordReceivedFile(_ url: URL) {
+        refreshPartialsSoon()
         log("file saved: \(url.path)")
         announceSaved(url)
         let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
@@ -1278,6 +1342,8 @@ final class RelayClient {
         fileHistory.removeAll()
         batchItems.removeAll()
         waitingItems.removeAll()
+        quicIncoming.removeAll()
+        incomingFile = nil
         notifications.removeAll()
         messages.removeAll()
         pendingReplies.removeAll()
