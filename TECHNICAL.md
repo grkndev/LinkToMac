@@ -1317,7 +1317,8 @@ also rotates the BLE UUID, so proximity stops matching the old device automatica
   *class* names — never clipboard text, file names, hosts/IPs, package names, URIs/paths or the pairing
   secrets. `mobile/scripts/check-log-privacy.mjs` (chained after `expo lint`) fails the build on an
   interpolated `text`/`name`/`url`/`host`/`pkg`/`uri`/…; a reviewed exception carries a
-  `// log-privacy: ok — <reason>` comment. `e.message` stays allowed (free text, so (2) cleans it). The QUIC data plane's
+  `// log-privacy: ok — <reason>` comment. `e.message` stays allowed (free text, so (2) cleans it), except in the two socket
+  clients: there it names the Mac or the relay, so `LinkError` logs the class plus errno, HTTP status or "timeout". The QUIC data plane's
   values — peer address, port, certificate fingerprint, session token, session id, and the offer object that
   carries them all — are forbidden names too (`QUIC_FORBIDDEN`: `tok`, `fp`, `port`, `sid`, `offer`, …), in Kotlin
   and TypeScript only (the Java daemon has no QUIC); the Mac's twin is `QuicLogPrivacyTests`, which reads the

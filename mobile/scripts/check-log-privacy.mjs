@@ -6,7 +6,9 @@
  * Rule: a log call must not interpolate user data. It may log lengths, counts, states and
  * exception CLASS names, but not clipboard text, file names, addresses, package names, URIs/paths,
  * or the pairing secrets. `e.message` is deliberately NOT banned: it is free text that the
- * sanitizer cleans on the way out, and banning it would blind the logs to real failures.
+ * sanitizer cleans on the way out, and banning it would blind the logs to real failures. The one
+ * exception is the two socket clients, whose messages name the Mac or the relay: they log
+ * `LinkError.describe(t)` instead (held by a test, not by this scan).
  *
  * What it scans: the arguments of `ClipBus.log(` / `log(` in the Kotlin module and the daemon's
  * Java, and of `console.*(` / the Logs screen's `append(` in the app's TypeScript. Only the CODE

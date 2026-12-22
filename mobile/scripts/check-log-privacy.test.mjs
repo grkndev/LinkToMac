@@ -154,6 +154,12 @@ describe('the repository itself', () => {
     expect(kt(readFileSync(file, 'utf8'))).toEqual([]);
   });
 
+  test.each(['LanClient.kt', 'RelayClient.kt'])('%s never passes on an exception message (it names the other end)', (file) => {
+    const src = readFileSync(join(quicDir, file), 'utf8');
+    expect(src.match(/\b(?:e|t|ex|err|cause)\??\.(?:message|localizedMessage)\b/g)).toBeNull();
+    expect(src).toContain('LinkError.describe(t)');
+  });
+
   test('only the two reasoned `port` lines carry the escape comment', () => {
     const escaped = files.flatMap((f) => readFileSync(f, 'utf8').split('\n').filter((l) => l.includes('log-privacy: ok') && /port/i.test(l)));
     expect(escaped).toHaveLength(2);

@@ -214,7 +214,7 @@ class LanClient(
     }
 
     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-      post { fail("error ${t.message}") }
+      post { fail("error (${LinkError.describe(t)})") }
     }
   }
 
