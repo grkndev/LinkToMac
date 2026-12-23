@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -57,6 +57,10 @@
 #   wait2mac / wait2phone (stage 2.8) a WAIT_MB (default 3000, must be above the relay's 1 GiB) megabyte file goes over QUIC, the phone's Wi-Fi is switched
 #             off at WAIT_AT bytes (default 200 000 000): the file must PAUSE (no failure, nothing more arrives although the relay is up), and go on BY
 #             ITSELF when Wi-Fi is back, from a positive multiple of 1 MiB, SHA-256 right. About 4 minutes each at 18 MB/s; needs WAIT_MB free twice on the phone.
+#   sleep2mac (stage 2.11) a SLEEP_MB (default 3000) megabyte file goes phone -> Mac, the Mac is put to sleep (`pmset sleepnow`) at SLEEP_AT bytes (default
+#             500 000 000) and WOKEN BY A PERSON at least SLEEP_MIN seconds (default 1700) later: the file must go on by itself from what the Mac held,
+#             never over the relay, SHA-256 right. `sleepstage` puts the file on the phone beforehand. Run a copy of this script from the internal
+#             disk when the repository is on an external one: that disk may go away while the Mac sleeps.
 #   cancel2mac / cancel2phone (stage 2.9) the SENDER cancels a SEND_MB file once CANCEL_AT bytes (default 40 000 000) have arrived: nothing more arrives,
 #             the receiver shows no transfer any more and lists one incomplete file; sending it again resumes, SHA-256 right.
 #   reject2mac / reject2phone (stage 2.9) the same, but the RECEIVER cancels: the sender must say "cancelled" (not a lost link) and must NOT send the
@@ -1023,6 +1027,49 @@ scenario_wait2mac() {
   "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
 }
 
+SLEEP_FILE="ltm-sleep.bin"
+sleep_staged() { [[ "$("${ADB[@]}" shell "run-as $PKG stat -c %s cache/outbox/$SLEEP_FILE" 2>/dev/null | tr -d '\r')" == "$1" ]]; }
+scenario_sleepstage() {
+  local size=$((${SLEEP_MB:-3000} * 1000 * 1000))
+  sleep_staged "$size" || stage_phone_file "$SLEEP_FILE" "$size" || return
+  sleep_staged "$size" && ok "$SLEEP_FILE ($size bytes) is on the phone" || bad "$SLEEP_FILE is not on the phone"
+}
+scenario_sleep2mac() {
+  need_debug_mac
+  local mb="${SLEEP_MB:-3000}" size got have last now_s slept=0 awake=0 limit v=""; size=$((mb * 1000 * 1000))
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  [[ "$(qparts)" == "0" ]] || { bad "the Mac's inbox already holds a .qpart: this scenario could not tell its own from it"; return; }
+  rm -f "$(mac_save)/$SLEEP_FILE"
+  sleep_staged "$size" || stage_phone_file "$SLEEP_FILE" "$size" || return
+  warm_quic
+  "${ADB[@]}" logcat -c
+  phone_send_staged "$SLEEP_FILE"
+  got="$(wait_size first_qpart_size "${SLEEP_AT:-500000000}" 180)"
+  [[ "${got:-0}" -ge "${SLEEP_AT:-500000000}" ]] || { bad "the transfer never got going over QUIC (${got:-0} B)"; keep_log; return; }
+  echo "   $(date +%T) putting the Mac to sleep with about $((got / 1000000)) MB in its inbox"
+  last="$(date +%s)"; limit="$(deliver_timeout "$size")"
+  pmset sleepnow >/dev/null
+  # The clock jumps while the Mac sleeps: every gap is sleep. macOS may wake briefly on its own (Power Nap), so there can be several.
+  while [[ "$awake" -lt "$limit" ]]; do
+    sleep 5; now_s="$(date +%s)"
+    if [[ $((now_s - last)) -gt 30 ]]; then
+      slept=$((slept + now_s - last)); echo "   $(date +%T) awake after $((now_s - last)) s, the Mac holds $(($(first_qpart_size || echo 0) / 1000000)) MB"
+    else awake=$((awake + now_s - last)); fi
+    last="$now_s"
+    v="$(send_line)"; [[ "$v" == *delivered* ]] && break
+  done
+  keep_log
+  echo "   $(date +%T) verdict: ${v:-none}; asleep $slept s, awake $awake s"
+  [[ "$slept" -ge "${SLEEP_MIN:-1700}" ]] && ok "the Mac slept $((slept / 60)) minutes" || bad "the Mac slept only $slept s"
+  [[ "$v" == *delivered* ]] && ok "the file was delivered without any help" || bad "it was never delivered"
+  have="$(grep -o 'quic file send: delivered have=[0-9]*' <<<"$v" | cut -d= -f2)"; check_have "$have" "$got"
+  phone_log | grep -q 'files: the link moved to the relay' && bad "the file was tried over the relay" || ok "the relay was never tried"
+  check_mac_named "$SLEEP_FILE" "$size" "$mb MB with a sleep"
+  check_history "$SLEEP_FILE" "$size" out
+  rm -f "$(mac_save)/$SLEEP_FILE"
+  "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$SLEEP_FILE" 2>/dev/null
+}
+
 scenario_wait2phone() {
   need_debug_mac
   local mb="${WAIT_MB:-3000}" size name from v got have; size=$((mb * 1000 * 1000)); name="ltm-wait-${RUN}.bin"
@@ -1272,6 +1319,8 @@ case "$SCENARIO" in
   crossback2mac) scenario_crossback2mac ;;
   wait2mac) scenario_wait2mac ;;
   wait2phone) scenario_wait2phone ;;
+  sleepstage) scenario_sleepstage ;;
+  sleep2mac) scenario_sleep2mac ;;
   cancel2mac) scenario_cancel2mac ;;
   cancel2phone) scenario_cancel2phone ;;
   reject2mac) scenario_reject2mac ;;
