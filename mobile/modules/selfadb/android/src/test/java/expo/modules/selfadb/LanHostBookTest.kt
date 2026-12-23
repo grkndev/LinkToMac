@@ -53,6 +53,21 @@ class LanHostBookTest {
     assertEquals("$a:53124", best(book))
   }
 
+  @Test fun anAddressThatCannotBeDialledNeverEntersTheBook() {
+    val book = LanHostBook()
+    assertFalse(book.add("fe80::1%wlan0", 53124, DISCOVERED))
+    assertNull(book.best())
+    assertTrue(book.add("2001:db8::7", 53124, DISCOVERED))
+    assertEquals("the book keeps it raw, the QUIC client parses it", "2001:db8::7", book.best()!!.host)
+  }
+
+  @Test fun onlyAStatusWithAnErrorIsAFailure() {
+    val book = LanHostBook()
+    assertTrue(book.isFailure("connecting", "error (ConnectException)"))
+    assertFalse("the start of the retry", book.isFailure("connecting", null))
+    assertFalse(book.isFailure("disconnected", null))
+  }
+
   @Test fun anAddressThatFailedTwiceIsSkippedUntilReset() {
     val book = LanHostBook()
     book.add(a, 53124, DISCOVERED); book.add(b, 53124, HINT)

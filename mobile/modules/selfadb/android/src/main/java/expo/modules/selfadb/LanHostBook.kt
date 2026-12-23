@@ -34,7 +34,7 @@ class LanHostBook(private val maxEntries: Int = 4, private val maxFailures: Int 
 
   /** Adds (or refreshes) an address under [source]. False when the address is not usable. */
   fun add(host: String, port: Int, source: Source): Boolean {
-    if (host.isBlank() || port !in 1..65535) return false
+    if (!LanAddress.isDialable(host) || port !in 1..65535) return false
     slotFor(host, port).sources += source
     trim()
     return true
@@ -44,7 +44,7 @@ class LanHostBook(private val maxEntries: Int = 4, private val maxFailures: Int 
   fun offerHints(hints: List<StatLan.Hint>) {
     slots.forEach { it.sources -= Source.HINT }
     slots.removeAll { it.sources.isEmpty() && !it.joined }
-    for (h in hints) if (h.host.isNotBlank() && h.port in 1..65535) slotFor(h.host, h.port).sources += Source.HINT
+    for (h in hints) if (LanAddress.isDialable(h.host) && h.port in 1..65535) slotFor(h.host, h.port).sources += Source.HINT
     trim()
   }
 
@@ -68,6 +68,12 @@ class LanHostBook(private val maxEntries: Int = 4, private val maxFailures: Int 
     s.joined = true
     trim()
   }
+
+  /**
+   * Whether a status of the LAN client is a failed attempt. The client says "connecting" twice around each failure: once with the error, and once
+   * more, without one, when the retry starts. Only the first counts; counting both dropped a good address after a single failure (stage 2.11).
+   */
+  fun isFailure(status: String, error: String?): Boolean = status == "connecting" && error != null
 
   fun resetFailures() = slots.forEach { it.failures = 0 }
 

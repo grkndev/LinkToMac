@@ -808,6 +808,10 @@ is the client (`LanClient.kt`, OkHttp). Transport is plain `ws://` (no TLS on th
   canonical parsing (`StatLan`, pinned by `protocol-vectors/stat-lan.json`, run by both sides), a bad item is skipped, a bad field is
   "no information", and the HMAC handshake below authenticates whoever answers. Addresses are never logged (`host`/`addr` are
   forbidden log names); the book and its entries print no address either.
+  **IPv6 and failures** (`LanAddress.kt`): an IPv6 address is bracketed in the URL only (the book and the QUIC client keep it raw), a
+  link-local one with a zone (`%wlan0`) never enters the book, and of several resolved addresses IPv4 is picked first. One failed attempt
+  counts once: the client reports "connecting" again when the retry starts, and only the status that carries an error is a failure. The
+  first attempt after Wi-Fi returns often leaves over mobile data and fails, so counting it twice dropped the right address at once.
 - **Auth handshake** (LAN has no relay token/room gate): on connect the Mac sends
   `{ t:"hello", nonce }`; the phone replies `{ t:"auth", proof }` where
   `proof = base64(HMAC-SHA256(key, nonce))`; the Mac verifies in constant time and replies

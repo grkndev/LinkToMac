@@ -299,7 +299,7 @@ class ConnectionManager(
     discovery = LanDiscovery(
       appCtx,
       room,
-      onFound = { host, port -> post { if (running) { book.add(host, port, LanHostBook.Source.DISCOVERED); tryLan(host, port) } } },
+      onFound = { host, port -> post { if (running && book.add(host, port, LanHostBook.Source.DISCOVERED)) tryLan(host, port) } },
       log = log,
     ).also { it.start() }
   }
@@ -367,8 +367,8 @@ class ConnectionManager(
     // just died -> fail over to the relay now. LanClient keeps retrying; when it re-auths we
     // switch back (the "joined" branch stops the relay again). During the initial bring-up
     // (lanUp already false) the grace timer governs the first fallback, so don't pre-empt it here.
-    if (!lanUp && status == "connecting" && attempt >= 1) {
-      // The target did not answer (LanClient counts a failed attempt): after two failures the book offers the next address, if any.
+    if (!lanUp && book.isFailure(status, error)) {
+      // The target did not answer: after two failures the book offers the next address, if any.
       lastLanHost?.let { book.markFailed(it, lastLanPort) }
       tryBest()
     }

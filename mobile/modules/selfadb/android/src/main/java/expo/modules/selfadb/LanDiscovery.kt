@@ -4,9 +4,11 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import java.net.InetAddress
 import java.security.MessageDigest
 import java.util.ArrayDeque
 
@@ -128,13 +130,18 @@ class LanDiscovery(
       synchronized(this@LanDiscovery) { resolving = false; resolveNext() }
       val rid = serviceInfo.attributes["rid"]?.let { String(it, Charsets.UTF_8) }
       if (rid != expectedRid) { log("mdns: resolved a Mac that is not ours"); return } // a different Mac on the LAN
-      val host = serviceInfo.host?.hostAddress ?: return
+      val host = LanAddress.pick(addressesOf(serviceInfo)) ?: run { log("mdns: our Mac has no address that can be dialled"); return }
       if (running) {
         log("mdns: found Mac (port ${serviceInfo.port})") // log-privacy: ok — the Mac's Bonjour-advertised LAN WebSocket port (broadcast to the whole network), not the QUIC data-plane port
         onFound(host, serviceInfo.port)
       }
     }
   }
+
+  /** Android 14 reports every address of a service; before that only one. */
+  private fun addressesOf(info: NsdServiceInfo): List<InetAddress> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) info.hostAddresses
+    else @Suppress("DEPRECATION") listOfNotNull(info.host)
 
   companion object {
     const val SERVICE_TYPE = "_linktomac._tcp."
