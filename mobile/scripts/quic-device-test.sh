@@ -1044,7 +1044,8 @@ scenario_sleep2mac() {
   warm_quic
   "${ADB[@]}" logcat -c
   phone_send_staged "$SLEEP_FILE"
-  got="$(wait_size first_qpart_size "${SLEEP_AT:-500000000}" 180)"
+  # 6000: about an hour of polling, so a slow Wi-Fi can still reach a late SLEEP_AT.
+  got="$(wait_size first_qpart_size "${SLEEP_AT:-500000000}" 6000)"
   [[ "${got:-0}" -ge "${SLEEP_AT:-500000000}" ]] || { bad "the transfer never got going over QUIC (${got:-0} B)"; keep_log; return; }
   echo "   $(date +%T) putting the Mac to sleep with about $((got / 1000000)) MB in its inbox"
   last="$(date +%s)"; limit="$(deliver_timeout "$size")"
