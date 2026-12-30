@@ -52,6 +52,12 @@ object HotspotProbe {
     ClipBus.log("hotspot-probe: $i interface(s) with IPv4, ${owners.size} network(s)")
   }
 
+  /** Whether the rule of stage 2b.2 calls the Mac's address (from adb, for this test only) reachable. */
+  fun reach(context: Context, mac: String) {
+    val found = LocalInterfaces.read(context)
+    ClipBus.log("hotspot-probe: ${found.size} interface(s), ${found.count { it.carrierOrVpn }} carrier or vpn, the Mac is reachable=${LocalReach.reachable(mac, found)}")
+  }
+
   /** Listens for the undocumented access point broadcast; a sticky one arrives at once. */
   fun listen(context: Context) {
     if (receiver != null) return

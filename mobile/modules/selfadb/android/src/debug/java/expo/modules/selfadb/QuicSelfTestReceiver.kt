@@ -27,6 +27,7 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
       when (intent.getStringExtra("what")) {
         "interfaces" -> HotspotProbe.interfaces(context)
         "listen" -> HotspotProbe.listen(context)
+        "reach" -> HotspotProbe.reach(context, intent.getStringExtra("mac") ?: "")
         "watch" -> HotspotProbe.watch(intent.getIntExtra("seconds", 300))
         "try" -> ClipForegroundService.instance?.debugHotspot(mdns = false)
         "mdns" -> ClipForegroundService.instance?.debugHotspot(mdns = true)

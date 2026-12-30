@@ -895,7 +895,7 @@ kapsarsa engellenmez ama test edilmez.
 
 *(Ara sonuç, 2026-12-30, Galaxy S24 Ultra (SDK 37), Mac Debug: **kapı geçti.** (1) `NetworkInterface` hotspot arayüzünü veriyor (/24, özel adres); `ConnectivityManager` onu da `TRANSPORT_WIFI` taşıyan bir ağ olarak listeliyor, ama bugünkü geri çağrı onun için gelmiyor. İki hücresel arayüz de **özel IPv4** taşıyor (/29, /30) ve noktadan noktaya görünmüyor: eleme ancak ağ türünden yapılabilir. (2) `WIFI_AP_STATE_CHANGED` kayıt anında son durumu vermiyor. (3) Servis Mac'e 63 ms'de doğrulandı; QUIC echo geçti; 100 MB iki yönde QUIC ile gitti, SHA-256 eşit, ağa özel soket bağlama gerekmedi. Mobil veri: 100 MB'ta uygulamanın kendi sayacı 12 KB (arayüz sayacı yanıltıcı, başka uygulamalar da sayılıyor; 2b.6'da **uygulama bazında** sayılır). (6) `NsdManager` Mac'i 0,2 sn'de buldu: 2b.4 mDNS ile yapılabilir. (2) Yayın hotspot kapanıp açılırken de **hiç gelmedi**: kullanılmaz. (4) Hotspot kapanınca LAN soketi **anında** hata verdi, relay'e dönüş aynı saniyede başladı, arayüz 0,2 sn içinde kayboldu; ayrıca izlemeye gerek yok. QUIC oturumu o sırada kapalıydı, aktarım ortasında kapanma 2b.6'da denenir. (5) Mac 1 dk 44 sn sonra aynı IP'yi, aynı ağ aralığında aldı (tek deneme); telefon, Mac adres aldıktan 23 sn sonra `LanClient`'ın kendi geri çekilmesiyle bağlandı, 2b.3'ün ≤ 10 sn hedefi için bu yetmez. **Yan bulgu:** hotspot kapalıyken `LanClient` Mac'in özel adresini mobil veri üzerinden denemeyi sürdürdü; 2b.3 erişilemeyen adresi denemeyi bırakmalı.)*
 
-### [ ] 2b.2 Erişilebilirlik kuralı
+### [x] 2b.2 Erişilebilirlik kuralı
 
 **Amaç.** Bir Mac adresinin şu an doğrudan denenmeye değer olup olmadığını tek ve saf bir kuralla söylemek.
 
@@ -911,7 +911,7 @@ kapsarsa engellenmez ama test edilmez.
 **Testler (beklenen sonuç).** Birim: /24, /28, /16 ve sınırları (bir adres içeride/dışarıda), kendi adresi, yayın adresi, hücresel `10.x`, VPN, kapalı arayüz, iki arayüzün
 çakışması, IPv6, boş liste. Log gizliliği denetimi temiz.
 
-**Bitti ölçütü.** Kural her dalıyla testli; cihazda hotspot'taki Mac için "erişilebilir", mobil veride "değil" diyor.
+**Bitti ölçütü.** Kural her dalıyla testli; cihazda hotspot'taki Mac için "erişilebilir", mobil veride "değil" diyor. *(Sonuç, 2026-12-30: **geçti.** `LocalReach` (saf) ve `LocalInterfaces` (okuyan yarı); JVM 408, log gizliliği temiz. Bir yerel arayüz ile hücresel ağ aynı aralığı kullanırsa yerel olan geçerlidir. Cihazda hotspot açıkken: Mac "erişilebilir"; operatör ağındaki komşu adres, başka bir ev ağı adresi ve telefonun kendisi "değil". Kural henüz hiçbir yerde kullanılmıyor: 2b.3.)*
 
 ### [ ] 2b.3 Bağlantı yöneticisi
 
