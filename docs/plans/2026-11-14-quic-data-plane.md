@@ -614,7 +614,7 @@ Bu aşama **0.3 bulgularına** (`docs/plans/2026-11-14-quic-faz0-sonuclar.md`, k
 
 ---
 
-## [ ] Faz 2 — LAN'da sınırsız dosya transferi
+## [x] Faz 2 — LAN'da sınırsız dosya transferi
 
 Dosya özelliğinin kullanıcıya görünen her şeyi (Files ekranı, geçmiş, bildirimler, dürüst alındı bilgisi, klasörler, resume)
 aynen kalır; yalnızca LAN'da taşıma katmanı değişir. Büyüklük: **M**. Bağımlılık: Faz 0 kapıları ("10 GB hız", "MediaStore
@@ -817,7 +817,7 @@ Cihaz: 3 GB transferin ortasında uygulamayı öldür (Android: `kill -9`, ve `a
 
 **Bitti ölçütü.** Dokümanlar kodla uyumlu. *(Sonuç, 2026-12-22: **geçti.** `TECHNICAL.md` §5.4'e iki yolun karşılaştırma tablosu (boyut, parça, resume birimi, saklama süresi ve yeri, "Incomplete", iptal) kondu; "1 GiB" ve "10 dk" geçen yerler WebSocket yoluyla sınırlandı (§5.4, güvenlik, arıza tablosu, kapsam). §5.6'nın eskimiş durum notu ("hiçbir dosya QUIC'ten gitmiyor") yeniden yazıldı, dosya ağacına QUIC dosya parçaları eklendi. Kök `CLAUDE.md`'nin dosya kuralına QUIC yolu girdi; `mac/` ve `mobile/` kılavuzlarındaki eskimiş ifadeler (`purge`, "listenin tüketicisi yok", otomatik kabul edilen türler) düzeltildi. `protocol-vectors/README.md`: vaka sayıları dosyadan sayılarak düzeltildi, `cross_resume` satırı ve iki sabit eklendi. **Test:** beş dokümanda adı geçen dosyalar ve QUIC/dosya satırlarındaki tanımlayıcılar betikle kodda arandı, göreli bağlantılar denetlendi; süre ve sınır değerleri (6 saat, 10 dk, 64 MiB, 1 GiB, en çok 2) iki dilin sabitleriyle karşılaştırıldı. Plan metnindeki `PartialStore` kodda yok (2.7'de yerini `WsBridge` ve kayıt defteri aldı), bu yüzden dokümana yazılmadı. `README.md` ve `RoadMap.md`'deki "1 GB" bilerek değişmedi: yayındaki sürümü anlatıyorlar ve QUIC henüz bir sürümde değil; sürüm çıkarken güncellenmeli.)*
 
-### [ ] 2.11 Faz 2 genel testi
+### [x] 2.11 Faz 2 genel testi
 
 **Beklenen sonuç.** Tüm bileşen testleri geçer ve şu senaryolar birlikte doğrulanır: (1) LAN'da **10 GB** dosya iki yönde de gider, Files geçmişinde normal görünür, SHA-256 eşit, iki tarafta bellek sabit; (2) transfer sırasında Wi-Fi kesilip geri gelince aynı dosyayı yeniden göndermek kaldığı yerden sürer; (3) **3 GB** transfer sırasında Mac 30 dk uyuyup uyanınca sürer; (4) alıcı uygulama (Android One UI öldürme benzetimi, Mac yeniden başlatma) yeniden başlayınca QUIC yarım dosyası devam eder; (5) relay'deyken 1 GiB sınırı ve mevcut davranış değişmez, 1 GiB üstü "bekleniyor"; (6) disk dolu/yetersiz alan durumları (Android 2× kuralı, Mac farklı hacim) doğru reddedilir; (7) geçersiz `id` reddedilir; (8) yarım dosyalar yedekleme dışı dizinde; (9) mevcut dosya/pano/bildirim özellikleri regresyonsuz.
 
@@ -827,6 +827,8 @@ Cihaz: 3 GB transferin ortasında uygulamayı öldür (Android: `kill -9`, ve `a
 *(Ara sonuç, 2026-12-23, ev Wi-Fi'ı, düz TCP iki yönde ≈ 20 MB/s: **(1) geçti.** 10 000 000 000 bayt iki yönde de gitti; boyut ve SHA-256 eşit, geçmişte tek bitmiş satır, `.qpart` kalmadı. Bellek sabit: telefon → Mac'te Mac en çok 75 MB, telefon 166 MB; Mac → telefon'da 60 MB ve 182 MB. **Aşama hâlâ açık: yalnız (3) 30 dk Mac uykusu kaldı** (`sleep2mac` senaryosu hazır, henüz koşulmadı).)*
 
 *(Ara sonuç, 2026-12-30: **(3) kaldı.** Şarjdayken Mac uyusa da ağ trafiği onu 45 sn'lik kısa uyanışlarla kaldırıyor ("Wake for network access") ve 3 GB hiç kopmadan bitiyor (SHA-256 eşit); bu yüzden senaryo **pilde** koşulur. Pilde Mac toplam 33 dk uyudu, 1054 MB korundu, telefon uyanıştan ≈ 20 sn sonra LAN'a döndü ama dosya kendiliğinden sürmedi: satır "Your Mac stopped responding" ile kalmıştı. Aşağıdaki netleştirmeye bak.)*
+
+*(**Sonuç, 2026-12-30: geçti.** (1)–(9) doğrulandı; (3) düzeltmeden sonra gerçek uykuyla. (4)–(9) düzeltmeden önceki derlemeyle koşuldu; düzeltme yalnız 1 GiB üstü dosyanın iki QUIC denemesi de başarısız olduktan sonraki yoluna dokunur. **Bilinen kalan:** 2026-12-23'te telefon ağa yeni bağlandıktan sonra iki kez ≈ 5 sn'lik bir duraklama görüldü, tekrarlanamadı; telefonun klasöründe aynı adlı 30'dan fazla kopya olunca Android yenisini kaydetmiyor.)*
 
 **Netleştirme (kullanıcı onaylı 2026-12-22): bayat relay penceresi.**
 - **Sorun.** Telefon ağdan vedasız düşerse relay bunu 50–100 sn fark etmez (`PING_INTERVAL_MS` 50 sn). Telefon bu sürede LAN'a dönünce `FileTransportChoice.link` ikisi de bağlı görünürken relay'i seçiyordu; dosya ölü yola gidiyor ve 30 sn sonra "Your phone stopped responding" ile düşüyordu (`crossback2phone`; `CROSSBACK_SETTLE=110` ile geçiyordu).
@@ -844,7 +846,7 @@ Cihaz: 3 GB transferin ortasında uygulamayı öldür (Android: `kill -9`, ve `a
 - **Kural (yalnız 1 GiB üstü, yani yalnız QUIC'in taşıyabildiği dosya).** İkinci deneme de olmadıysa ve kural hâlâ LAN diyorsa gönderici **LAN bağlantısından şüphelenir**: telefon LAN soketini kapatıp yeniden bağlanır, Mac telefonun soketini düşürür (canlı telefon saniyeler içinde yeniden bağlanır). Yeni bir LAN kimlik doğrulaması en çok 10 sn beklenir. Gelmezse karşı taraf gerçekten yoktur: dosya LAN'ı bekler ve dönünce kendiliğinden sürer.
 - **Döngü sınırı.** Doğrulama gelirse karşı taraf ayaktadır ama QUIC olmuyordur: dosya yine bekler (hemen yeniden denenir), fakat art arda 3. kez en az 1 MiB ilerleme olmadan aynı yere gelirse eski hata cümlesiyle başarısız olur. Karşı tarafın cevap vermediği turlar sayılmaz ve sayacı sıfırlar; uzun bir uyku dosyayı düşürmez.
 - **Değişmeyen.** 1 GiB ve altı: davranış aynı (hata, elle yeniden gönderince kaldığı yerden sürer). Tel biçimi ve relay değişmez.
-- **Test.** Birim: `LanDoubt` kuralı (iki dilde), Mac göndericisinin bekleme / vazgeçme / iptal yolları. Cihaz: `wait2mac`, `wait2phone`, `crossback2phone`, `rejoin` bozulmamalı; `sleep2mac` pilde baştan koşulur. *(2026-12-30: Mac 478, JVM 395, lint/`tsc` temiz. Uykunun kısa benzetimi `freeze2mac` ve `freeze2phone` (alıcı uygulama SIGSTOP ile donar, 1,5 GB): dosya 71 sn'de beklemeye geçti, çözülünce kendiliğinden 97 ve 100 MiB'tan sürdü, SHA-256 eşit. `rejoin` 3/3, `crossback2phone`, `cross2phone`, `wait2mac`, `wait2phone` (1,5 GB) geçti. **Gerçek uyku (`sleep2mac`, pilde) düzeltmeden sonra henüz koşulmadı.**)*
+- **Test.** Birim: `LanDoubt` kuralı (iki dilde), Mac göndericisinin bekleme / vazgeçme / iptal yolları. Cihaz: `wait2mac`, `wait2phone`, `crossback2phone`, `rejoin` bozulmamalı; `sleep2mac` pilde baştan koşulur. *(2026-12-30: Mac 478, JVM 395, lint/`tsc` temiz. Uykunun kısa benzetimi `freeze2mac` ve `freeze2phone` (alıcı uygulama SIGSTOP ile donar, 1,5 GB): dosya 71 sn'de beklemeye geçti, çözülünce kendiliğinden 97 ve 100 MiB'tan sürdü, SHA-256 eşit. `rejoin` 3/3, `crossback2phone`, `cross2phone`, `wait2mac`, `wait2phone` (1,5 GB) geçti. **Gerçek uyku (`sleep2mac`, pilde, 3 GB) geçti:** Mac toplam 34 dk uyudu (iki kısa uyanışla), dosya her seferinde bekledi, uyandırıldıktan 14 sn sonra 1377 MiB'tan kendiliğinden sürdü, SHA-256 eşit, relay hiç denenmedi, geçmişte tek bitmiş satır.)*
 
 ---
 
