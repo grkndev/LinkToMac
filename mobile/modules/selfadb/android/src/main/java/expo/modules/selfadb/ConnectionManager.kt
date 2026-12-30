@@ -314,6 +314,13 @@ class ConnectionManager(
     discovery = null
   }
 
+  /** TEMPORARY, stage 2b.1's measurement: dial (or look for) the Mac although the phone is no Wi-Fi client. Replaced by the rule of 2b.3. */
+  fun debugHotspot(mdns: Boolean) = post {
+    if (!running || !canLan) return@post
+    log("hotspot-probe: ${if (mdns) "mdns" else "dialling"}, ${book.entries().size} address(es) known, lan ${if (lanUp) "up" else "down"}")
+    if (mdns) startDiscovery() else { book.resetFailures(); tryBest() }
+  }
+
   /** Try the most preferred address in the book that has not failed; no-op when there is none or it is already the target. */
   private fun tryBest() {
     book.best()?.let { tryLan(it.host, it.port) }

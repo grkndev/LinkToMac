@@ -62,7 +62,7 @@ olayları görür; medya ve dosya baytları Kotlin ↔ Rust arasında kalır.
 | Relay (yalnız dokunulursa) | `cd server && npm run typecheck`, `npm run dev` açıkken `npm run smoke` |
 | Cihaz | S24 dev client: `cd mobile && bun run android`; Mac: Xcode Run |
 
-**Faz sırası.** 0 Spike'lar (S–M) → 1 QUIC iskeleti ve iki yönlü `cmd` (M) → 2 LAN'da sınırsız dosya (M) → 3 Ekran
+**Faz sırası.** 0 Spike'lar (S–M) → 1 QUIC iskeleti ve iki yönlü `cmd` (M) → 2 LAN'da sınırsız dosya (M) → 2b Hotspot'ta doğrudan bağlantı (S–M) → 3 Ekran
 yansıtma (L) → 4 Android sesi (M) → 5 Sanal kamera 5a + mikrofon 5b (L + L) → 6 Sağlamlaştırma (S–M) → 7 Mac'ten arama
 kontrolü (S–M). Faz 1, QUIC kullanan tüm fazlardan (2–5) ve `cmd` kullanan Faz 7'den önce gelir. Faz 4, Faz 3'ün
 MediaProjection oturumunu kullanır. 5a Faz 3'e, 5b Faz 4'e dayanır. Faz 7 yalnız Faz 1'e bağlıdır.
@@ -852,7 +852,7 @@ Cihaz: 3 GB transferin ortasında uygulamayı öldür (Android: `kill -9`, ve `a
 
 ## [ ] Faz 2b — Hotspot'ta doğrudan bağlantı
 
-**Durum: taslak, kullanıcı onayı bekliyor (2026-12-30). Onaylanmadan 2b.1'e başlanmaz.**
+**Durum: plan ve aşağıdaki dört karar kullanıcı onaylı (2026-12-30).**
 
 Telefon kendi mobil hotspot'unu yayınlıyor ve Mac ona bağlıyken ikisi aynı yerel ağdadır, ama uygulama bunu kullanmaz: her şey relay'den gider, mobil veri
 harcanır ve 1 GiB sınırı geçerlidir. Bu fazda hotspot da LAN-direct sayılır; dosya (QUIC), pano, bildirim ve komutlar doğrudan gider. Büyüklük: **S–M**.
@@ -869,14 +869,14 @@ aynı indirme uygulamanın kendi kullanıcısıyla (`run-as`) 7,5 MB/s ile geçt
 geçmesi: yapılmaz (veri yine internetten geçer; 1 GiB sınırı WebSocket'in değil bizim kararımız). USB ve Bluetooth paylaşımı hedef değildir; kural onları da
 kapsarsa engellenmez ama test edilmez.
 
-**Onaya sunulan kararlar.**
+**Onaylanan kararlar.**
 1. **Sıra:** Faz 2b, Faz 3'ten önce; `v0.14.0-beta.2`'ye girer. `beta.1` değişmez.
 2. **Kapsam:** Hotspot'ta yalnız dosya değil, bütün trafik doğrudan gider (telefon zaten tek bağlantı tutar). Ayar düğmesi yok.
 3. **Kural:** "Hotspot açık mı" diye gizli bir API'ye bakılmaz; "Mac'in adresi, telefonun kendi yerel arayüzlerinden birinin ağında mı" diye bakılır (2b.2).
 4. **İnternetsiz bulma:** Yalnız mevcut yollarla (son çalışan adres, mDNS) yapılır. İkisi de yetmezse yeni bir bulma yöntemi eklenmez, sonuç ve seçenekler
    ayrıca onaya sunulur.
 
-### [ ] 2b.1 Ölçüm ve kapı
+### [x] 2b.1 Ölçüm ve kapı
 
 **Amaç.** Kodu yazmadan önce, tasarımın dayandığı ama henüz ölçülmemiş davranışları cihazda görmek.
 
@@ -892,6 +892,8 @@ kapsarsa engellenmez ama test edilmez.
 2b.4'ün yolunu seçer.
 
 **Bitti ölçütü.** Altı sorunun cevabı burada; seçilen yollar 2b.3 ve 2b.4'e işlenmiş.
+
+*(Ara sonuç, 2026-12-30, Galaxy S24 Ultra (SDK 37), Mac Debug: **kapı geçti.** (1) `NetworkInterface` hotspot arayüzünü veriyor (/24, özel adres); `ConnectivityManager` onu da `TRANSPORT_WIFI` taşıyan bir ağ olarak listeliyor, ama bugünkü geri çağrı onun için gelmiyor. İki hücresel arayüz de **özel IPv4** taşıyor (/29, /30) ve noktadan noktaya görünmüyor: eleme ancak ağ türünden yapılabilir. (2) `WIFI_AP_STATE_CHANGED` kayıt anında son durumu vermiyor. (3) Servis Mac'e 63 ms'de doğrulandı; QUIC echo geçti; 100 MB iki yönde QUIC ile gitti, SHA-256 eşit, ağa özel soket bağlama gerekmedi. Mobil veri: 100 MB'ta uygulamanın kendi sayacı 12 KB (arayüz sayacı yanıltıcı, başka uygulamalar da sayılıyor; 2b.6'da **uygulama bazında** sayılır). (6) `NsdManager` Mac'i 0,2 sn'de buldu: 2b.4 mDNS ile yapılabilir. (2) Yayın hotspot kapanıp açılırken de **hiç gelmedi**: kullanılmaz. (4) Hotspot kapanınca LAN soketi **anında** hata verdi, relay'e dönüş aynı saniyede başladı, arayüz 0,2 sn içinde kayboldu; ayrıca izlemeye gerek yok. QUIC oturumu o sırada kapalıydı, aktarım ortasında kapanma 2b.6'da denenir. (5) Mac 1 dk 44 sn sonra aynı IP'yi, aynı ağ aralığında aldı (tek deneme); telefon, Mac adres aldıktan 23 sn sonra `LanClient`'ın kendi geri çekilmesiyle bağlandı, 2b.3'ün ≤ 10 sn hedefi için bu yetmez. **Yan bulgu:** hotspot kapalıyken `LanClient` Mac'in özel adresini mobil veri üzerinden denemeyi sürdürdü; 2b.3 erişilemeyen adresi denemeyi bırakmalı.)*
 
 ### [ ] 2b.2 Erişilebilirlik kuralı
 

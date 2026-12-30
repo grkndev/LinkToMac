@@ -23,6 +23,16 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
       ClipForegroundService.instance?.debugSetDiscovery(intent.getBooleanExtra("on", true))
       return
     }
+    if (intent.action == "expo.modules.selfadb.HOTSPOT_PROBE") {
+      when (intent.getStringExtra("what")) {
+        "interfaces" -> HotspotProbe.interfaces(context)
+        "listen" -> HotspotProbe.listen(context)
+        "watch" -> HotspotProbe.watch(intent.getIntExtra("seconds", 300))
+        "try" -> ClipForegroundService.instance?.debugHotspot(mdns = false)
+        "mdns" -> ClipForegroundService.instance?.debugHotspot(mdns = true)
+      }
+      return
+    }
     if (intent.action == "expo.modules.selfadb.MEDIA_FAKE") {
       FakeMedia.start(context, intent.getLongExtra("delay", 3_000L))
       return
