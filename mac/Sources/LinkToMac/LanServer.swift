@@ -87,6 +87,17 @@ final class LanServer: @unchecked Sendable {
         }
     }
 
+    /// Drops the phone's socket but keeps listening: the phone may have vanished without a goodbye (stage 2.11). One that is there dials again
+    /// within a second or two.
+    func dropPeer() {
+        queue.async { [self] in
+            guard let peer = connection else { return }
+            connection = nil   // first, so the socket's own .cancelled does not report the same loss again
+            onPeerChange?(false)
+            peer.cancel()
+        }
+    }
+
     /// Restart to re-advertise under a (possibly) new pairing-derived service id after a re-pair.
     func reload() {
         queue.async { [self] in

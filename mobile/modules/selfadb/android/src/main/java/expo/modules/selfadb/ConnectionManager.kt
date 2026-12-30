@@ -86,6 +86,11 @@ class ConnectionManager(
   @Volatile private var lanHostInUse: String? = null
 
   fun activeLanHost(): String? = lanHostInUse
+
+  /** How many times a LAN link has authenticated: a sender that doubts the link ([recheckLan]) sees by it whether the Mac answered. */
+  @Volatile var lanJoins: Int = 0
+    private set
+
   private var fallbackFuture: ScheduledFuture<*>? = null
 
   /** Outbound frames produced while no link is joined (service just started, the relay grace
@@ -324,6 +329,25 @@ class ConnectionManager(
     }
   }
 
+  /**
+   * The LAN link says it is up but QUIC gets nowhere: the Mac may have fallen asleep without a goodbye, which this link's own 60 s ping would
+   * notice much later (stage 2.11). Treat it as lost and dial the same address again; a Mac that is awake authenticates within a second or two.
+   */
+  fun recheckLan() = post {
+    val host = lastLanHost
+    if (!running || !lanUp || host == null) return@post
+    val port = lastLanPort
+    log("lan: the link is in doubt, reconnecting")
+    lan?.shutdown(); lan = null
+    lastLanHost = null
+    lanUp = false
+    lanHostInUse = null
+    onLanLost()
+    if (wifiNets.isNotEmpty()) startDiscovery()
+    ensureRelay()
+    tryLan(host, port)
+  }
+
   private fun tryLan(host: String, port: Int) {
     if (!running) return
     if (lan != null && host == lastLanHost && port == lastLanPort) return // already targeting this Mac
@@ -352,6 +376,7 @@ class ConnectionManager(
   private fun onLanStatus(status: String, peerOnline: Boolean, error: String?, attempt: Int) {
     if (status == "joined") {
       lanUp = true
+      lanJoins++
       lanHostInUse = lastLanHost
       lastLanHost?.let { book.markJoined(it, lastLanPort); onLanRemember(it, lastLanPort) }
       cancelFallback()

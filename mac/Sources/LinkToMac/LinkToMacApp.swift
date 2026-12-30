@@ -237,6 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if connected, let payload = client.currentStatPayload() { server?.sendStat(payload) }
             }
         }
+        client.onLanDoubt = { [weak server] in server?.dropPeer() }
         lan = server
         server.start()
     }

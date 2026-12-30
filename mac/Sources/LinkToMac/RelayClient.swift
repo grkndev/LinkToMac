@@ -318,6 +318,11 @@ final class RelayClient {
     /// Fired when the phone's LAN-direct link goes away (it was connected, now it is not): a QUIC session needs that link (stage 1.8).
     var onLanPeerLost: (() -> Void)?
 
+    /// The phone's LAN socket is in doubt (stage 2.11): the owner drops it, and a phone that is there authenticates again.
+    var onLanDoubt: (() -> Void)?
+    /// Counts the phone's LAN authentications, so a doubting sender can see that it answered.
+    @ObservationIgnored private var lanJoins = 0
+
     /// Fired when the pairing (room/key) changes — e.g. after `unpair()`. Lets the LAN server
     /// re-advertise under the new pairing id and invalidate any stale authenticated socket.
     var onPairingChanged: (() -> Void)?
@@ -929,6 +934,18 @@ final class RelayClient {
                 }
             },
             quic: quicFileRoute,
+            recheckLan: { [weak self] isCancelled in
+                // On the sender's queue, which may block; main never waits for it.
+                let joins: @Sendable () -> Int = { DispatchQueue.main.sync { MainActor.assumeIsolated { self?.lanJoins ?? 0 } } }
+                let before = joins()
+                DispatchQueue.main.sync { MainActor.assumeIsolated { self?.log("files -> phone: the LAN link is in doubt"); self?.onLanDoubt?() } }
+                let deadline = Date().addingTimeInterval(LanDoubt.answerTimeout)
+                while joins() == before {
+                    if isCancelled() || Date() >= deadline { return false }
+                    Thread.sleep(forTimeInterval: LanDoubt.answerInterval)
+                }
+                return true
+            },
             progress: { [weak self] progress in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated { self?.outgoingBatch = progress }
@@ -1095,6 +1112,7 @@ final class RelayClient {
     func lanPeerChanged(_ connected: Bool) {
         let wasConnected = lanPeerConnected
         phoneLinks.lanReported(connected)
+        if connected { lanJoins += 1 }
         peerLinksChanged()
         if wasConnected && !connected { onLanPeerLost?() }
     }

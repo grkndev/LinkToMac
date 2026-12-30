@@ -578,6 +578,55 @@ private func runRouted(_ sender: FileSender, _ items: [OutgoingItem], _ phone: F
         #expect(phone.frames.isEmpty)
     }
 
+    // MARK: a phone that vanished without a goodbye (stage 2.11): the link still reads LAN
+
+    private func runDoubting(_ sender: FileSender, _ item: OutgoingItem, answers: Bool, rechecks: LockedCounter,
+                             onRecheck: @escaping @Sendable () -> Void = {}) async -> BatchResult {
+        await withCheckedContinuation { done in
+            sender.send(items: [item], transport: { _ in .lan }, choose: { _ in .quic }, quic: { _, _, _, _, _ in .linkLost },
+                        recheckLan: { _ in _ = rechecks.next(); onRecheck(); return answers },
+                        progress: { _ in }, done: { done.resume(returning: $0) })
+        }
+    }
+
+    private var bigItem: OutgoingItem {
+        OutgoingItem(url: URL(fileURLWithPath: "/nonexistent/big.bin"), name: "big.bin", dir: nil, size: FileFrame.maxTransferBytes + 1)
+    }
+
+    @Test func aBigFileWaitsWhenThePhoneDoesNotAnswerHoweverOftenThatHappens() async {
+        let sender = FileSender(config: config()), rechecks = LockedCounter()
+        for _ in 0..<5 {
+            let result = await runDoubting(sender, bigItem, answers: false, rechecks: rechecks)
+            #expect(result.waiting == [bigItem] && result.failures.isEmpty)
+        }
+        #expect(rechecks.next() == 5, "asked once per attempt pair")
+    }
+
+    @Test func aPhoneThatAnswersWhileQuicStaysBrokenFailsTheThirdTimeNotForEver() async {
+        let sender = FileSender(config: config()), rechecks = LockedCounter()
+        for _ in 0..<2 {
+            let result = await runDoubting(sender, bigItem, answers: true, rechecks: rechecks)
+            #expect(result.waiting == [bigItem])
+        }
+        let last = await runDoubting(sender, bigItem, answers: true, rechecks: rechecks)
+        #expect(last.waiting.isEmpty)
+        #expect(last.failures.first?.reason == "Lost the connection to your phone")
+    }
+
+    @Test func aFileTheWebSocketPathCanCarryNeverDoubtsTheLink() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let rechecks = LockedCounter()
+        let result = await runDoubting(FileSender(config: config()), try makeFile(10, in: dir), answers: false, rechecks: rechecks)
+        #expect(result.failures.first?.reason == "Lost the connection to your phone")
+        #expect(rechecks.next() == 0)
+    }
+
+    @Test func aCancelWhileTheLinkIsRecheckedIsACancelNotAWait() async {
+        let sender = FileSender(config: config())
+        let result = await runDoubting(sender, bigItem, answers: false, rechecks: LockedCounter(), onRecheck: { sender.cancel() })
+        #expect(result.cancelled && result.waiting.isEmpty)
+    }
+
     @Test func aCancelWhileWaitingForTheLinkToSettleEndsTheFileAsCancelled() async throws {
         let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
         let item = try makeFile(10, in: dir)

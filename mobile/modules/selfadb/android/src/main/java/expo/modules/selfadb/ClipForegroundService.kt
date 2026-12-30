@@ -47,6 +47,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import expo.modules.selfadb.quic.FileTransportChoice
+import expo.modules.selfadb.quic.LanDoubt
 import expo.modules.selfadb.quic.LanWait
 import expo.modules.selfadb.quic.MediaStorePendingStore
 import expo.modules.selfadb.quic.PendingJournal
@@ -1137,18 +1138,22 @@ class ClipForegroundService : Service() {
         // A file only QUIC can carry settles and tries once more even when there was no session at all (stage 2.8): right after the LAN comes
         // back the link state can be stale for a moment, and there is no other path to try.
         val tooBigForWs = total > FileFrame.MAX_TRANSFER_BYTES
-        val sent = sendOverQuic(item, onChunk)
+        var reached = 0 // chunks, over both attempts
+        val counted = { chunk: Int, of: Int -> reached = maxOf(reached, chunk); onChunk(chunk, of) }
+        val sent = sendOverQuic(item, counted)
         when {
           sent is QuicSend.Done -> return sent.failure
           sent == QuicSend.LinkLost || tooBigForWs -> {
             // Stage 2.7: the stream broke part way. The Mac keeps what it got; which path is right NOW decides what happens.
             when (QuicFallback.settle({ transportFor(total) }, { shareCancelled })) {
               QuicFallback.Settled.WS -> ClipBus.log("files: the link moved to the relay, continuing over the WebSocket path")
-              QuicFallback.Settled.QUIC -> when (val again = sendOverQuic(item, onChunk)) {
+              QuicFallback.Settled.QUIC -> when (val again = sendOverQuic(item, counted)) {
                 is QuicSend.Done -> return again.failure
                 QuicSend.Unavailable, QuicSend.LinkLost ->
                   return when {
                     transportFor(total) == FileTransportChoice.WAIT_FOR_LAN -> WAITING
+                    tooBigForWs && waitsAfterDoubt(link, item, reached.toLong() * FileFrame.CHUNK_RAW_BYTES) -> WAITING
+                    shareCancelled -> CANCELLED
                     sent == QuicSend.Unavailable -> "$name needs your Mac on the same Wi-Fi"
                     else -> MAC_STOPPED
                   }
@@ -1265,6 +1270,16 @@ class ClipForegroundService : Service() {
         },
       )
     }
+  }
+
+  /** Two QUIC attempts failed although the link still reads LAN: reconnects it and says whether the file waits ([LanDoubt]). */
+  private fun waitsAfterDoubt(link: ConnectionManager, item: SendItem, reached: Long): Boolean {
+    val before = link.lanJoins
+    link.recheckLan()
+    val answered = LanDoubt.awaitAnswer(before, joins = { link.lanJoins }, isCancelled = { shareCancelled })
+    if (shareCancelled) return false
+    ClipBus.log(if (answered) "files: the Mac answers but QUIC does not get through" else "files: the Mac does not answer, waiting for it")
+    return lanDoubt.mayWait(item.transferId, reached, answered)
   }
 
   /** How a QUIC attempt ended for [sendAsFile]: a verdict ([failure] null = delivered) or "no session, nothing was sent". */
@@ -1741,6 +1756,9 @@ class ClipForegroundService : Service() {
   }
 
   private var quicSender: QuicFileSender? = null
+
+  /** Touched on [shareExec] only. */
+  private val lanDoubt = LanDoubt()
 
   @Volatile private var quicInbound: QuicFileInbound? = null
 

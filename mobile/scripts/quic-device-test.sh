@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -57,9 +57,12 @@
 #   wait2mac / wait2phone (stage 2.8) a WAIT_MB (default 3000, must be above the relay's 1 GiB) megabyte file goes over QUIC, the phone's Wi-Fi is switched
 #             off at WAIT_AT bytes (default 200 000 000): the file must PAUSE (no failure, nothing more arrives although the relay is up), and go on BY
 #             ITSELF when Wi-Fi is back, from a positive multiple of 1 MiB, SHA-256 right. About 4 minutes each at 18 MB/s; needs WAIT_MB free twice on the phone.
+#   freeze2mac / freeze2phone (stage 2.11) the RECEIVING app is frozen (SIGSTOP) in the middle of a FREEZE_MB (default 1500, must be above 1 GiB)
+#             megabyte file: like a Mac that falls asleep, it says no goodbye. The sender must find out, let the file WAIT instead of failing it, and go
+#             on by itself after SIGCONT, SHA-256 right. About 3 minutes each: the quick stand-in for sleep2mac.
 #   sleep2mac (stage 2.11) a SLEEP_MB (default 3000) megabyte file goes phone -> Mac, the Mac is put to sleep (`pmset sleepnow`) at SLEEP_AT bytes (default
 #             500 000 000) and WOKEN BY A PERSON at least SLEEP_MIN seconds (default 1700) later: the file must go on by itself from what the Mac held,
-#             never over the relay, SHA-256 right. `sleepstage` puts the file on the phone beforehand. Run a copy of this script from the internal
+#             never over the relay, SHA-256 right. Run it ON BATTERY: on mains power network traffic keeps waking the Mac and nothing breaks. `sleepstage` puts the file on the phone beforehand. Run a copy of this script from the internal
 #             disk when the repository is on an external one: that disk may go away while the Mac sleeps.
 #   cancel2mac / cancel2phone (stage 2.9) the SENDER cancels a SEND_MB file once CANCEL_AT bytes (default 40 000 000) have arrived: nothing more arrives,
 #             the receiver shows no transfer any more and lists one incomplete file; sending it again resumes, SHA-256 right.
@@ -118,7 +121,12 @@ phone_log() { "${ADB[@]}" logcat -d -s LinkToMac:I; }
 keep_log() { phone_log >>"$LOG"; }
 wifi() { "${ADB[@]}" shell svc wifi "$1" >/dev/null 2>&1; }
 mobile_data() { "${ADB[@]}" shell svc data "$1" >/dev/null 2>&1; }
-restore_wifi() { wifi enable; mobile_data enable; }
+FROZEN_MAC=""; FROZEN_PHONE=""
+thaw() {
+  [[ -n "$FROZEN_MAC" ]] && kill -CONT "$FROZEN_MAC" 2>/dev/null; FROZEN_MAC=""
+  [[ -n "$FROZEN_PHONE" ]] && "${ADB[@]}" shell "run-as $PKG kill -CONT $FROZEN_PHONE" >/dev/null 2>&1; FROZEN_PHONE=""
+}
+restore_wifi() { thaw; wifi enable; mobile_data enable; }
 trap restore_wifi EXIT
 wait_for_lan() { # up to 60 s
   for _ in $(seq 1 120); do phone_log | grep -q 'lan authenticated' && return 0; sleep 0.5; done
@@ -717,11 +725,12 @@ for side, v in (("Mac", [r[0] for r in rows]), ("phone", [r[1] for r in rows])):
 sys.exit(0 if good else 1)
 PY
 }
-check_history() { # name, size, out|in: the phone's Files history has one finished row for it
+check_history() { # name, size, out|in, [newest]: the phone's Files history has one finished row for it (`newest`: older rows of that name are allowed)
   local row
   row="$("${ADB[@]}" shell "run-as $PKG cat files/file-history.json" 2>/dev/null | python3 -c 'import json,sys
 d=json.load(sys.stdin); d=d if isinstance(d,list) else d.get("items",[]); r=[e for e in d if e["name"]==sys.argv[1]]
 print(len(r), *([r[0]["status"], r[0]["size"]] if r else []))' "$1")"
+  [[ "${4:-}" == newest ]] && row="1 ${row#* }"
   [[ "$row" == "1 done $2" ]] && ok "the phone's Files history has one finished row with the right size ($3)" || bad "the phone's Files history says '${row:-nothing}' ($3)"
 }
 
@@ -1027,6 +1036,56 @@ scenario_wait2mac() {
   "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
 }
 
+scenario_freeze2mac() {
+  need_debug_mac
+  local mb="${FREEZE_MB:-1500}" size name got have at; size=$((mb * 1000 * 1000)); name="ltm-freeze-${RUN}.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  [[ "$(qparts)" == "0" ]] || { bad "the Mac's inbox already holds a .qpart: this scenario could not tell its own from it"; return; }
+  stage_phone_file "$name" "$size" || return
+  warm_quic
+  "${ADB[@]}" logcat -c
+  phone_send_staged "$name"
+  got="$(wait_size first_qpart_size "${FREEZE_AT:-100000000}" 1200)"
+  [[ "${got:-0}" -ge "${FREEZE_AT:-100000000}" ]] || { bad "the transfer never got going over QUIC (${got:-0} B)"; keep_log; return; }
+  FROZEN_MAC="$(mac_debug_pid)"; kill -STOP "$FROZEN_MAC"; at="$(date +%s)"
+  echo "   the Mac app is frozen with about $((got / 1000000)) MB in its inbox"
+  wait_log 'files: a file is waiting for the LAN' 180 && ok "the file waits, $(($(date +%s) - at)) s after the freeze" || bad "the phone never said the file is waiting"
+  phone_log | grep -o 'files: the Mac .*\|files: transport choice .*' | tail -2 | sed 's/^/   /'
+  "${ADB[@]}" shell "run-as $PKG cat files/file-history.json" 2>/dev/null | grep -q '"status":"waitForLan"' && ok "the Files history says waitForLan" || bad "no waitForLan row in the Files history"
+  thaw; at="$(date +%s)"
+  wait_log 'files: the LAN is back, continuing 1 waiting file' 90 && ok "it went on by itself, $(($(date +%s) - at)) s after the thaw" || bad "it did not go on after the thaw"
+  wait_log 'quic file send: delivered' "$(deliver_timeout "$size")" || bad "it was never delivered (last: $(send_line))"
+  keep_log
+  have="$(send_line | grep -o 'have=[0-9]*' | cut -d= -f2)"; check_have "$have" "$got"
+  check_mac_named "$name" "$size" "$mb MB with a freeze"
+  rm -f "$(mac_save)/$name"
+  "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
+}
+scenario_freeze2phone() {
+  need_debug_mac
+  local mb="${FREEZE_MB:-1500}" size name from v got have at; size=$((mb * 1000 * 1000)); name="ltm-freeze-${RUN}.bin"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  warm_quic
+  "${ADB[@]}" logcat -c
+  from=$(( $(MAC_LOG_LINES) + 1 ))
+  mac_send_test "$name" "$size"
+  got="$(wait_size "phone_pending_size $name" "${FREEZE_AT:-100000000}" 1200)"
+  [[ "${got:-0}" -ge "${FREEZE_AT:-100000000}" ]] || { bad "the transfer never got going over QUIC (${got:-0} B)"; keep_log; return; }
+  FROZEN_PHONE="$("${ADB[@]}" shell pidof "$PKG" | tr -d '\r')"; "${ADB[@]}" shell "run-as $PKG kill -STOP $FROZEN_PHONE"; at="$(date +%s)"
+  echo "   the phone app is frozen with about $((got / 1000000)) MB on the phone"
+  v=""; for _ in $(seq 1 360); do v="$(tail -n +"$from" "$MAC_LOG" | grep -o '\[QuicSendTest\] waiting: .*' | tail -1)"; [[ -n "$v" ]] && break; sleep 0.5; done
+  [[ "$v" == "[QuicSendTest] waiting: 1" ]] && ok "the Mac's file waits, $(($(date +%s) - at)) s after the freeze" || bad "the Mac said '${v:-nothing}' instead of waiting"
+  tail -n +"$from" "$MAC_LOG" | grep -q 'done: 0 sent, 0 failed, 0 not sent' && ok "and it is not a failure" || bad "the Mac reported: $(tail -n +"$from" "$MAC_LOG" | grep -o 'done: .*' | tail -1)"
+  [[ "$("${ADB[@]}" shell pidof "$PKG" | tr -d '\r')" == "$FROZEN_PHONE" ]] || echo "   note: Android replaced the frozen process"
+  from=$(( $(MAC_LOG_LINES) + 1 ))
+  thaw
+  v="$(wait_mac_done "$from" "$(deliver_timeout "$size")")"; keep_log
+  [[ "$v" == "[QuicSendTest] done: 1 sent, 0 failed, 0 not sent" ]] && ok "it went on by itself and was delivered" || bad "the Mac said '${v:-nothing}'"
+  have="$(phone_log | grep 'quic file: accepted' | tail -1 | grep -o 'resume at [0-9]*' | grep -o '[0-9]*$')"; check_have "$have" "$got"
+  check_phone_named "$name" "$size" "$mb MB with a freeze"
+  "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name'" >/dev/null 2>&1
+}
+
 SLEEP_FILE="ltm-sleep.bin"
 sleep_staged() { [[ "$("${ADB[@]}" shell "run-as $PKG stat -c %s cache/outbox/$SLEEP_FILE" 2>/dev/null | tr -d '\r')" == "$1" ]]; }
 scenario_sleepstage() {
@@ -1066,7 +1125,7 @@ scenario_sleep2mac() {
   have="$(grep -o 'quic file send: delivered have=[0-9]*' <<<"$v" | cut -d= -f2)"; check_have "$have" "$got"
   phone_log | grep -q 'files: the link moved to the relay' && bad "the file was tried over the relay" || ok "the relay was never tried"
   check_mac_named "$SLEEP_FILE" "$size" "$mb MB with a sleep"
-  check_history "$SLEEP_FILE" "$size" out
+  check_history "$SLEEP_FILE" "$size" out newest   # the name is fixed, so cancelled earlier tries leave rows
   rm -f "$(mac_save)/$SLEEP_FILE"
   "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$SLEEP_FILE" 2>/dev/null
 }
@@ -1320,6 +1379,8 @@ case "$SCENARIO" in
   crossback2mac) scenario_crossback2mac ;;
   wait2mac) scenario_wait2mac ;;
   wait2phone) scenario_wait2phone ;;
+  freeze2mac) scenario_freeze2mac ;;
+  freeze2phone) scenario_freeze2phone ;;
   sleepstage) scenario_sleepstage ;;
   sleep2mac) scenario_sleep2mac ;;
   cancel2mac) scenario_cancel2mac ;;

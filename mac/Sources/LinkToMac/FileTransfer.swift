@@ -325,6 +325,10 @@ final class FileSender: @unchecked Sendable {
     /// over to the relay (or ends the transfer at once) instead of shouting into the void.
     typealias Transport = @Sendable (Data) -> Route?
 
+    /// Doubts the LAN link (stage 2.11): drops the phone's socket and blocks until the phone has authenticated again (true) or has had its time
+    /// (false). Gets the batch's cancel flag.
+    typealias RecheckLan = @Sendable (_ isCancelled: @Sendable () -> Bool) -> Bool
+
     private final class Transfer: @unchecked Sendable {
         let id: String
         let window: AckWindow
@@ -370,15 +374,17 @@ final class FileSender: @unchecked Sendable {
         /// Which path a file of a given size takes right now (asked per file: the link can change between files). Nil = always the WebSocket path.
         let choose: (@Sendable (Int) -> FileTransportChoice)?
         let quic: QuicRoute?
+        let recheckLan: RecheckLan?
         let progress: @Sendable (BatchProgress) -> Void
         let done: @Sendable (BatchResult) -> Void
 
         init(items: [OutgoingItem], transport: @escaping Transport,
-             choose: (@Sendable (Int) -> FileTransportChoice)?, quic: QuicRoute?,
+             choose: (@Sendable (Int) -> FileTransportChoice)?, quic: QuicRoute?, recheckLan: RecheckLan?,
              progress: @escaping @Sendable (BatchProgress) -> Void,
              done: @escaping @Sendable (BatchResult) -> Void) {
             self.choose = choose
             self.quic = quic
+            self.recheckLan = recheckLan
             self.items = items
             self.totalBytes = items.reduce(0) { $0 + $1.size }
             self.transport = transport
@@ -399,6 +405,8 @@ final class FileSender: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.grkn.LinkToMac.filesend")
     private let lock = NSLock()
     private var active: Batch?
+    /// Touched on `queue` only.
+    private var lanDoubt = LanDoubt()
 
     init(config: Config = Config()) { self.config = config }
 
@@ -415,6 +423,7 @@ final class FileSender: @unchecked Sendable {
         transport: @escaping Transport,
         choose: (@Sendable (Int) -> FileTransportChoice)? = nil,
         quic: QuicRoute? = nil,
+        recheckLan: RecheckLan? = nil,
         progress: @escaping @Sendable (BatchProgress) -> Void,
         done: @escaping @Sendable (BatchResult) -> Void
     ) {
@@ -426,7 +435,7 @@ final class FileSender: @unchecked Sendable {
             lock.unlock()
             return
         }
-        let batch = Batch(items: items, transport: transport, choose: choose, quic: quic, progress: progress, done: done)
+        let batch = Batch(items: items, transport: transport, choose: choose, quic: quic, recheckLan: recheckLan, progress: progress, done: done)
         active = batch
         lock.unlock()
         queue.async { [self] in run(batch) }
@@ -560,6 +569,7 @@ final class FileSender: @unchecked Sendable {
                             case let .done(outcome): return outcome
                             case .unavailable, .linkLost:
                                 if choose(item.size) == .waitForLan { return .waiting }
+                                if tooBigForWS, waitsAfterDoubt(item, index: index, batch: batch) { return .waiting }
                                 if first == .unavailable { return .failed("\(item.name) needs your phone on the same Wi-Fi", fatal: false) }
                                 return .failed("Lost the connection to your phone", fatal: true)
                             }
@@ -674,6 +684,21 @@ final class FileSender: @unchecked Sendable {
             if Date() >= deadline { return .quic }
             Thread.sleep(forTimeInterval: config.linkSettleInterval)
         }
+    }
+
+    /// Two QUIC attempts failed although the link still reads LAN: has it rechecked and says whether the file waits (`LanDoubt`, stage 2.11).
+    private func waitsAfterDoubt(_ item: OutgoingItem, index: Int, batch: Batch) -> Bool {
+        guard let recheck = batch.recheckLan else { return false }
+        let cancelled: @Sendable () -> Bool = { [self] in
+            lock.lock(); defer { lock.unlock() }
+            return batch.cancelled
+        }
+        let answered = recheck(cancelled)
+        if cancelled() { return false }
+        lock.lock()
+        let reached = batch.lastReportedIndex == index ? batch.lastReportedBytes : 0
+        lock.unlock()
+        return lanDoubt.mayWait(id: Self.transferID(for: item), reached: Int64(reached), answered: answered)
     }
 
     /// One file over QUIC.
