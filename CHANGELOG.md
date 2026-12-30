@@ -20,6 +20,7 @@ Full notes: [`release-notes/v0.14.0-beta.1.md`](release-notes/v0.14.0-beta.1.md)
 
 ### Mac — Fixes
 - Sends on the link the phone joined last, not on a stale relay entry.
+- **Tells the phone when it quits.** On the direct link the phone was not told, not even when the app restarted for an update. It believed the Mac was still there for up to two minutes, and files sent meanwhile failed.
 
 ### Internal
 - `mobile/native-src/quic-core` (Rust: quinn, rustls) is the phone's QUIC client; `libquic_core.so` is not in git. EAS builds make it (`eas-build-post-install`), and a release build without it now fails.

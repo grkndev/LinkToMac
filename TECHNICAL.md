@@ -834,6 +834,10 @@ is the client (`LanClient.kt`, OkHttp). Transport is plain `ws://` (no TLS on th
   module manifest's `usesCleartextTraffic` (Android) and `NSAllowsLocalNetworking` (macOS); the
   Mac also declares `NSLocalNetworkUsageDescription` + `NSBonjourServices`.
 
+**Quitting.** The Mac closes the phone's LAN socket itself when the app terminates (`LanServer.sayGoodbye`, a WebSocket close with `goingAway`, at most
+0.5 s). Relying on the process exit was not enough: with the released build the phone never heard of it and kept the dead link until its 60 s ping timed
+out. A Mac that sleeps or crashes still says nothing; that case is `LanDoubt` (§5.6).
+
 ### 5.2 Notification mirroring (`note`, phone → Mac)
 
 An Android `NotificationListenerService` (`NotificationListener.kt`) captures every posted/removed
