@@ -850,6 +850,122 @@ Cihaz: 3 GB transferin ortasında uygulamayı öldür (Android: `kill -9`, ve `a
 
 ---
 
+## [ ] Faz 2b — Hotspot'ta doğrudan bağlantı
+
+**Durum: taslak, kullanıcı onayı bekliyor (2026-12-30). Onaylanmadan 2b.1'e başlanmaz.**
+
+Telefon kendi mobil hotspot'unu yayınlıyor ve Mac ona bağlıyken ikisi aynı yerel ağdadır, ama uygulama bunu kullanmaz: her şey relay'den gider, mobil veri
+harcanır ve 1 GiB sınırı geçerlidir. Bu fazda hotspot da LAN-direct sayılır; dosya (QUIC), pano, bildirim ve komutlar doğrudan gider. Büyüklük: **S–M**.
+Bağımlılık: Faz 2. Faz 3'ten önce yapılır, çünkü ekran yansıtma da yalnız LAN-direct'te çalışır.
+
+**Neden bugün olmuyor.** `ConnectionManager` LAN'ı yalnız `TRANSPORT_WIFI` geri çağrısıyla açar. Hotspot'ta telefon Wi-Fi *istemcisi* değildir; geri çağrı gelmez,
+`wifiNets` boş kalır, `tryBest` ve mDNS hiç çalışmaz, `offerLanHints` Mac'in bildirdiği adresi deftere yazar ama denemez.
+
+**Ön ölçüm (2026-12-30, Galaxy S24 Ultra, SDK 37, Mac hotspot'ta).** Telefon → Mac ping %0 kayıp, ≈ 7 ms. Düz TCP: telefon → Mac 26 MB/s, Mac → telefon 66 MB/s;
+aynı indirme uygulamanın kendi kullanıcısıyla (`run-as`) 7,5 MB/s ile geçti, tek ölçüm. 70 MB aktarılırken bütün mobil arayüzlerin toplamı 134 KB arttı. Hotspot
+`swlan0` arayüzü, /24. **Ölçülmeyen:** QUIC, uygulama servisinin içinden bağlantı, arayüzün uygulamadan görünmesi, hotspot kapanınca soketlerin davranışı, mDNS.
+
+**Kapsam dışı.** Ortak ağ yokken geçici ağ kurup aktarma (AirDrop / Quick Share benzeri): `RoadMap.md`'ye yazılır, kendi spike'ı ve onayı gerekir. Relay'in QUIC'e
+geçmesi: yapılmaz (veri yine internetten geçer; 1 GiB sınırı WebSocket'in değil bizim kararımız). USB ve Bluetooth paylaşımı hedef değildir; kural onları da
+kapsarsa engellenmez ama test edilmez.
+
+**Onaya sunulan kararlar.**
+1. **Sıra:** Faz 2b, Faz 3'ten önce; `v0.14.0-beta.2`'ye girer. `beta.1` değişmez.
+2. **Kapsam:** Hotspot'ta yalnız dosya değil, bütün trafik doğrudan gider (telefon zaten tek bağlantı tutar). Ayar düğmesi yok.
+3. **Kural:** "Hotspot açık mı" diye gizli bir API'ye bakılmaz; "Mac'in adresi, telefonun kendi yerel arayüzlerinden birinin ağında mı" diye bakılır (2b.2).
+4. **İnternetsiz bulma:** Yalnız mevcut yollarla (son çalışan adres, mDNS) yapılır. İkisi de yetmezse yeni bir bulma yöntemi eklenmez, sonuç ve seçenekler
+   ayrıca onaya sunulur.
+
+### [ ] 2b.1 Ölçüm ve kapı
+
+**Amaç.** Kodu yazmadan önce, tasarımın dayandığı ama henüz ölçülmemiş davranışları cihazda görmek.
+
+**Yapılacaklar.** Debug derlemede, mevcut debug alıcısına eklenen bir eylemle (yayınlık sürüme girmez):
+1. `NetworkInterface` uygulamadan `swlan0`'ı, IPv4'ünü ve önek uzunluğunu veriyor mu; hangi arayüzler `ConnectivityManager` ağlarına ait (mobil, VPN)?
+2. `WIFI_AP_STATE_CHANGED` yayını uygulamaya geliyor mu, kayıt olunca son durumu hemen veriyor mu? Belgelenmemiş bir yayındır; gelmezse 2b.3'teki yedek yol kullanılır.
+3. Uygulama servisinden Mac'e `LanClient` doğrulaması ve bir QUIC dosyası (100 MB, iki yönde), ağa özel soket bağlama olmadan.
+4. Hotspot kapatılınca açık LAN soketi ve QUIC oturumu kaç saniyede düşüyor?
+5. Mac hotspot'tan çıkıp girince aynı IP'yi alıyor mu; telefon hotspot'u kapatıp açınca ağ aralığı değişiyor mu?
+6. `NsdManager`, hotspot'taki Mac'i buluyor mu; Mac telefonu varsayılan ağ geçidi olarak görüyor mu?
+
+**Testler (beklenen sonuç).** Her satır için ölçülen değer yazılır. **Kapı:** (1) ve (3) geçmezse faz durur ve kullanıcıya sunulur. (2), (4), (5), (6) yalnız 2b.3 ve
+2b.4'ün yolunu seçer.
+
+**Bitti ölçütü.** Altı sorunun cevabı burada; seçilen yollar 2b.3 ve 2b.4'e işlenmiş.
+
+### [ ] 2b.2 Erişilebilirlik kuralı
+
+**Amaç.** Bir Mac adresinin şu an doğrudan denenmeye değer olup olmadığını tek ve saf bir kuralla söylemek.
+
+**Yapılacaklar.**
+1. `LocalReach` (Kotlin, saf): girdi arayüz listesi (`ad, açık mı, loopback mı, noktadan noktaya mı, IPv4/önek, hücresel ya da VPN mi`) ve bir adres; çıktı "erişilebilir"
+   ya da değil. Kural: arayüz açık, loopback ve noktadan noktaya değil, hücresel ya da VPN ağına ait değil, adresi özel IPv4, öneki /16–/30 ve Mac'in adresi aynı ağda;
+   telefonun kendi adresi, ağ ve yayın adresleri değil.
+2. **Hücresel ağ neden elenir:** operatörler de `10.x` dağıtır. Elenmezse Mac'in özel adresi operatörün ağında aranır; hem boşa deneme hem de ağa sızıntı olur.
+3. Android bağdaştırıcısı arayüzleri okur; hata ya da boş liste "erişilemez" demektir. Hiçbir adres ya da arayüz adı loglanmaz, yalnız sayı ve durum.
+
+**Dosyalar.** Yeni `LocalReach.kt` ve testi. Mac tarafı ve tel biçimi değişmez: Mac hotspot'taki `en0` adresini `stat.lan` ile zaten bildirir.
+
+**Testler (beklenen sonuç).** Birim: /24, /28, /16 ve sınırları (bir adres içeride/dışarıda), kendi adresi, yayın adresi, hücresel `10.x`, VPN, kapalı arayüz, iki arayüzün
+çakışması, IPv6, boş liste. Log gizliliği denetimi temiz.
+
+**Bitti ölçütü.** Kural her dalıyla testli; cihazda hotspot'taki Mac için "erişilebilir", mobil veride "değil" diyor.
+
+### [ ] 2b.3 Bağlantı yöneticisi
+
+**Amaç.** `ConnectionManager`'ın LAN'ı Wi-Fi istemcisiyken de hotspot yayınlarken de kullanması.
+
+**Yapılacaklar.**
+1. "LAN mümkün" = Wi-Fi ağı var **ya da** defterdeki bir adres `LocalReach`'e göre erişilebilir. `wifiNets.isNotEmpty()` kullanan her yer bu tek soruya geçer.
+2. **Ne zaman denenir:** Mac adresini bildirince (`offerLanHints`), hotspot açılınca (2b.1'e göre yayın; yoksa yalnız Mac'in bildirimi ve relay'e her bağlanış) ve servis
+   başlarken son çalışan adres için. Sürekli yoklama yapılmaz.
+3. Hotspot yolunda yalnız erişilebilir adresler denenir; Wi-Fi istemcisiyken bugünkü davranış aynen kalır (yönlendirilmiş ağlar bozulmasın).
+4. **Kopma:** hotspot kapanınca bağlantı bugünkü kayıp yoluyla biter (`onLanLost`, relay'e dönüş, QUIC oturumu kapanır). Soketler kendiliğinden hızlı düşmüyorsa
+   (2b.1/4) hotspot yayını ya da arayüzün kaybolması bağlantıyı düşürür.
+5. **İkisi birden** (telefon hem Wi-Fi'da hem hotspot açık): Wi-Fi'ın gitmesi hotspot üzerinden kurulu bağlantıyı düşürmez. Tek bağlantı kuralı korunur.
+6. mDNS'in çoklu yayın kilidi hotspot'ta yalnız 2b.4 gerektiriyorsa ve yalnız LAN bağlı değilken tutulur (pil).
+
+**Dosyalar.** `ConnectionManager.kt`, `ClipForegroundService.kt` (varsa yayın kaydı); karar mantığı test edilebilsin diye saf bir sınıfa ayrılır.
+
+**Testler (beklenen sonuç).** Birim: Wi-Fi/hotspot açılma, kapanma ve sıra birleşimleri; erişilemeyen bildirim denenmez; Wi-Fi gidince hotspot bağlantısı kalır. Cihaz: hotspot'a
+bağlı Mac'e ≤ 10 sn'de doğrudan bağlanır, relay bırakılır; hotspot kapanınca ≤ 15 sn'de relay'e döner; 1 dakikada bağlantı sayısı 1 (gidip gelme yok).
+
+**Bitti ölçütü.** Hotspot'ta bağlantı "LAN", dosyalar QUIC ile gidiyor; Wi-Fi davranışı değişmedi (`rejoin`, `nomdns`, `crossback2phone`, `cross2phone`).
+
+### [ ] 2b.4 İnternetsiz bulma
+
+**Amaç.** Mobil veri kapalıyken ya da relay hiç ayarlanmamışken hotspot'taki Mac'i bulmak.
+
+**Yapılacaklar.**
+1. Son çalışan adres, erişilebilirse servis başlarken ve hotspot açılınca denenir.
+2. 2b.1/6 olumluysa mDNS hotspot'ta da açılır (2b.3/6'daki sınırla).
+3. İkisi de yetmiyorsa iş burada durur: seçenekler (Mac'in, ağ geçidi olan telefona imzalı bir "buradayım" göndermesi gibi) ayrıca onaya sunulur. Ağ taraması yapılmaz.
+
+**Testler (beklenen sonuç).** Cihaz: relay kapalı ve mobil veri kapalıyken, daha önce hotspot'ta bağlanmış Mac'e ≤ 15 sn'de bağlanır; ağ aralığı değiştikten sonra da bulunup
+bulunmadığı ölçülüp yazılır.
+
+**Bitti ölçütü.** İnternetsiz bağlanma çalışıyor ya da sınırı ölçülmüş, belgelenmiş ve kullanıcıya sunulmuş.
+
+### [ ] 2b.5 Dokümantasyon
+
+**Yapılacaklar.** `TECHNICAL.md` (§5.1 bağlantı seçimi, §5.6), `mobile/CLAUDE.md`, kök `CLAUDE.md`; `release-notes/v0.14.0-beta.2.md` (hotspot sınırı kalkar) ve `CHANGELOG.md`;
+`RoadMap.md`'ye "ortak ağ yokken aktarım" maddesi. `README.md` yayınlanan sürümü anlattığı için kararlı sürüme kadar değişmez.
+
+**Bitti ölçütü.** Dokümanlar koddaki davranışla aynı.
+
+### [ ] 2b.6 Faz 2b genel testi
+
+Hotspot'u test betiği açıp kapatamayabilir; o adımları kullanıcı yapar. **Beklenen sonuç:**
+1. **3 GB** iki yönde hotspot üzerinden QUIC ile gider, SHA-256 eşit; mobil veri sayacı 3 GB'ta en çok **10 MB** artar (Mac'in kendi internet kullanımı kapalıyken).
+2. Aktarımın ortasında hotspot kapanınca 1 GiB üstü dosya bekler, açılınca kendiliğinden kaldığı yerden sürer; 1 GiB altı relay'den devam eder.
+3. Normal Wi-Fi → hotspot → normal Wi-Fi geçişinde bağlantı her seferinde doğrudan yola döner.
+4. Pano (metin, resim), bildirim, SMS, medya ve kilit hotspot'ta doğrudan çalışır. Otomatik pano okuma Kablosuz hata ayıklama istediği için hotspot'ta bugünkü sınırında kalır.
+5. İnternetsiz senaryo (2b.4) geçer.
+6. Regresyon: `rejoin`, `nomdns`, `cross2phone`, `crossback2phone`, `wait2mac`, `wait2phone`, `freeze2mac`; bütün birim paketleri.
+7. Eski (0.13.0 ve beta.1) Mac ile bağlantı bozulmaz.
+
+---
+
 ## [ ] Faz 3 — Ekran yansıtma (video pipeline)
 
 Bu fazda kurulan video pipeline'ı (encoder → framing → stream → decoder) Faz 5'teki kamera da aynen kullanır. Büyüklük: **L**.
