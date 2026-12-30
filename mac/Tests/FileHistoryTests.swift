@@ -65,4 +65,18 @@ import Testing
         let nested = item("x.txt", dir: "Notes/week", at: "/Users/me/Notes/week/x.txt")
         #expect(FileHistoryBuilder.rootURL(of: nested).path == "/Users/me/Notes")
     }
+
+    @Test func aWaitingFileIsNotPartOfTheBatchRowsAndIsNotAFailure() {
+        var result = BatchResult()
+        result.sent = ["1.txt"]
+        let big = item("big.bin", dir: "Notes")
+        result.waiting = [big]
+        let rows = FileHistoryBuilder.sentRecords(items: [item("1.txt", dir: "Notes"), big], result: result)
+        #expect(rows.map(\.name) == ["Notes (folder)"])
+        #expect(rows[0].status == .done)
+        #expect(rows[0].fileCount == 1)
+        let row = FileHistoryBuilder.waitingRow(for: big)
+        #expect(row.status == .waitingForLan)
+        #expect(!row.canResume)
+    }
 }

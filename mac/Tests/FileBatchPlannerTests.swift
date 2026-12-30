@@ -98,9 +98,10 @@ import Testing
         try handle.close()
 
         let plan = FileBatchPlanner.plan(urls: [root.appendingPathComponent("zero.txt"), big])
-        #expect(plan.items.isEmpty)
         #expect(plan.problems.contains("zero.txt is empty"))
-        #expect(plan.problems.contains("big.bin is larger than 1 GB"))
+        // Stage 2.5: the planner no longer caps the size (a QUIC stream carries any file); the path decides at send time.
+        #expect(plan.items.map(\.name) == ["big.bin"])
+        #expect(plan.items.first?.size == FileFrame.maxTransferBytes + 1)
     }
 
     @Test func runawayFolderIsCapped() throws {

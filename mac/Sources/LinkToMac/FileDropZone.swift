@@ -69,7 +69,8 @@ struct PanelDropContent: View {
 
     private static func detail(_ b: BatchProgress) -> String {
         let pct = Int((b.overallFraction * 100).rounded())
-        return b.count > 1 ? "\(b.index) / \(b.count) · \(pct)%" : "\(pct)%"
+        let base = b.count > 1 ? "\(b.index) / \(b.count) · \(pct)%" : "\(pct)%"
+        return b.waitingLabel.map { "\(base) · \($0)" } ?? base
     }
 }
 

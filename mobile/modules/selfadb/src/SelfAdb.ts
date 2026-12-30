@@ -9,7 +9,10 @@ import type {
   InstalledApp,
   NotifAppFilter,
   NotifFilterMode,
+  PartialFile,
   PermissionRequestResult,
+  QuicSelfTestMode,
+  QuicStatus,
   RelayEvent,
   SelfAdbModuleEvents,
   StatEvent,
@@ -108,6 +111,12 @@ declare class SelfAdbModule extends NativeModule<SelfAdbModuleEvents> {
   retryFileSend(id: string): Promise<void>;
   /** stop the outgoing batch (what the progress notification's Cancel does). */
   cancelFileSend(): Promise<void>;
+  /** give up on a file that waits for the local network (its row becomes cancelled). */
+  cancelWaitingFile(id: string): Promise<void>;
+  /** files from the Mac that stopped part way, newest first (absent in APKs older than QUIC file transfer: feature-detect it). */
+  getPartialFiles(): Promise<PartialFile[]>;
+  /** delete one of them; false when it is gone or arriving again right now. */
+  clearPartialFile(id: string): Promise<boolean>;
   /** hide/show the FGS notification's status-bar icon (re-posts on a MIN/LOW importance channel). */
   setStatusNotificationVisible(visible: boolean): Promise<void>;
   /** whether the status-bar icon is currently shown (persisted, default true). */
@@ -175,6 +184,13 @@ declare class SelfAdbModule extends NativeModule<SelfAdbModuleEvents> {
    * feature-detect (`typeof SelfAdb.getExitReasons === 'function'`).
    */
   getExitReasons(limit: number): Promise<ExitReason[]>;
+  /**
+   * is QUIC usable right now, and if not why; the session's state and its last outcome in plain words (stage 1.8). Absent in APKs built
+   * before it — callers feature-detect (`typeof SelfAdb.getQuicStatus === 'function'`).
+   */
+  getQuicStatus(): Promise<QuicStatus>;
+  /** debug builds only (a release build ignores it): run the on-device QUIC echo check against the Mac. */
+  runQuicSelfTest(mode: QuicSelfTestMode): Promise<void>;
   /**
    * fetch the privileged daemon's own on-device log + a liveness/socket probe.
    * (Re)connects adb over mDNS, self-enabling wireless debugging if permitted.

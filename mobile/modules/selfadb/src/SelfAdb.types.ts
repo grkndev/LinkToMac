@@ -70,7 +70,7 @@ export type RelayEvent = {
   attempt?: number;
 };
 
-export type FileTransferStatus = 'queued' | 'active' | 'done' | 'failed' | 'cancelled';
+export type FileTransferStatus = 'queued' | 'active' | 'waitForLan' | 'done' | 'failed' | 'cancelled';
 
 /** One row of the Files screen: a file that came from the Mac or went to it. */
 export type FileTransferEntry = {
@@ -92,6 +92,20 @@ export type FileTransferEntry = {
   uri: string | null;
   /** a send that didn't finish and can be re-sent (it was picked in the app, so its read grant persisted) */
   retryable: boolean;
+};
+
+/** A file from the Mac that stopped part way. Sending it again from the Mac continues it. */
+export type PartialFile = {
+  id: string;
+  name: string;
+  /** folder it belongs to (`Photos/2024`), when it is part of a folder */
+  dir: string | null;
+  /** bytes on this phone */
+  held: number;
+  /** bytes of the whole file */
+  size: number;
+  /** epoch ms of the last byte */
+  ts: number;
 };
 
 export type AppUpdateStatus = 'idle' | 'downloading' | 'ready' | 'failed';
@@ -137,6 +151,8 @@ export type SelfAdbModuleEvents = {
   onAppUpdate: (event: AppUpdateState) => void;
   /** a file-transfer row was added or changed (progress, status) */
   onFileTransfer: (event: FileTransferEntry) => void;
+  /** the half-received files may have changed: ask `getPartialFiles` again */
+  onPartialFiles: () => void;
   onClip: (event: ClipEvent) => void;
   /** a clip received FROM the Mac (written to this device's clipboard) */
   onMacClip: (event: ClipEvent) => void;
@@ -146,3 +162,29 @@ export type SelfAdbModuleEvents = {
   onStatus: (event: StatusEvent) => void;
   onRelay: (event: RelayEvent) => void;
 };
+
+/**
+ * The QUIC developer screen's view of the phone-to-Mac data plane (stage 1.8). Plain words and flags only: never an address, a port, a
+ * fingerprint, a token or a session id.
+ */
+export type QuicStatus = {
+  /** QUIC can be used right now: the library is in this build, the Mac announced `q1` and the LAN-direct link is up. */
+  available: boolean;
+  /** `Idle`, `AwaitingOffer`, `Connecting`, `Connected` or `Ended(<reason>)`. */
+  state: string;
+  /** What last happened, as a sentence, or `null` when nothing has. */
+  last: string | null;
+  /** Why QUIC is not available, or `null` when it is. */
+  reason: string | null;
+  /** Only a debuggable build can run the echo test. */
+  debuggable: boolean;
+  /** The link's round-trip time in milliseconds while a session is open, else `null`. */
+  rttMs: number | null;
+  /** Packets the QUIC connection counted as lost while a session is open, else `null`. */
+  lostPackets: number | null;
+  /** Congestion events while a session is open, else `null`. */
+  congestionEvents: number | null;
+};
+
+/** `none` = the echo check; `fp`/`tok` = flip one character and expect the right refusal; `hold` = stay connected; `force` = ask even if the gate says no. */
+export type QuicSelfTestMode = 'none' | 'fp' | 'tok' | 'hold' | 'force';

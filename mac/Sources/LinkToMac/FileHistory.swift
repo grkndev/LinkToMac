@@ -4,7 +4,11 @@ import Foundation
 /// from the phone, and how it ended. Foundation only, so the test target compiles it.
 struct FileTransferRecord: Identifiable, Equatable, Sendable {
     enum Direction: Sendable { case received, sent }
-    enum Status: Equatable, Sendable { case done, failed(String) }
+    enum Status: Equatable, Sendable {
+        case done, failed(String)
+        /// Paused: too big for the relay, goes on by itself when the phone is back on the LAN (stage 2.8).
+        case waitingForLan
+    }
 
     let id: UUID
     let direction: Direction
@@ -47,6 +51,9 @@ enum FileHistoryBuilder {
     /// Retrying re-sends the file with the same transfer id, so the phone resumes a partial copy.
     /// A *folder* is only retryable when none of its files got through: re-sending it after some
     /// arrived would deliver those again as "name 2" copies, which is worse than not offering it.
+    ///
+    /// A file that waits for the LAN (`result.waiting`) always gets a row of its own, also out of a folder: `waitingRow`, made by the caller,
+    /// which keeps the item behind it.
     static func sentRecords(items: [OutgoingItem], result: BatchResult, now: Date = Date()) -> [FileTransferRecord] {
         var sentLeft: [String: Int] = [:]
         for name in result.sent { sentLeft[name, default: 0] += 1 }
@@ -68,7 +75,9 @@ enum FileHistoryBuilder {
         var folderOrder: [String] = []
         var folders: [String: [(item: OutgoingItem, status: FileTransferRecord.Status)]] = [:]
 
+        var waiting = result.waiting
         for item in items {
+            if let at = waiting.firstIndex(of: item) { waiting.remove(at: at); continue }
             let status = outcome(of: item)
             if let root = Self.root(of: item.dir) {
                 if folders[root] == nil { folderOrder.append(root) }
@@ -95,6 +104,10 @@ enum FileHistoryBuilder {
                 resumeSources: (firstFailure != nil && done == 0) ? [rootURL] : []))
         }
         return records
+    }
+
+    static func waitingRow(for item: OutgoingItem, now: Date = Date()) -> FileTransferRecord {
+        FileTransferRecord(direction: .sent, name: item.name, bytes: item.size, status: .waitingForLan, date: now)
     }
 
     /// First path component of a relative folder path (`"Notes/week 1"` → `"Notes"`).

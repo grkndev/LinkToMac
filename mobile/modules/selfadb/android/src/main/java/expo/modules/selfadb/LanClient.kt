@@ -42,10 +42,12 @@ class LanClient(
   /** Decrypted `sms` JSON from the Mac — today only `{"op":"send",…}` reply requests arrive
    *  inbound (batch/add are Mac-only shapes the phone never receives). */
   private val onSmsReceived: (String) -> Unit,
+  /** Decrypted `cmd` action from the Mac: a plain string, or a `q.*` JSON object for the QUIC data plane (stage 1.2). */
+  private val onCmdReceived: (String) -> Unit,
   private val onStatus: (status: String, peerOnline: Boolean, error: String?, attempt: Int) -> Unit,
   private val log: (String) -> Unit,
 ) {
-  private val url = "ws://$host:$port/ws"
+  private val url = LanAddress.wsUrl(host, port)
   // 60s keepalive (vs the old 20s): on the LAN there's no NAT/proxy idle timeout to beat and the
   // Mac only auto-replies (never initiates pings), so this is the sole wake source for the link.
   // A dead LAN link (Wi-Fi dropped, Mac asleep) is detected within 60s, then we fall back to relay.
@@ -175,7 +177,14 @@ class LanClient(
     cancelReconnect()
     authed = false
     onStatus("connecting", false, null, attempt)
-    val request = Request.Builder().url(url).build()
+    // An address that makes no URL must count as a failed attempt. Thrown from here it would be swallowed by the executor, and with it the
+    // retry: the client would sit there "running" and never dial again (stage 2.11).
+    val request = try {
+      Request.Builder().url(url).build()
+    } catch (e: IllegalArgumentException) {
+      fail("error (bad address)")
+      return
+    }
     ws = http.newWebSocket(request, listener)
     armAuthDeadline()
   }
@@ -212,7 +221,7 @@ class LanClient(
     }
 
     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-      post { fail("error ${t.message}") }
+      post { fail("error (${LinkError.describe(t)})") }
     }
   }
 
@@ -254,6 +263,10 @@ class LanClient(
       "sms" -> {
         val decoded = ClipCodec.decode(o.optString("nonce"), o.optString("ct"), key, "sms")
         if (decoded != null) onSmsReceived(decoded) else log("lan sms decrypt failed")
+      }
+      "cmd" -> {
+        val decoded = InboundCmd.open(o, key)
+        if (decoded != null) onCmdReceived(decoded) else log("lan cmd decrypt failed")
       }
       "pong" -> {}
     }

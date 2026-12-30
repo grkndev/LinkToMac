@@ -87,6 +87,17 @@ final class LanServer: @unchecked Sendable {
         }
     }
 
+    /// Drops the phone's socket but keeps listening: the phone may have vanished without a goodbye (stage 2.11). One that is there dials again
+    /// within a second or two.
+    func dropPeer() {
+        queue.async { [self] in
+            guard let peer = connection else { return }
+            connection = nil   // first, so the socket's own .cancelled does not report the same loss again
+            onPeerChange?(false)
+            peer.cancel()
+        }
+    }
+
     /// Restart to re-advertise under a (possibly) new pairing-derived service id after a re-pair.
     func reload() {
         queue.async { [self] in
@@ -334,6 +345,19 @@ final class LanServer: @unchecked Sendable {
                   let key = pairingProvider()?.key,
                   let (nonce, ct) = ClipCodec.encode(payload, keyBase64: key, type: "stat") else { return }
             send(["t": "stat", "nonce": nonce, "ct": ct], on: conn)
+        }
+    }
+
+    /// Encrypt + send a command (`cmd`) to the authenticated phone: the Mac → phone direction of a frame type that
+    /// used to travel phone → Mac only. Mirrors `sendStat`; no-op if no peer / bad key / empty action. It returns
+    /// nothing on purpose: the answer to "is the phone reachable" is `RelayClient.lanPeerConnected`, and a synchronous
+    /// result from this serial queue would need `queue.sync`.
+    func sendCommand(_ action: String) {
+        queue.async { [self] in
+            guard let conn = connection,
+                  let key = pairingProvider()?.key,
+                  let frame = CommandFrame.make(action: action, keyBase64: key) else { return }
+            send(frame, on: conn)
         }
     }
 

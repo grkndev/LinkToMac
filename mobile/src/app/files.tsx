@@ -37,6 +37,7 @@ import { Spacing } from "@/constants/theme";
 import { useRelayStatus } from "@/features/connection/use-relay-status";
 import { useConnectionStatus } from "@/features/connection/use-connection-status";
 import { useFileHistory } from "@/features/files/use-file-history";
+import { usePartialFiles } from "@/features/files/use-partial-files";
 import SelfAdb, { type FileTransferEntry } from "@/features/selfadb/client";
 import { haptic } from "@/lib/haptics";
 import { formatBytes, formatRelative } from "@/lib/text";
@@ -50,6 +51,8 @@ function describe(e: FileTransferEntry): string {
       return `${folder}Waiting…`;
     case "active":
       return `${folder}Sending… ${e.progress}%`;
+    case "waitForLan":
+      return `${folder}Waiting for local network`;
     case "failed":
       return `${folder}${e.error ?? "Failed"}`;
     case "cancelled":
@@ -149,13 +152,16 @@ export default function FilesScreen() {
   const insets = useSafeAreaInsets();
   const colors = useM3Colors();
   const icons = useIcons();
-  const { items, clear, open, retry, cancel } = useFileHistory();
+  const { items, clear, open, retry, cancel, cancelWaiting } = useFileHistory();
+  const { partials, remove } = usePartialFiles();
   const { relay } = useRelayStatus();
   const connected = useConnectionStatus(relay).connected;
 
   const hasItems = !!items && items.length > 0;
   const inProgress = items?.filter((e) => e.status === "active" || e.status === "queued") ?? [];
   const finished = items?.filter((e) => e.status !== "active" && e.status !== "queued") ?? [];
+  // A file that waits for the local network is not history yet: Clear leaves it alone.
+  const clearable = finished.some((e) => e.status !== "waitForLan");
   const current = inProgress.find((e) => e.status === "active") ?? inProgress[0];
   // Latched so the card keeps its content while it animates out after the last transfer ends.
   const live = useLatched(current ? { current, waiting: inProgress.length - 1 } : null);
@@ -167,7 +173,7 @@ export default function FilesScreen() {
 
   useLayoutEffect(() => {
     navigation.setOptions({
-      headerRight: finished.length
+      headerRight: clearable
         ? () => (
             <HeaderTextButton
               label="Clear"
@@ -182,7 +188,7 @@ export default function FilesScreen() {
           )
         : undefined,
     });
-  }, [navigation, finished.length, clear, colors.primary]);
+  }, [navigation, clearable, clear, colors.primary]);
 
   return (
     <M3Host>
@@ -289,11 +295,41 @@ export default function FilesScreen() {
           </Reveal>
         </Column>
 
+        {/* Files from the Mac that stopped part way. Not history: the Mac can still continue them. */}
+        {partials.length > 0 ? (
+          <Column modifiers={[fillMaxWidth()]} verticalArrangement={{ spacedBy: Spacing.two }}>
+            <SectionLabel colors={colors}>Incomplete</SectionLabel>
+            <Group outerRadius={20}>
+              {partials.map((p) => (
+                <GroupRow
+                  key={p.id}
+                  colors={colors}
+                  icon={icons.download}
+                  tone="tertiary"
+                  label={p.name}
+                  supporting={`${p.dir ? `${p.dir} · ` : ""}${formatBytes(p.held)} of ${formatBytes(p.size)}`}
+                  onClick={() =>
+                    Alert.alert(
+                      "Remove incomplete file?",
+                      `Send ${p.name} from your Mac again to continue where it stopped, or remove the part that already arrived.`,
+                      [
+                        { text: "Keep", style: "cancel" },
+                        { text: "Remove", style: "destructive", onPress: () => remove(p) },
+                      ],
+                    )
+                  }
+                  trailing={<Icon source={icons.delete} size={20} tint={colors.onSurfaceVariant} />}
+                />
+              ))}
+            </Group>
+          </Column>
+        ) : null}
+
         {items === null ? (
           <Centered>
             <LoadingIndicator color={colors.primary} />
           </Centered>
-        ) : !hasItems ? (
+        ) : !hasItems ? partials.length > 0 ? null : (
           <Centered>
             <IconCircle
               source={icons.folder}
@@ -328,6 +364,7 @@ export default function FilesScreen() {
                   const openable = e.direction === "in" && e.status === "done" && !!e.uri;
                   const failed = e.status === "failed";
                   const cancelled = e.status === "cancelled";
+                  const waiting = e.status === "waitForLan";
                   return (
                     <GroupRow
                       key={e.id}
@@ -348,6 +385,16 @@ export default function FilesScreen() {
                       onClick={
                         openable
                           ? () => open(e)
+                          : waiting
+                            ? () =>
+                                Alert.alert(
+                                  "Waiting for local network",
+                                  `${e.name} is too large for the relay. It continues by itself when your phone is on the same Wi-Fi as your Mac.`,
+                                  [
+                                    { text: "Keep waiting", style: "cancel" },
+                                    { text: "Stop waiting", style: "destructive", onPress: () => cancelWaiting(e) },
+                                  ],
+                                )
                           : e.retryable
                             ? () => {
                                 haptic();
@@ -358,6 +405,8 @@ export default function FilesScreen() {
                       trailing={
                         openable ? (
                           <Icon source={icons.openInNew} size={20} tint={colors.onSurfaceVariant} />
+                        ) : waiting ? (
+                          <Icon source={icons.wifi} size={20} tint={colors.onSurfaceVariant} />
                         ) : e.retryable ? (
                           <Icon
                             source={icons.retry}

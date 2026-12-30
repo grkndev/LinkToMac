@@ -46,7 +46,8 @@ export function useFileHistory() {
 
   const clear = useCallback(() => {
     SelfAdb.clearFileHistory().catch(() => {});
-    setItems([]);
+    // A file that waits for the local network is still going to be sent, so it stays (native keeps it too).
+    setItems((prev) => (prev ?? []).filter((e) => e.status === 'waitForLan'));
   }, []);
 
   const open = useCallback((entry: FileTransferEntry) => {
@@ -66,5 +67,9 @@ export function useFileHistory() {
     SelfAdb.cancelFileSend().catch(() => {});
   }, []);
 
-  return { items, clear, open, retry, cancel };
+  const cancelWaiting = useCallback((entry: FileTransferEntry) => {
+    SelfAdb.cancelWaitingFile(entry.id).catch(() => {});
+  }, []);
+
+  return { items, clear, open, retry, cancel, cancelWaiting };
 }

@@ -12,6 +12,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
@@ -19,9 +20,11 @@ import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.StatFs
 import android.os.SystemClock
 import android.provider.Settings
 import android.net.Uri
@@ -43,6 +46,27 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import expo.modules.selfadb.quic.FileTransportChoice
+import expo.modules.selfadb.quic.LanDoubt
+import expo.modules.selfadb.quic.LanWait
+import expo.modules.selfadb.quic.MediaStorePendingStore
+import expo.modules.selfadb.quic.PendingJournal
+import expo.modules.selfadb.quic.PeerCaps
+import expo.modules.selfadb.quic.QuicAction
+import expo.modules.selfadb.quic.QuicCaps
+import expo.modules.selfadb.quic.QuicControl
+import expo.modules.selfadb.quic.QuicCore
+import expo.modules.selfadb.quic.QuicFileInbound
+import expo.modules.selfadb.quic.QuicFileReceiver
+import expo.modules.selfadb.quic.QuicFallback
+import expo.modules.selfadb.quic.QuicFileSender
+import expo.modules.selfadb.quic.QuicFileStream
+import expo.modules.selfadb.quic.QuicGate
+import expo.modules.selfadb.quic.QuicKind
+import expo.modules.selfadb.quic.QuicManager
+import expo.modules.selfadb.quic.QuicParse
+import expo.modules.selfadb.quic.QuicRejectReason
+import expo.modules.selfadb.quic.QuicSelfTest
 
 /**
  * What caught a clip. The shell daemon is the only source that sees a copy on its own; every
@@ -73,7 +97,9 @@ class ClipForegroundService : Service() {
   private var bridge: ClipBridge? = null
   /** The secret [bridge] was built with, to detect a daemon relaunch under a fresh secret. */
   @Volatile private var bridgeSecret: String? = null
-  private var conn: ConnectionManager? = null
+  /** The ONE live connection. Never assign a manager directly: go through the holder (see [ConnectionHolder] for the race it closes). */
+  private val connHolder = ConnectionHolder<ConnectionManager> { it.shutdown() }
+  private val conn: ConnectionManager? get() = connHolder.get()
   private var bleAdvertiser: BleAdvertiser? = null
   /** Reads + live-observes the SMS store, forwarding to the Mac over the `sms` channel. Started
    *  only when the user enabled message mirroring AND granted READ_SMS. */
@@ -88,7 +114,10 @@ class ClipForegroundService : Service() {
 
   /** Reassembles chunked inbound `file` transfers from the Mac (streamed to a temp file, never
    *  held whole in memory). */
-  private val fileInbox by lazy { FileInbox(File(cacheDir, INBOX_DIR)) { ClipBus.log(it) } }
+  private val fileInbox by lazy {
+    // Joined with the QUIC receiver (stage 2.7): a half-received file continues on the other path, in either direction.
+    FileInbox(File(cacheDir, INBOX_DIR), bridge = quicFileReceiver) { ClipBus.log(it) }.also { quicFileReceiver.wsPartials = it }
+  }
 
   /** Notification id for the next received file; incremented so arrivals stack. */
   private var fileNotifId = FILE_NOTIF_ID_BASE
@@ -158,6 +187,8 @@ class ClipForegroundService : Service() {
     super.onCreate()
     startInForeground()
     registerBatteryReceiver()
+    // Our own forgotten pending rows (a QUIC file whose transfer never came back) are cleaned at every start: MediaStore's own expiry cannot be set.
+    quicFileExecutor.execute { quicFileReceiver.sweep() }
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -176,7 +207,7 @@ class ClipForegroundService : Service() {
       bridge = null
     }
     if (bridge == null) {
-      ClipBus.log("service: starting bridge on :$port")
+      ClipBus.log("service: starting bridge on :$port") // log-privacy: ok — the daemon bridge's own loopback port, not an address of anyone
       bridgeSecret = daemonSecret
       bridge = ClipBridge(
         port = port,
@@ -245,6 +276,12 @@ class ClipForegroundService : Service() {
     // The notification's Cancel button for an outgoing transfer. Handled on the main thread, so
     // it only flips a flag and wakes the sender; the send loop does the actual stopping.
     if (intent?.action == ACTION_CANCEL_TRANSFER) cancelShare()
+    if (intent?.action == ACTION_CANCEL_RECEIVE) quicInbound?.cancelAll()
+    if (intent?.action == ACTION_CANCEL_WAITING) {
+      intent.getStringExtra(EXTRA_HISTORY_ID)?.let { lanWait.cancel(it)?.staged?.delete() }
+    }
+    // Debug builds only: the on-device QUIC check, started from `adb` (the action does nothing in a release build).
+    if (intent?.action == ACTION_QUIC_SELFTEST && debuggable) runQuicSelfTest(intent.getStringExtra(EXTRA_TAMPER))
     return START_STICKY
   }
 
@@ -323,17 +360,14 @@ class ClipForegroundService : Service() {
 
   /** (Re)apply persisted config, replacing any running connection. */
   fun reloadConnection() {
-    conn?.shutdown()
-    conn = null
-    maybeStartConnection()
+    connHolder.replace { buildConnection() }
   }
 
   /** Unpair: drop the persisted config and the live connection. Stays disconnected
    *  (including across START_STICKY restarts) until a new pairing is pushed. */
   fun clearRelayConfig() {
     clearConfig(this)
-    conn?.shutdown()
-    conn = null
+    connHolder.clear()
     bleAdvertiser?.stop() // room is gone -> nothing to advertise
     bleAdvertiser = null
     ClipBus.relay("disconnected", false, null)
@@ -341,12 +375,16 @@ class ClipForegroundService : Service() {
   }
 
   private fun maybeStartConnection() {
-    if (conn != null) return
+    connHolder.ensure { buildConnection() }
+  }
+
+  /** Builds and starts a manager from the persisted config, or null when nothing is configured. Called only through [connHolder]. */
+  private fun buildConnection(): ConnectionManager? {
     val p = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    val room = p.getString("room", null) ?: return
+    val room = p.getString("room", null) ?: return null
     // Fail closed: without the pairing key we can't E2E-encrypt, so don't connect. The JS
     // pairing context re-pushes setRelay(...key) on launch, which then starts us.
-    val key = p.getString("key", null) ?: run { ClipBus.log("relay: waiting for pairing key"); return }
+    val key = p.getString("key", null) ?: run { ClipBus.log("relay: waiting for pairing key"); return null }
     val url = p.getString("url", null) ?: ""
     val token = p.getString("token", null) ?: ""
     val lanEnabled = p.getBoolean("lanEnabled", true)
@@ -355,10 +393,10 @@ class ClipForegroundService : Service() {
     val lanReady = lanEnabled && lanPort > 0
     if (url.isEmpty() && !lanReady) {
       ClipBus.log("connection: nothing configured (no relay, LAN off)")
-      return
+      return null
     }
     ClipBus.log("connection starting (relay=${if (url.isEmpty()) "none" else "on"}, lan=${if (lanReady) lanPort else "off"})")
-    conn = ConnectionManager(
+    return ConnectionManager(
       context = this,
       relayUrl = url,
       token = token,
@@ -374,10 +412,14 @@ class ClipForegroundService : Service() {
       onStatReceived = { json ->
         ClipBus.macStat(json)
         rememberMacName(json)
+        rememberMacCaps(json)
+        rememberLanHints(json)
         handleMediaCommand(json)
+        resumeWaiting() // the Mac's `caps` arrive in a stat, a moment after the LAN link itself
       },
       onFileReceived = { bytes -> applyFile(bytes) },
       onSmsReceived = { json -> handleInboundSms(json) },
+      onCmdReceived = { action -> handleInboundCmd(action) },
       onStatus = { transport, status, peerOnline, error, attempt ->
         ClipBus.relay(status, peerOnline, error, transport, attempt)
         updateNotification(peerOnline)
@@ -389,8 +431,16 @@ class ClipForegroundService : Service() {
           sms?.backfill()
           pushMediaSnapshot()
         }
+        if (!peerOnline) macCaps.peerWentOffline()
         lastPeerOnline = peerOnline
+        resumeWaiting()
       },
+      // A QUIC session needs the LAN-direct link: when it goes away the session ends (stage 1.8).
+      onLanLost = { quicManager?.linkLost() },
+      // The last Mac address that joined: tried the moment Wi-Fi is up, before mDNS has answered (a campus Wi-Fi dropped its multicast).
+      rememberedLan = p.getString(PREF_LAST_LAN, null),
+      onLanRemember = { lanHost, lanPort -> rememberLan(lanHost, lanPort) },
+      discoveryEnabled = !(debuggable && p.getBoolean(PREF_DEBUG_NO_MDNS, false)),
       log = { ClipBus.log(it) },
     ).also { it.start() }
   }
@@ -490,6 +540,12 @@ class ClipForegroundService : Service() {
             clearTransferProgress(TRANSFER_IN_NOTIF_ID)
             nackFrame(frame, "Your phone couldn't accept it")
           }
+          is FileInbox.Result.DoneInPlace -> {
+            // The last chunk landed in a QUIC partial's own pending row, which is published: nothing to copy, nothing to delete.
+            clearTransferProgress(TRANSFER_IN_NOTIF_ID)
+            recordSavedFile(FileSink.sanitize(result.name, result.mime), Uri.parse(result.uri), result.mime, result.dir, result.size)
+            ackFrame(frame)
+          }
           is FileInbox.Result.Done -> {
             clearTransferProgress(TRANSFER_IN_NOTIF_ID)
             val done = result.completed
@@ -586,13 +642,18 @@ class ClipForegroundService : Service() {
       ))
       return false
     }
+    recordSavedFile(display, uri, mime, dir, source.length())
+    return true
+  }
+
+  /** A received file is in Downloads (by the WebSocket path or by QUIC): put it in the history and announce it. */
+  private fun recordSavedFile(display: String, uri: Uri, mime: String, dir: String?, size: Long) {
     FileHistory.record(this, HistoryEntry(
-      direction = "in", name = display, dir = FileSink.sanitizeDir(dir).ifEmpty { null }, size = source.length(),
+      direction = "in", name = display, dir = FileSink.sanitizeDir(dir).ifEmpty { null }, size = size,
       mime = mime, ts = System.currentTimeMillis(), status = "done", progress = 100, uri = uri.toString(),
     ))
-    ClipBus.log("file saved to Downloads (${source.length()} B)")
+    ClipBus.log("file saved to Downloads ($size B)")
     postReceivedNotification(display, uri, mime, FileSink.sanitizeDir(dir).substringBefore('/').ifEmpty { null })
-    return true
   }
 
   private var receivedCount = 0
@@ -611,32 +672,39 @@ class ClipForegroundService : Service() {
     receivedCount++
     if (receivedCount == 1) {
       receivedTop = top
-      postFileNotification("Saved from your Mac", display, uri, mime, RECEIVED_NOTIF_ID)
+      receivedPosts.submit { postFileNotification("Saved from your Mac", display, uri, mime, RECEIVED_NOTIF_ID) }
       return
     }
     if (receivedTop != top) receivedTop = null // the burst spans folders (or mixes folder and loose files)
     val body = receivedTop?.let { "$receivedCount files in $it" } ?: "$receivedCount files"
-    postFileNotification("Saved from your Mac", body, null, "*/*", RECEIVED_NOTIF_ID)
+    receivedPosts.submit { postFileNotification("Saved from your Mac", body, null, "*/*", RECEIVED_NOTIF_ID) }
   }
+
+  /** Android silently drops an app's notification updates beyond about five a second: a folder of 50 small files ended at "16 files". */
+  private val receivedPosts = LatestOnly(
+    now = SystemClock::elapsedRealtime,
+    schedule = { delayMs, run -> Handler(Looper.getMainLooper()).postDelayed(run, delayMs) },
+  )
 
   /** Last post time per progress notification, so a fast transfer doesn't hammer the notification
    *  manager — it rate-limits updates, and at 640 KiB a chunk a LAN transfer can fire dozens a
    *  second. Keyed by notification id; there is one per direction. */
-  private val lastProgressPost = HashMap<Int, Long>()
+  private val lastProgressPost = java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
   /**
    * Show (or update) the progress bar for a transfer in flight. Throttled to
-   * [PROGRESS_THROTTLE_MS], except for the final step, which always posts so the bar visibly
-   * reaches the end instead of stopping at whatever the last throttled update showed.
+   * [PROGRESS_THROTTLE_MS], except for the final step of what we SEND, which always posts so the bar visibly
+   * reaches the end instead of stopping at whatever the last throttled update showed. (A received file's bar goes
+   * away at that point, and a folder of small ones would post a final step for each: see [receivedPosts].)
    *
    * Its own low-importance channel: this is a running status, not an event, and it must never
    * make a sound or a heads-up on every file.
    */
   private fun postTransferProgress(
-    notifId: Int, title: String, name: String, done: Int, total: Int, cancellable: Boolean = false,
+    notifId: Int, title: String, name: String, done: Int, total: Int, cancelAction: String? = null,
   ) {
     val now = SystemClock.elapsedRealtime()
-    val complete = done >= total
+    val complete = done >= total && notifId == TRANSFER_OUT_NOTIF_ID
     if (!complete && now - (lastProgressPost[notifId] ?: 0L) < PROGRESS_THROTTLE_MS) return
     lastProgressPost[notifId] = now
 
@@ -652,7 +720,7 @@ class ClipForegroundService : Service() {
       @Suppress("DEPRECATION") Notification.Builder(this)
     }
     val percent = if (total > 0) done * 100 / total else 0
-    if (cancellable) builder.addAction(cancelTransferAction())
+    cancelAction?.let { builder.addAction(cancelTransferAction(it)) }
     nm.notify(
       notifId,
       builder
@@ -669,24 +737,23 @@ class ClipForegroundService : Service() {
     )
   }
 
-  /** "Cancel" on the outgoing progress notification. A `getService` PendingIntent to our own
+  /** "Cancel" on a progress notification ([action] says which direction). A `getService` PendingIntent to our own
    *  already-running foreground service: the Android 12+ notification-trampoline ban is about
    *  activities started from a service, not this. */
-  private fun cancelTransferAction(): Notification.Action =
+  private fun cancelTransferAction(action: String): Notification.Action =
     Notification.Action.Builder(
       Icon.createWithResource(this, R.drawable.ic_stat_link),
       "Cancel",
       PendingIntent.getService(
         this,
         REQ_CANCEL_TRANSFER,
-        Intent(this, ClipForegroundService::class.java).setAction(ACTION_CANCEL_TRANSFER),
+        Intent(this, ClipForegroundService::class.java).setAction(action),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       ),
     ).build()
 
   /** Take the progress bar down — on completion, on failure, and on a rejected chunk. */
   private fun clearTransferProgress(notifId: Int) {
-    lastProgressPost.remove(notifId)
     (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(notifId)
   }
 
@@ -747,6 +814,37 @@ class ClipForegroundService : Service() {
    *  start of each batch, so a Cancel can only ever stop the batch the user was looking at. */
   @Volatile private var shareCancelled = false
 
+  /** Files too big for the relay that wait for the LAN (stage 2.8). */
+  private val lanWait: LanWait<SendItem> by lazy {
+    LanWait(
+      rows = { FileHistory.list(this) },
+      record = { FileHistory.record(this, it) },
+      rebuild = { row -> row.source?.let { uriItem(Uri.parse(it), row.name, row.mime, row.dir, row.size, it).withHistoryId(row.id) } },
+    )
+  }
+
+  /** Which path a file of [size] bytes takes right now (stage 2.1's rule, plus the "it spoke QUIC a moment ago" of stage 2.8). */
+  private fun transportFor(size: Long): FileTransportChoice = FileTransportChoice.choose(
+    if (ClipBus.onLan()) FileTransportChoice.Link.LAN else FileTransportChoice.Link.RELAY, macCaps.caps, size, isClipboardImage = false,
+  ).orWait(macCaps.lastSpokeQuic)
+
+  /** Sends what waits for the LAN once QUIC is possible again: the same rows, the same transfer ids, so each continues where it stopped. Cheap to
+   *  call on every link change and stat; it runs on [shareExec], so a running batch finishes first and one file is never taken twice. */
+  private fun resumeWaiting() {
+    if (!quicAvailable()) return
+    try {
+      shareExec.execute {
+        if (conn == null) return@execute
+        val items = lanWait.take(ready = quicAvailable()).map { it.second }
+        if (items.isEmpty()) return@execute
+        ClipBus.log("files: the LAN is back, continuing ${items.size} waiting file(s)")
+        sendShared(items, FileFrame.DISP_SAVE, resumed = true)
+      }
+    } catch (e: java.util.concurrent.RejectedExecutionException) {
+      // The service is going down; the rows keep waiting for the next start.
+    }
+  }
+
   /** Stop the outgoing batch: nothing more is read or sent, and a sender blocked on the ack window
    *  (or the final drain) is woken at once — the same over-release trick a nack uses. There is no
    *  `cancel` frame: an old peer would parse an unknown `op` as a data chunk, so the Mac simply
@@ -775,7 +873,10 @@ class ClipForegroundService : Service() {
       val path = paths[i]
       if (path.isNotEmpty()) {
         val file = File(path)
-        SendItem(name, mime, null, file.length(), file.lastModified() / 1000, { file.inputStream() }, staged = file)
+        SendItem(
+          name, mime, null, file.length(), file.lastModified() / 1000, { file.inputStream() }, staged = file,
+          openFd = { android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY) },
+        )
       } else {
         val uri = uris.getOrNull(i)?.let(Uri::parse) ?: return@mapNotNull null
         uriItem(uri, name, mime, null, sizes?.getOrNull(i) ?: -1L)
@@ -794,6 +895,7 @@ class ClipForegroundService : Service() {
         contentResolver.openInputStream(uri) ?: throw java.io.IOException("no stream for $uri")
       },
       source = source,
+      openFd = { contentResolver.openFileDescriptor(uri, "r") ?: throw java.io.IOException("no descriptor for $uri") },
     )
   }
 
@@ -818,7 +920,7 @@ class ClipForegroundService : Service() {
     return size to modified
   }
 
-  private fun SendItem.withHistoryId(id: String) = SendItem(name, mime, dir, size, mtime, open, staged, source, id)
+  private fun SendItem.withHistoryId(id: String) = SendItem(name, mime, dir, size, mtime, open, staged, source, id, openFd)
 
   /** Turn picker results into [SendItem]s: each file streams straight from its URI, a folder is
    *  walked (keeping its structure as `dir`). Returns the items plus anything left out and why.
@@ -844,6 +946,7 @@ class ClipForegroundService : Service() {
             size = w.doc.size, mtime = w.doc.modified,
             open = { contentResolver.openInputStream(docUri) ?: throw java.io.IOException("no stream for $docUri") },
             source = docUri.toString(),
+            openFd = { contentResolver.openFileDescriptor(docUri, "r") ?: throw java.io.IOException("no descriptor for $docUri") },
           )
         }
       } catch (e: Exception) {
@@ -874,12 +977,13 @@ class ClipForegroundService : Service() {
   /** Send what the user picked from the share sheet, then delete every staged copy. Toasts the
    *  outcome once, however many files there were: this is a fire-and-forget action with no app UI
    *  to update, and one toast per file would flash past unread. */
-  private fun sendShared(items: List<SendItem>, disp: String, problems: List<String> = emptyList()) {
+  private fun sendShared(items: List<SendItem>, disp: String, problems: List<String> = emptyList(), resumed: Boolean = false) {
     shareCancelled = false
     try {
       val link = conn
       when {
-        link == null || !ClipBus.peerOnline() -> toastOnMain(NOT_CONNECTED)
+        // A resumed file has its row already: if the link went away again just now, [sendAsFile] parks it again.
+        link == null || (!resumed && !ClipBus.peerOnline()) -> toastOnMain(NOT_CONNECTED)
         disp == FileFrame.DISP_SAVE -> toastOnMain(sendAllAsFiles(link, items, problems))
         else -> {
           // The clipboard holds one image, so there is nothing to batch: the clipboard entry
@@ -899,8 +1003,10 @@ class ClipForegroundService : Service() {
       ClipBus.log("share send failed (${e.javaClass.simpleName})")
       toastOnMain("Couldn't send that")
     } finally {
-      items.forEach { it.staged?.delete() }
+      // A waiting file still needs its staged copy.
+      items.mapNotNull { it.staged }.forEach { copy -> if (!lanWait.anyHeld { it.staged == copy }) copy.delete() }
     }
+    resumeWaiting() // the LAN may have come back between a file's break and its pause
   }
 
   /** Send files one after another under ONE progress notification — the bar is the whole batch's
@@ -912,6 +1018,7 @@ class ClipForegroundService : Service() {
     val totalChunks = chunkCounts.sum()
     var chunksBefore = 0
     var sent = 0
+    var waiting = 0
     var cancelled = false
     val failures = ArrayList<String>()
 
@@ -930,6 +1037,7 @@ class ClipForegroundService : Service() {
       rows[i] = FileHistory.record(this, rows[i].copy(status = status, error = error, progress = progress ?: rows[i].progress), persist)
     }
 
+    val gate = ProgressGate(now = SystemClock::elapsedRealtime)
     var stoppedAt = files.size
     try {
       for ((i, f) in files.withIndex()) {
@@ -937,23 +1045,23 @@ class ClipForegroundService : Service() {
         val title = if (files.size > 1) "Sending ${i + 1}/${files.size} to your Mac" else "Sending to your Mac"
         val before = chunksBefore
         mark(i, "active", progress = 0)
-        var lastEmit = 0L
         val failure = sendAsFile(link, f) { chunk, count ->
           val pct = chunk * 100 / count
           postTransferProgress(
-            TRANSFER_OUT_NOTIF_ID, title, "${f.name} ($pct%)", before + chunk, totalChunks, cancellable = true,
+            TRANSFER_OUT_NOTIF_ID, title, "${f.name} ($pct%)", before + chunk, totalChunks, cancelAction = ACTION_CANCEL_TRANSFER,
           )
           // Progress for the Files screen, throttled; in memory only (a status change persists).
-          val now = SystemClock.elapsedRealtime()
-          if (chunk >= count || now - lastEmit >= 300) {
-            lastEmit = now
-            mark(i, "active", progress = pct, persist = false)
-          }
+          if (gate.pass()) mark(i, "active", progress = pct, persist = false)
         }
         chunksBefore += chunkCounts[i]
         if (failure == null) {
           sent++
           mark(i, "done", progress = 100)
+        } else if (failure == WAITING) {
+          // Not an error and not in the way: the next files go on, this one continues when the LAN is back.
+          waiting++
+          lanWait.park(rows[i], f.withHistoryId(rows[i].id))
+          ClipBus.log("files: a file is waiting for the LAN")
         } else if (failure == CANCELLED) {
           cancelled = true
           mark(i, "cancelled")
@@ -979,6 +1087,8 @@ class ClipForegroundService : Service() {
     val note = if (problems.isEmpty()) "" else " · ${problems.first()}" + if (problems.size > 1) " (+${problems.size - 1} more)" else ""
     return when {
       cancelled -> "Cancelled — $sent of ${files.size} sent"
+      waiting == files.size -> if (waiting == 1) "${files[0].name} is waiting for your Mac's Wi-Fi" else "$waiting files are waiting for your Mac's Wi-Fi"
+      waiting > 0 -> "$sent of ${files.size} saved on your Mac · $waiting waiting for Wi-Fi$note"
       files.size == 1 -> if (sent == 1) "Saved ${files[0].name} on your Mac$note" else failures.first()
       failures.isEmpty() -> "Saved $sent files on your Mac$note"
       sent == 0 -> failures.first()
@@ -1019,7 +1129,46 @@ class ClipForegroundService : Service() {
     val name = item.name
     val total = item.size
     if (total <= 0L) return "$name is empty"
-    if (total > FileFrame.MAX_TRANSFER_BYTES) return "$name is too large"
+    // Which path this file takes (stage 2.1's rule, acted on since stage 2.5). A fixed sentence in the log: nothing about the file or the peer.
+    val verdict = transportFor(total)
+    ClipBus.log("files: transport choice ${verdict.logWord}")
+    when (verdict) {
+      FileTransportChoice.QUIC -> {
+        // No size limit here. When no session can be had the file still goes the old way if that way can carry it.
+        // A file only QUIC can carry settles and tries once more even when there was no session at all (stage 2.8): right after the LAN comes
+        // back the link state can be stale for a moment, and there is no other path to try.
+        val tooBigForWs = total > FileFrame.MAX_TRANSFER_BYTES
+        var reached = 0 // chunks, over both attempts
+        val counted = { chunk: Int, of: Int -> reached = maxOf(reached, chunk); onChunk(chunk, of) }
+        val sent = sendOverQuic(item, counted)
+        when {
+          sent is QuicSend.Done -> return sent.failure
+          sent == QuicSend.LinkLost || tooBigForWs -> {
+            // Stage 2.7: the stream broke part way. The Mac keeps what it got; which path is right NOW decides what happens.
+            when (QuicFallback.settle({ transportFor(total) }, { shareCancelled })) {
+              QuicFallback.Settled.WS -> ClipBus.log("files: the link moved to the relay, continuing over the WebSocket path")
+              QuicFallback.Settled.QUIC -> when (val again = sendOverQuic(item, counted)) {
+                is QuicSend.Done -> return again.failure
+                QuicSend.Unavailable, QuicSend.LinkLost ->
+                  return when {
+                    transportFor(total) == FileTransportChoice.WAIT_FOR_LAN -> WAITING
+                    tooBigForWs && waitsAfterDoubt(link, item, reached.toLong() * FileFrame.CHUNK_RAW_BYTES) -> WAITING
+                    shareCancelled -> CANCELLED
+                    sent == QuicSend.Unavailable -> "$name needs your Mac on the same Wi-Fi"
+                    else -> MAC_STOPPED
+                  }
+              }
+              QuicFallback.Settled.WAIT_FOR_LAN -> return WAITING
+              QuicFallback.Settled.TOO_LARGE -> return "$name is too large"
+              QuicFallback.Settled.CANCELLED -> return CANCELLED
+            }
+          }
+        }
+      }
+      FileTransportChoice.WAIT_FOR_LAN -> return WAITING
+      FileTransportChoice.TOO_LARGE -> return "$name is too large"
+      FileTransportChoice.WS -> if (total > FileFrame.MAX_TRANSFER_BYTES) return "$name is too large"
+    }
     val count = item.chunkCount
     val id = item.transferId
     val t = Transfer(id)
@@ -1088,6 +1237,58 @@ class ClipForegroundService : Service() {
     } finally {
       transfer = null
     }
+  }
+
+  /** The file over a QUIC stream (stage 2.5): the same contract as the WebSocket loop (`null` = delivered, else a sentence; [CANCELLED] and
+   *  [MAC_STOPPED] mean what they mean there), or [QuicSend.Unavailable] when no session could be had and nothing was sent. */
+  private fun sendOverQuic(item: SendItem, onChunk: (sent: Int, count: Int) -> Unit): QuicSend {
+    val openFd = item.openFd ?: return QuicSend.Unavailable // an item that cannot give a descriptor stays on the WebSocket path
+    quic()
+    val sender = quicSender ?: return QuicSend.Unavailable
+    val count = item.chunkCount
+    val header = QuicFileStream.Header(item.dir, item.transferId, item.mime, item.mtime, item.name, item.size)
+    ClipBus.log("share -> Mac file over QUIC (${item.size} B)")
+    val outcome = sender.send(
+      header,
+      openFd = { openFd().detachFd() },
+      isCancelled = { shareCancelled },
+      onProgress = { done -> onChunk(QuicFileSender.chunksFor(done, count, FileFrame.CHUNK_RAW_BYTES), count) },
+    )
+    return when (outcome) {
+      is QuicFileSender.Outcome.Delivered -> { onChunk(count, count); QuicSend.Done(null) }
+      QuicFileSender.Outcome.Cancelled -> QuicSend.Done(CANCELLED)
+      QuicFileSender.Outcome.Broke -> QuicSend.LinkLost
+      QuicFileSender.Outcome.Unreadable -> QuicSend.Done("Couldn't read ${item.name}")
+      QuicFileSender.Outcome.NoSession -> QuicSend.Unavailable
+      is QuicFileSender.Outcome.Refused -> QuicSend.Done(
+        when (outcome.code) {
+          // Somebody at the Mac stopped it: the same end as our own Cancel, for the whole batch (stage 2.9).
+          QuicFileStream.WireError.CANCELLED -> CANCELLED
+          QuicFileStream.WireError.SPACE -> "${item.name}: your Mac is out of space"
+          QuicFileStream.WireError.BUSY, QuicFileStream.WireError.TOO_MANY -> "${item.name}: your Mac is busy receiving files"
+          else -> "${item.name}: your Mac couldn't save it"
+        },
+      )
+    }
+  }
+
+  /** Two QUIC attempts failed although the link still reads LAN: reconnects it and says whether the file waits ([LanDoubt]). */
+  private fun waitsAfterDoubt(link: ConnectionManager, item: SendItem, reached: Long): Boolean {
+    val before = link.lanJoins
+    link.recheckLan()
+    val answered = LanDoubt.awaitAnswer(before, joins = { link.lanJoins }, isCancelled = { shareCancelled })
+    if (shareCancelled) return false
+    ClipBus.log(if (answered) "files: the Mac answers but QUIC does not get through" else "files: the Mac does not answer, waiting for it")
+    return lanDoubt.mayWait(item.transferId, reached, answered)
+  }
+
+  /** How a QUIC attempt ended for [sendAsFile]: a verdict ([failure] null = delivered) or "no session, nothing was sent". */
+  private sealed class QuicSend {
+    class Done(val failure: String?) : QuicSend()
+    object Unavailable : QuicSend()
+
+    /** The stream broke part way (stage 2.7): the caller asks which path the file takes now. */
+    object LinkLost : QuicSend()
   }
 
   /** Read until [buf] is full or the stream ends — `InputStream.read` is allowed to return
@@ -1230,6 +1431,108 @@ class ClipForegroundService : Service() {
   /** Note the Mac's name off its `stat` frame, so the Direct Share entries can say whose Mac this
    *  is instead of a generic "your Mac". Persisted (the shortcuts outlive the process) and only
    *  re-pushed when it actually changed — a `stat` arrives on every battery tick. */
+  /** What the Mac told us it can do (`stat.caps`, stage 1.4). Empty until a stat with `caps` arrives, so an old Mac is "not supported". */
+  private val macCaps = PeerCaps()
+
+  /** The one gate for anything that needs QUIC: connected over the LAN-direct link AND the Mac speaks `q1`. (The UI uses it from stage 1.8.) */
+  fun quicAvailable(): Boolean = macCaps.quicAvailable(ClipBus.onLan())
+
+  /** The `caps` of a Mac `stat`. A stat without a usable `caps` leaves what is known alone. */
+  private fun rememberMacCaps(json: String) {
+    val stat = try { JSONObject(json) } catch (e: Exception) { return }
+    macCaps.applyStat(stat)
+  }
+
+  /** The Mac's own LAN addresses (`stat.lan`): handed to the connection, which tries them when it is on Wi-Fi without a LAN link. */
+  private fun rememberLanHints(json: String) {
+    val stat = try { JSONObject(json) } catch (e: Exception) { return }
+    val update = StatLan.parse(stat)
+    if (update is StatLan.Update.Hints) conn?.offerLanHints(update.hints)
+  }
+
+  /** Persists the address of a LAN link that authenticated (memory of the last good Mac address; never logged). */
+  private fun rememberLan(lanHost: String, lanPort: Int) {
+    val p = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    val now = "$lanHost:$lanPort"
+    if (p.getString(PREF_LAST_LAN, null) != now) p.edit().putString(PREF_LAST_LAN, now).apply()
+  }
+
+  /** Debug builds only (via the debug receiver): switch mDNS off/on and reconnect, to prove the other ways of finding the Mac. */
+  fun debugSetDiscovery(on: Boolean) {
+    if (!debuggable) return
+    getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(PREF_DEBUG_NO_MDNS, !on).apply()
+    ClipBus.log("lan-debug: mDNS discovery ${if (on) "on" else "off"}")
+    reloadConnection()
+  }
+
+  /** Debug builds only: one log line saying which link is active (so a script need not infer it from older log lines). */
+  fun debugLogLink() {
+    if (!debuggable) return
+    ClipBus.log("lan-debug: link is ${if (ClipBus.onLan()) "lan" else "not lan"}")
+  }
+
+  /**
+   * Debug builds only: send a file that a script staged in `cacheDir/outbox` (`adb shell run-as <pkg> cp …`) to the Mac, exactly as the share
+   * sheet's "Send as a File" would. Lets `scripts/files-ui-check.sh` keep a transfer in progress long enough to look at the Files screen.
+   */
+  fun debugSendFile(fileName: String) {
+    if (!debuggable) return
+    val file = File(File(cacheDir, "outbox"), File(fileName).name) // same folder ShareActivity stages into
+    if (!file.isFile) { ClipBus.log("files-debug: nothing staged to send"); return }
+    ClipBus.log("files-debug: sending a staged file (${file.length() / 1_000_000} MB)")
+    submitShare(this, listOf(ShareRef(file.absolutePath, Uri.fromFile(file), file.name, "application/octet-stream", file.length())), FileFrame.DISP_SAVE)
+  }
+
+  /**
+   * Debug builds only (stage 2.9): send every file staged in `cacheDir/outbox/<dirName>` as ONE batch that keeps the folder, as "Send folder" does.
+   */
+  fun debugSendFolder(dirName: String) {
+    if (!debuggable) return
+    val root = File(File(cacheDir, "outbox"), File(dirName).name)
+    val items = root.listFiles().orEmpty().filter { it.isFile }.sortedBy { it.name }.map { f ->
+      SendItem(
+        name = f.name, mime = "application/octet-stream", dir = root.name, size = f.length(), mtime = f.lastModified() / 1000,
+        open = { f.inputStream() }, staged = f,
+        openFd = { android.os.ParcelFileDescriptor.open(f, android.os.ParcelFileDescriptor.MODE_READ_ONLY) },
+      )
+    }
+    if (items.isEmpty()) { ClipBus.log("files-debug: nothing staged to send"); return }
+    ClipBus.log("files-debug: sending a staged folder (${items.size} files)")
+    shareExec.execute { sendShared(items, FileFrame.DISP_SAVE) }
+  }
+
+  /** Debug builds only (stage 2.9): the receiving bar's Cancel button, and a line with the number of half-received files. */
+  fun debugCancelReceive() { if (debuggable) quicInbound?.cancelAll() }
+  fun debugLogPartials() { if (debuggable) ClipBus.log("files-debug: partials=${quicFileReceiver.partials().size}") }
+
+  /**
+   * Debug builds only (stage 2.3): asks the Mac's Debug build to push a test file (`size` bytes of a fixed pattern) over the QUIC session that
+   * `runQuicSelfTest("file")` holds open. The file arrives through the real receiver; the Mac's verdict is logged as `quic-file-pull: PUSHED …`.
+   */
+  fun debugPullFile(size: Long, id: String) {
+    if (!debuggable) return
+    val sent = quicManager?.sendSessionLine("PUSH $size $id pull-$id.bin") == true
+    ClipBus.log(if (sent) "quic-file-pull: requested ${size / 1_000_000} MB" else "quic-file-pull: FAIL no session (start one with the file self-test)")
+  }
+
+  /**
+   * Debug builds only (stage 2.4): pushes a test file (`size` bytes of the fixed pattern) TO THE MAC over the QUIC session that `runQuicSelfTest("file")`
+   * holds open. The Mac's receiver writes it; the verdict is logged as `quic-file-push: SENT …` (fixed words and numbers).
+   */
+  fun debugPushFile(size: Long, id: String) {
+    if (!debuggable) return
+    val sent = quicManager?.debugSendTestFile(size, id) == true
+    ClipBus.log(if (sent) "quic-file-push: sending ${size / 1_000_000} MB" else "quic-file-push: FAIL no session (start one with the file self-test)")
+  }
+
+  /** Debug builds only: forget the remembered Mac address and reconnect. */
+  fun debugForgetLan() {
+    if (!debuggable) return
+    getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(PREF_LAST_LAN).apply()
+    ClipBus.log("lan-debug: remembered address forgotten")
+    reloadConnection()
+  }
+
   private fun rememberMacName(json: String) {
     val name = try {
       JSONObject(json).optString("name").takeIf { it.isNotBlank() }
@@ -1263,11 +1566,15 @@ class ClipForegroundService : Service() {
     val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
     val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
       status == BatteryManager.BATTERY_STATUS_FULL
-    return JSONObject()
+    val stat = JSONObject()
       .put("level", pct)
       .put("charging", charging)
       .put("name", deviceName())
-      .toString()
+    // Stage 1.4/1.7: tell the Mac this phone speaks `q1` — true when the Rust client is in this build (an x86 emulator, or a build made
+    // without `build-so.sh`, has no libquic_core.so and must not claim it).
+    val caps = QuicCaps.advertised(QuicCore.isAvailable())
+    if (caps.isNotEmpty()) stat.put("caps", org.json.JSONArray(caps))
+    return stat.toString()
   }
 
   /** User-set device name (Settings.Global "device_name") when available, else the hardware model. */
@@ -1368,6 +1675,197 @@ class ClipForegroundService : Service() {
     receiveSmsReply(addr, body, corr)
   }
 
+  /**
+   * A decrypted `cmd` from the Mac (QUIC plan stage 1.2), from whichever link is active. A JSON object goes to the QUIC control
+   * dispatcher (stage 1.3 wires it in; until then it is only logged); a plain string is an unknown action and is ignored. It never
+   * answers and never acts on an unknown action. Only lengths are logged: an action can carry a session id, a port or a token.
+   */
+  private fun handleInboundCmd(action: String) {
+    InboundCmd.route(
+      action,
+      onJson = { dispatchCmdJson(it) },
+      onIgnored = { kind, length ->
+        val what = if (kind == InboundCmd.Kind.EMPTY) "empty" else "unknown"
+        ClipBus.log("cmd: ignored $what action ($length chars)")
+      },
+    )
+  }
+
+  private val debuggable: Boolean
+    get() = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+
+  /** The phone's QUIC session host (stage 1.7), made on the first `q.*` action or debug request; nothing runs before that. */
+  @Volatile
+  private var quicManager: QuicManager? = null
+
+  /** One thread for everything the QUIC file receiver does: a MediaStore call can take tens of milliseconds and must not stall the Rust client's thread. */
+  private val quicFileExecutor by lazy { Executors.newSingleThreadExecutor { Thread(it, "quic-files").apply { isDaemon = true } } }
+
+  /** The rules for a file the Mac pushes over QUIC (stage 2.3): the pending MediaStore row, the register in `noBackupFilesDir`, free space. */
+  private val quicFileReceiver by lazy {
+    QuicFileReceiver(
+      store = MediaStorePendingStore(this),
+      journal = PendingJournal(File(File(noBackupFilesDir, INBOX_DIR), "journal.json")),
+      freeBytes = { StatFs(Environment.getExternalStorageDirectory().path).availableBytes },
+      now = System::currentTimeMillis,
+      relativePath = FileSink::relativePath,
+      sanitizeName = FileSink::sanitize,
+      log = { ClipBus.log(it) },
+    ).also { it.onPartialsChanged = { ClipBus.onPartialFiles?.invoke() } }
+  }
+
+  private val quicFileListener = object : QuicFileInbound.Listener {
+    override fun onProgress(header: QuicFileStream.Header, done: Long) {
+      // In thousandths: byte counts of a big file do not fit the bar's Int.
+      postTransferProgress(
+        TRANSFER_IN_NOTIF_ID, "Receiving from your Mac", FileSink.sanitize(header.name, header.mime),
+        (done * 1000 / header.size.coerceAtLeast(1)).toInt(), 1000, cancelAction = ACTION_CANCEL_RECEIVE,
+      )
+    }
+
+    override fun onSaved(uri: String, header: QuicFileStream.Header) {
+      clearTransferProgress(TRANSFER_IN_NOTIF_ID)
+      recordSavedFile(FileSink.sanitize(header.name, header.mime), Uri.parse(uri), header.mime, header.dir, header.size)
+    }
+
+    override fun onFailed(header: QuicFileStream.Header, code: QuicFileStream.WireError?) {
+      clearTransferProgress(TRANSFER_IN_NOTIF_ID)
+      // Stopped by the person holding the phone: they know. The partial shows up under "Incomplete" on the Files screen.
+      if (code == QuicFileStream.WireError.CANCELLED) {
+        ClipBus.log("quic file: the transfer was cancelled here")
+        return
+      }
+      // `null` = the link broke: the partial is kept and the same file resumes when it is sent again, so there is nothing to report yet.
+      if (code == null) {
+        ClipBus.log("quic file: the transfer was interrupted")
+        return
+      }
+      val display = FileSink.sanitize(header.name, header.mime)
+      val reason = when (code) {
+        QuicFileStream.WireError.SPACE -> "Not enough space on your phone"
+        QuicFileStream.WireError.SIZE -> "The file arrived incomplete"
+        else -> "Couldn't save it"
+      }
+      ClipBus.log("quic file: the transfer failed (${code.wire})")
+      postFileNotification("Couldn't save file", display, null, header.mime)
+      FileHistory.record(this@ClipForegroundService, HistoryEntry(
+        direction = "in", name = display, dir = FileSink.sanitizeDir(header.dir).ifEmpty { null }, size = header.size,
+        mime = header.mime, ts = System.currentTimeMillis(), status = "failed", error = reason,
+      ))
+    }
+  }
+
+  private var quicSender: QuicFileSender? = null
+
+  /** Touched on [shareExec] only. */
+  private val lanDoubt = LanDoubt()
+
+  @Volatile private var quicInbound: QuicFileInbound? = null
+
+  private fun quicFileSender(manager: QuicManager): QuicFileSender =
+    QuicFileSender(manager, closeFd = { android.os.ParcelFileDescriptor.adoptFd(it).close() }, log = { ClipBus.log(it) }).also { quicSender = it }
+
+  private fun quic(): QuicManager = quicManager ?: synchronized(this) {
+    quicManager ?: QuicManager.create(
+      sendAction = { sendCmd(QuicControl.encode(it)) },
+      lanHost = { conn?.activeLanHost() },
+      onLan = { ClipBus.onLan() },
+      // Files are served in every build (stage 2.5); the debug `echo` only in debug builds; screen and camera add their kinds later.
+      supportedKinds = if (debuggable) setOf(QuicKind.FILE, QuicKind.ECHO) else setOf(QuicKind.FILE),
+      // A request from the Mac is accepted without asking for a file (the user already chose to send it); the debug `echo` too in debug builds.
+      autoAcceptKinds = if (debuggable) setOf(QuicKind.FILE, QuicKind.ECHO) else setOf(QuicKind.FILE),
+      log = { ClipBus.log(it) },
+    ).also { manager ->
+      // The Mac's debug "QUIC test session": once we accepted it, run the echo check on it ourselves.
+      manager.onMacRequestAccepted = { kind -> if (debuggable && kind == QuicKind.ECHO) QuicSelfTest(manager, ClipBus::log).attach() }
+      // The files the Mac pushes over QUIC: the receiver decides, the manager answers the core.
+      manager.files = QuicFileInbound(quicFileReceiver, manager, quicFileExecutor, quicFileListener) { ClipBus.log(it) }.also { quicInbound = it }
+      // The files this side sends over QUIC (stage 2.5): the sender waits for the core's verdicts, which the manager forwards.
+      manager.outbound = quicFileSender(manager)
+      quicManager = manager
+    }
+  }
+
+  /** Debug builds only: the end-to-end check of stage 1.7 (see `mobile/scripts/quic-device-test.sh`). */
+  fun runQuicSelfTest(mode: String?) {
+    if (!debuggable) return
+    if (mode == "end") { // a held session (`hold`, `file`) is over: the device scenarios call this when they are done
+      quicManager?.end()
+      ClipBus.log("quic-selftest: ended by request")
+      return
+    }
+    val kind = when (mode) {
+      "fp" -> QuicSelfTest.Mode.Fp
+      "tok" -> QuicSelfTest.Mode.Tok
+      "hold" -> QuicSelfTest.Mode.Hold
+      "force" -> QuicSelfTest.Mode.Force
+      "file" -> QuicSelfTest.Mode.File
+      else -> QuicSelfTest.Mode.None
+    }
+    when {
+      !QuicCore.isAvailable() -> ClipBus.log("quic-selftest: FAIL library unavailable")
+      // The gate: the controls (and the test) are only for a Mac that announced `q1` on the LAN-direct link. `force` skips it on purpose.
+      kind != QuicSelfTest.Mode.Force && !quicAvailable() -> ClipBus.log("quic-selftest: FAIL the Mac does not offer QUIC here (no q1 or not on the LAN)")
+      else -> QuicSelfTest(quic(), ClipBus::log).start(kind)
+    }
+  }
+
+  /**
+   * For the developer screen (stage 1.8): is QUIC usable right now and if not why, the session's state and the last outcome in plain words.
+   * Never carries an address, port, fingerprint, token or session id.
+   */
+  fun quicStatus(): Map<String, Any?> {
+    val library = QuicCore.isAvailable()
+    val gate = QuicGate.outgoing(active = false, onLan = ClipBus.onLan(), caps = macCaps.caps, kindSupported = debuggable)
+    val reason = when {
+      !library -> "this build has no QUIC library"
+      gate == QuicGate.Outgoing.Hidden -> "the Mac does not offer QUIC (an older app, or it has not said so yet)"
+      gate == QuicGate.Outgoing.Refused(QuicRejectReason.RELAY) -> "needs the same Wi-Fi (the LAN-direct link)"
+      gate is QuicGate.Outgoing.Refused -> "this build does not serve a test session"
+      else -> null
+    }
+    return mapOf(
+      "available" to (library && gate == QuicGate.Outgoing.Proceed),
+      "state" to (quicManager?.state?.toString() ?: "Idle"),
+      "last" to quicManager?.lastOutcome,
+      "reason" to reason,
+      "debuggable" to debuggable,
+      // The link's numbers while a session is open (else null): for the diagnostics report. Counts and milliseconds only.
+      "rttMs" to quicManager?.stats?.rttMs,
+      "lostPackets" to quicManager?.stats?.lostPackets,
+      "congestionEvents" to quicManager?.stats?.congestionEvents,
+    )
+  }
+
+  /** Debug builds only: one log line with the status (fixed words and numbers), so a script can read it with `adb logcat`. */
+  fun logQuicStatus() {
+    if (!debuggable) return
+    val s = quicStatus()
+    ClipBus.log("quic-selftest: STATUS available=${s["available"]} state=${s["state"]} rtt=${s["rttMs"]} lost=${s["lostPackets"]} congestion=${s["congestionEvents"]}")
+  }
+
+  /**
+   * A JSON `cmd` action from the Mac: parse it as one of the `q.*` actions. The `echo` kind exists in a debuggable build only. Only fixed
+   * texts and lengths are logged, never the action: a session id, a port, a fingerprint and a token ride in it.
+   */
+  private fun dispatchCmdJson(json: String) {
+    when (val parsed = QuicControl.parse(json, allowEcho = debuggable)) {
+      is QuicParse.Action -> {
+        val what = when (parsed.action) {
+          is QuicAction.Request -> "request"
+          is QuicAction.Accept -> "accept"
+          is QuicAction.Offer -> "offer"
+          is QuicAction.Reject -> "reject"
+          is QuicAction.End -> "end"
+        }
+        ClipBus.log("cmd: quic $what received")
+        quic().handle(parsed.action)
+      }
+      QuicParse.Unknown -> ClipBus.log("cmd: json ignored, unknown action (${json.length} chars)")
+      is QuicParse.Invalid -> ClipBus.log("cmd: json invalid (${parsed.code})")
+    }
+  }
+
   /** Public hook for the module after the user grants SMS access from Settings — starts the
    *  observer and pushes an immediate backfill so the Mac fills without waiting for a reconnect. */
   fun startSmsMirroring() {
@@ -1434,8 +1932,9 @@ class ClipForegroundService : Service() {
     AppUpdater.get(this).cancelSchedule()
     shareExec.shutdownNow()
     unregisterBatteryReceiver()
-    conn?.shutdown()
-    conn = null
+    quicManager?.shutdown()
+    quicManager = null
+    connHolder.clear()
     bleAdvertiser?.stop()
     bleAdvertiser = null
     sms?.stop()
@@ -1648,8 +2147,21 @@ class ClipForegroundService : Service() {
 
     /** Start-intent action behind the outgoing progress notification's Cancel button. */
     private const val ACTION_CANCEL_TRANSFER = "expo.modules.selfadb.CANCEL_TRANSFER"
+
+    /** The same for a file arriving over QUIC (stage 2.9). */
+    private const val ACTION_CANCEL_RECEIVE = "expo.modules.selfadb.CANCEL_RECEIVE"
     private const val ACTION_SUBMIT_PICK = "expo.modules.selfadb.SUBMIT_PICK"
+    private const val ACTION_CANCEL_WAITING = "expo.modules.selfadb.CANCEL_WAITING"
     private const val ACTION_RETRY_SEND = "expo.modules.selfadb.RETRY_SEND"
+
+    /** Debug-only start-intent action: run the QUIC echo self-test (`--es tamper none|fp|tok`). */
+    const val ACTION_QUIC_SELFTEST = "expo.modules.selfadb.QUIC_SELFTEST"
+    const val ACTION_QUIC_STATUS = "expo.modules.selfadb.QUIC_STATUS"
+    const val ACTION_LAN_DISCOVERY = "expo.modules.selfadb.LAN_DISCOVERY"
+    const val ACTION_LAN_FORGET = "expo.modules.selfadb.LAN_FORGET"
+    const val ACTION_LAN_STATUS = "expo.modules.selfadb.LAN_STATUS"
+    const val ACTION_SEND_FILE = "expo.modules.selfadb.SEND_FILE"
+    const val EXTRA_TAMPER = "tamper"
     private const val EXTRA_PICK_URIS = "pickUris"
     private const val EXTRA_TREE = "treeUri"
     private const val EXTRA_HISTORY_ID = "historyId"
@@ -1690,6 +2202,23 @@ class ClipForegroundService : Service() {
       )
     }
 
+    /** Give up on a file that waits for the LAN (the row becomes cancelled). */
+    fun cancelWaiting(ctx: Context, historyId: String) {
+      ContextCompat.startForegroundService(
+        ctx,
+        Intent(ctx, ClipForegroundService::class.java).setAction(ACTION_CANCEL_WAITING).putExtra(EXTRA_HISTORY_ID, historyId),
+      )
+    }
+
+    /** The half-received files the Files screen lists as "Incomplete" (stage 2.9). Empty while the service is down. */
+    fun partialFiles(): List<Map<String, Any?>> =
+      instance?.quicFileReceiver?.partials().orEmpty().map {
+        mapOf("id" to it.id, "name" to it.name, "dir" to it.dir, "held" to it.bytesHeld.toDouble(), "size" to it.total.toDouble(), "ts" to it.lastMs.toDouble())
+      }
+
+    /** Delete one of them; false when it is gone or arriving right now. */
+    fun clearPartialFile(id: String): Boolean = instance?.quicFileReceiver?.discard(id) ?: false
+
     /** Stop the outgoing batch — the same thing the notification's Cancel button does. */
     fun cancelTransfer(ctx: Context) {
       ContextCompat.startForegroundService(
@@ -1723,6 +2252,8 @@ class ClipForegroundService : Service() {
     }
 
     private const val PREFS = "linktomac_relay"
+    private const val PREF_LAST_LAN = "lastLanAddr"
+    private const val PREF_DEBUG_NO_MDNS = "debugNoMdns"
     // Separate prefs file: clearConfig() wipes PREFS on unpair, UI settings must survive that.
     private const val PREFS_UI = "linktomac_ui"
     private const val KEY_STATUS_NOTIF_VISIBLE = "statusNotifVisible"
@@ -1735,6 +2266,7 @@ class ClipForegroundService : Service() {
     private const val KEY_PROXIMITY_ADVERTISE = "proximityAdvertise"
     /** The Mac's device name, learned from its `stat` frames — see [rememberMacName]. */
     private const val KEY_MAC_NAME = "macName"
+
     private const val KEY_DAEMON_SECRET = "daemonSecret"
     private const val KEY_CLIP_PORT = "clipPort"
     /** How long a write stamp lives before it can no longer suppress an echo. */
@@ -1779,6 +2311,10 @@ class ClipForegroundService : Service() {
     /** What [sendAsFile] returns (and what a cancelled [Transfer] records) when the user pressed
      *  Cancel — never shown as a failure, it ends the batch quietly. */
     private const val CANCELLED = "Cancelled"
+
+    /** Not a failure (stage 2.8): the file is too big for the relay and continues when the LAN is back. */
+    private const val WAITING = "Waiting for local network"
+
 
     // Direct Share ids + categories. The categories must match res/xml/selfadb_shortcuts.xml
     // exactly or the system refuses to use the shortcut as a share target.
@@ -1928,6 +2464,7 @@ class ClipForegroundService : Service() {
       ctx: Context, url: String, token: String, room: String, key: String, peerName: String?,
       lanEnabled: Boolean, lanPort: Int, lanHost: String?,
     ) {
+      if (ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("room", null).let { it != null && it != room }) dropWaiting(ctx)
       ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
         .putString("url", url)
         .putString("token", token)
@@ -1940,8 +2477,14 @@ class ClipForegroundService : Service() {
         .apply()
     }
 
+    /** The pairing is gone or another one took its place: a file that waited for the old Mac must never go to a new one by itself. */
+    private fun dropWaiting(ctx: Context) {
+      FileHistory.list(ctx).filter { it.status == HistoryEntry.WAIT_FOR_LAN }.forEach { FileHistory.record(ctx, it.copy(status = "cancelled")) }
+    }
+
     /** Forget the persisted relay config (unpair); safe to call with the service down. */
     fun clearConfig(ctx: Context) {
+      dropWaiting(ctx)
       ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
     }
 

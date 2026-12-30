@@ -11,6 +11,8 @@ struct TransferProgress: Equatable {
     let name: String
     var done: Int
     var total: Int
+    /// The receiving side may stop it: only a file that arrives over QUIC and still has bytes to come (stage 2.9).
+    var cancellable = false
 
     var fraction: Double { total > 0 ? min(1, Double(done) / Double(total)) : 0 }
     var percent: Int { Int((fraction * 100).rounded()) }
@@ -29,6 +31,11 @@ struct BatchProgress: Equatable {
     var count: Int
     var doneBytes: Int
     var totalBytes: Int
+    /// Files of this batch that paused until the phone is back on the LAN (stage 2.8).
+    var waiting = 0
+
+    /// "1 waiting for Wi-Fi", or nil when nothing waits.
+    var waitingLabel: String? { waiting > 0 ? "\(waiting) waiting for Wi-Fi" : nil }
 
     var currentFraction: Double { currentTotal > 0 ? min(1, Double(currentDone) / Double(currentTotal)) : 0 }
     var currentPercent: Int { Int((currentFraction * 100).rounded()) }
@@ -70,6 +77,26 @@ struct OutgoingItem: Equatable, Sendable {
     /// Modification time (seconds). Part of the transfer's identity — see `FileSender.transferID`.
     var mtime: Int = 0
 }
+
+/// How one file's QUIC attempt ended (stage 2.5), as `FileSender` needs it.
+enum QuicRouteResult: Equatable, Sendable {
+    case delivered
+    /// Here or on the phone: the whole batch stops.
+    case cancelled
+    /// The attempt failed with a sentence for the user; `fatal` = the link or the phone is gone, so the rest of the batch would only repeat it.
+    case failed(String, fatal: Bool)
+    /// No session could be had and nothing was sent: the file may still go the WebSocket way if that way can carry it.
+    case unavailable
+    /// The stream or the connection broke part way (stage 2.7): the phone keeps what it got, and the sender asks again which path the file
+    /// takes now: the WebSocket path (link now on the relay) continues from the phone's `have`.
+    case linkLost
+}
+
+/// Sends one file over a QUIC stream and returns when the phone said it is in its final place (or it could not). BLOCKS the caller (the
+/// sender's own queue). `progress` gets the bytes taken so far; `isCancelled` is polled while waiting.
+typealias QuicRoute = @Sendable (_ item: OutgoingItem, _ id: String, _ mime: String,
+                                 _ progress: @escaping @Sendable (Int64) -> Void,
+                                 _ isCancelled: @escaping @Sendable () -> Bool) -> QuicRouteResult
 
 /// Turns what the user dropped (files and/or folders) into a flat, ordered list of files.
 enum FileBatchPlanner {
@@ -159,11 +186,8 @@ enum FileBatchPlanner {
             plan.problems.append("\(name) is empty")
             return
         }
-        guard size <= FileFrame.maxTransferBytes else {
-            let limit = ByteCountFormatter.string(fromByteCount: Int64(FileFrame.maxTransferBytes), countStyle: .binary)
-            plan.problems.append("\(name) is larger than \(limit)")
-            return
-        }
+        // No size cap here (stage 2.5): a QUIC stream carries any size. Whether a file can go, and how, is decided per file at send time
+        // (`FileTransportChoice`), because it depends on the link at that moment.
         // The modification time is part of the transfer's identity (`FileSender.transferID`): it is
         // what keeps a different file of the same name and size from being mistaken for a half-sent
         // one and spliced onto the receiver's partial. It was never filled in, so the id was really
@@ -259,6 +283,8 @@ struct BatchResult: Equatable, Sendable {
     /// Files never attempted because the batch was cancelled or the link died.
     var notSent = 0
     var cancelled = false
+    /// Too big for the relay while the phone is away: they paused and go on when the LAN is back (stage 2.8). Not failures.
+    var waiting: [OutgoingItem] = []
 }
 
 /// Streams local files to the phone in `FileFrame.chunkRawBytes` chunks — the Mac→phone mirror of
@@ -286,6 +312,10 @@ final class FileSender: @unchecked Sendable {
         var ackTimeout: TimeInterval = 30
         var relayChunkInterval: TimeInterval = 0.125
         var chunkBytes = FileFrame.chunkRawBytes
+        /// After a QUIC stream broke (stage 2.7): how long the rule is asked again for which path the file takes now, and how often. The link
+        /// state that decides it (the LAN peer going away, the relay taking over) arrives a little after the stream breaks.
+        var linkSettleTimeout: TimeInterval = 20
+        var linkSettleInterval: TimeInterval = 0.5
 
         init() {}
     }
@@ -294,6 +324,10 @@ final class FileSender: @unchecked Sendable {
     /// one, or nil when there is none. Called per chunk, so a LAN link that drops mid-file falls
     /// over to the relay (or ends the transfer at once) instead of shouting into the void.
     typealias Transport = @Sendable (Data) -> Route?
+
+    /// Doubts the LAN link (stage 2.11): drops the phone's socket and blocks until the phone has authenticated again (true) or has had its time
+    /// (false). Gets the batch's cancel flag.
+    typealias RecheckLan = @Sendable (_ isCancelled: @Sendable () -> Bool) -> Bool
 
     private final class Transfer: @unchecked Sendable {
         let id: String
@@ -328,6 +362,8 @@ final class FileSender: @unchecked Sendable {
         var transfer: Transfer?
         var totalBytes: Int
         var doneBytes = 0
+        /// Files that paused for the LAN so far (stage 2.8); only counted here, for the progress label.
+        var waiting = 0
         /// When the last relay chunk left, across files: the relay's rate limit is per connection.
         var lastRelayAt = Date.distantPast
         /// The last progress reported for the file in flight (its index and bytes), so a callback
@@ -335,12 +371,20 @@ final class FileSender: @unchecked Sendable {
         var lastReportedIndex = 0
         var lastReportedBytes = 0
         let transport: Transport
+        /// Which path a file of a given size takes right now (asked per file: the link can change between files). Nil = always the WebSocket path.
+        let choose: (@Sendable (Int) -> FileTransportChoice)?
+        let quic: QuicRoute?
+        let recheckLan: RecheckLan?
         let progress: @Sendable (BatchProgress) -> Void
         let done: @Sendable (BatchResult) -> Void
 
         init(items: [OutgoingItem], transport: @escaping Transport,
+             choose: (@Sendable (Int) -> FileTransportChoice)?, quic: QuicRoute?, recheckLan: RecheckLan?,
              progress: @escaping @Sendable (BatchProgress) -> Void,
              done: @escaping @Sendable (BatchResult) -> Void) {
+            self.choose = choose
+            self.quic = quic
+            self.recheckLan = recheckLan
             self.items = items
             self.totalBytes = items.reduce(0) { $0 + $1.size }
             self.transport = transport
@@ -349,16 +393,20 @@ final class FileSender: @unchecked Sendable {
         }
     }
 
-    private enum ItemOutcome {
+    private enum ItemOutcome: Equatable {
         case sent
         /// `fatal`: the link or the phone is gone, so trying the rest would only repeat the wait.
         case failed(String, fatal: Bool)
+        /// Paused until the phone is back on the LAN (stage 2.8); the next files go on.
+        case waiting
     }
 
     private let config: Config
     private let queue = DispatchQueue(label: "dev.grkn.LinkToMac.filesend")
     private let lock = NSLock()
     private var active: Batch?
+    /// Touched on `queue` only.
+    private var lanDoubt = LanDoubt()
 
     init(config: Config = Config()) { self.config = config }
 
@@ -373,6 +421,9 @@ final class FileSender: @unchecked Sendable {
     func send(
         items: [OutgoingItem],
         transport: @escaping Transport,
+        choose: (@Sendable (Int) -> FileTransportChoice)? = nil,
+        quic: QuicRoute? = nil,
+        recheckLan: RecheckLan? = nil,
         progress: @escaping @Sendable (BatchProgress) -> Void,
         done: @escaping @Sendable (BatchResult) -> Void
     ) {
@@ -384,7 +435,7 @@ final class FileSender: @unchecked Sendable {
             lock.unlock()
             return
         }
-        let batch = Batch(items: items, transport: transport, progress: progress, done: done)
+        let batch = Batch(items: items, transport: transport, choose: choose, quic: quic, recheckLan: recheckLan, progress: progress, done: done)
         active = batch
         lock.unlock()
         queue.async { [self] in run(batch) }
@@ -485,12 +536,62 @@ final class FileSender: @unchecked Sendable {
             case let .failed(reason, fatal):
                 if !cancelled { result.failures.append(.init(name: item.name, reason: reason)) }
                 if fatal { stopped = true }
+            case .waiting:
+                // A cancel that raced the pause wins: the user asked for nothing more to be sent.
+                if cancelled { break }
+                result.waiting.append(item)
+                lock.lock(); batch.waiting += 1; lock.unlock()
             }
         }
         batch.done(result)
     }
 
     private func sendOne(_ item: OutgoingItem, index: Int, batch: Batch) -> ItemOutcome {
+        // Which path this file takes (stage 2.5; the rule is `FileTransportChoice`, asked now because the link can change between files).
+        if let choose = batch.choose {
+            switch choose(item.size) {
+            case .quic:
+                if let quic = batch.quic {
+                    let tooBigForWS = item.size > FileFrame.maxTransferBytes
+                    let first = sendOverQuic(item, index: index, batch: batch, quic: quic)
+                    switch first {
+                    case let .done(outcome): return outcome
+                    case .unavailable where !tooBigForWS: break   // no session could be had: the WebSocket path can still carry it
+                    case .unavailable, .linkLost:
+                        // (A file only QUIC can carry gets here without a session too, stage 2.8: right after the LAN comes back the link state can
+                        // be stale for a moment, and there is no other path to try.)
+                        // Stage 2.7: the stream broke part way. The phone keeps what it got; which path is right NOW decides what happens.
+                        switch settleAfterBreak(item, batch: batch, choose: choose) {
+                        case .ws: break   // the link is on the relay: this file continues over the WebSocket path, from the phone's `have`
+                        case .quic:
+                            // Still looks like the LAN: one more QUIC attempt (it opens a new session and resumes), then give up.
+                            switch sendOverQuic(item, index: index, batch: batch, quic: quic) {
+                            case let .done(outcome): return outcome
+                            case .unavailable, .linkLost:
+                                if choose(item.size) == .waitForLan { return .waiting }
+                                if tooBigForWS, waitsAfterDoubt(item, index: index, batch: batch) { return .waiting }
+                                if first == .unavailable { return .failed("\(item.name) needs your phone on the same Wi-Fi", fatal: false) }
+                                return .failed("Lost the connection to your phone", fatal: true)
+                            }
+                        case .waitForLan:
+                            return .waiting
+                        case .tooLarge:
+                            return .failed("\(item.name) is too large", fatal: false)
+                        case .cancelled:
+                            return .failed("Cancelled", fatal: false)
+                        }
+                    }
+                }
+                if item.size > FileFrame.maxTransferBytes { return .failed("\(item.name) needs your phone on the same Wi-Fi", fatal: false) }
+            case .waitForLan:
+                return .waiting
+            case .tooLarge:
+                return .failed("\(item.name) is too large", fatal: false)
+            case .ws:
+                break
+            }
+        }
+        if item.size > FileFrame.maxTransferBytes { return .failed("\(item.name) is too large", fatal: false) }
         guard let handle = try? FileHandle(forReadingFrom: item.url) else {
             return .failed("Couldn't open \(item.name)", fatal: false)
         }
@@ -559,6 +660,77 @@ final class FileSender: @unchecked Sendable {
         }
     }
 
+    private enum QuicAttempt: Equatable {
+        case done(ItemOutcome)
+        case unavailable
+        case linkLost
+    }
+
+    private enum Settled { case ws, quic, waitForLan, tooLarge, cancelled }
+
+    /// After a QUIC stream broke: asks the transport rule again, every `linkSettleInterval` for at most `linkSettleTimeout`, until it names
+    /// something other than QUIC (the link state moves a little after the stream breaks). Still QUIC when the time is up: `.quic`.
+    private func settleAfterBreak(_ item: OutgoingItem, batch: Batch, choose: @Sendable (Int) -> FileTransportChoice) -> Settled {
+        let deadline = Date().addingTimeInterval(config.linkSettleTimeout)
+        while true {
+            lock.lock(); let cancelled = batch.cancelled; lock.unlock()
+            if cancelled { return .cancelled }
+            switch choose(item.size) {
+            case .ws: return .ws
+            case .waitForLan: return .waitForLan
+            case .tooLarge: return .tooLarge
+            case .quic: break
+            }
+            if Date() >= deadline { return .quic }
+            Thread.sleep(forTimeInterval: config.linkSettleInterval)
+        }
+    }
+
+    /// Two QUIC attempts failed although the link still reads LAN: has it rechecked and says whether the file waits (`LanDoubt`, stage 2.11).
+    private func waitsAfterDoubt(_ item: OutgoingItem, index: Int, batch: Batch) -> Bool {
+        guard let recheck = batch.recheckLan else { return false }
+        let cancelled: @Sendable () -> Bool = { [self] in
+            lock.lock(); defer { lock.unlock() }
+            return batch.cancelled
+        }
+        let answered = recheck(cancelled)
+        if cancelled() { return false }
+        lock.lock()
+        let reached = batch.lastReportedIndex == index ? batch.lastReportedBytes : 0
+        lock.unlock()
+        return lanDoubt.mayWait(id: Self.transferID(for: item), reached: Int64(reached), answered: answered)
+    }
+
+    /// One file over QUIC.
+    private func sendOverQuic(_ item: OutgoingItem, index: Int, batch: Batch, quic: QuicRoute) -> QuicAttempt {
+        let id = Self.transferID(for: item)
+        report(batch, item, index: index, sent: 0)
+        let result = quic(
+            item, id, Self.mimeType(for: item.url),
+            { [self] bytes in
+                // What the stack has taken is not what the phone has stored: the bar never reads 100% before the phone's receipt.
+                report(batch, item, index: index, sent: Int(max(0, min(bytes, Int64(item.size) - 1))))
+            },
+            { [self] in
+                lock.lock(); defer { lock.unlock() }
+                return batch.cancelled
+            }
+        )
+        switch result {
+        case .delivered:
+            report(batch, item, index: index, sent: item.size)
+            return .done(.sent)
+        case .cancelled:
+            // Cancelled on the phone (stage 2.9) looks the same as cancelled here: it means the whole batch, or a folder of 50 files would
+            // have to be cancelled 50 times.
+            lock.lock(); batch.cancelled = true; lock.unlock()
+            return .done(.failed("Cancelled", fatal: false))
+        case let .failed(reason, fatal): return .done(.failed(reason, fatal: fatal))
+        case .unavailable: return .unavailable
+        case .linkLost: return .linkLost
+        }
+    }
+
     /// A nack names a problem with one file (the phone is fine and the next file may work); a
     /// dead link is a problem with all of them.
     private static func isLinkFailure(_ reason: String) -> Bool {
@@ -576,7 +748,7 @@ final class FileSender: @unchecked Sendable {
         let progress = BatchProgress(
             currentName: item.name, currentDone: sent, currentTotal: item.size,
             index: index, count: batch.items.count,
-            doneBytes: batch.doneBytes + sent, totalBytes: batch.totalBytes
+            doneBytes: batch.doneBytes + sent, totalBytes: batch.totalBytes, waiting: batch.waiting
         )
         lock.unlock()
         batch.progress(progress)

@@ -21,6 +21,8 @@ object ClipBus {
   @Volatile var onRelay: ((Map<String, Any?>) -> Unit)? = null
   /** A file-transfer history row was added or changed (see [FileHistory]). */
   @Volatile var onFileTransfer: ((Map<String, Any?>) -> Unit)? = null
+  /** The half-received files may have changed (see [ClipForegroundService.partialFiles]); carries nothing, the UI asks again. */
+  @Volatile var onPartialFiles: (() -> Unit)? = null
   /** The pending native update changed state or progress (see [AppUpdater]). */
   @Volatile var onAppUpdate: ((Map<String, Any?>) -> Unit)? = null
 

@@ -21,13 +21,23 @@ final class RelayClient {
     }
 
     private(set) var status: Status = .disconnected
-    private(set) var peerOnline = false
+    /// Both links to the phone as last reported, and which one it is really on (`PhoneLinks`).
+    private var phoneLinks = PhoneLinks()
+    /// Whether the relay shows the phone online. Can be stale for up to 100 s after the phone vanished; `lanIsActive` decides where to send.
+    var peerOnline: Bool { phoneLinks.relayOnline }
     private(set) var lastError: String?
 
     /// Whether a phone is connected over the **LAN-direct** server (set by the app from
     /// `LanServer.onPeerChange`). Independent of `peerOnline` (the relay peer); the menu reflects
     /// whichever transport is live, and this is a real connection even when the relay is unset.
-    var lanPeerConnected = false
+    var lanPeerConnected: Bool { phoneLinks.lanConnected }
+
+    /// What the phone told us it can do (`stat.caps`, stage 1.4). Empty until a stat carrying `caps` arrives, so an old phone is "not
+    /// supported", and emptied once the phone has left BOTH links (`peerLinksChanged`).
+    private(set) var peerCaps = PeerCaps()
+
+    /// The one gate for anything that needs QUIC: the phone is on the LAN-direct link AND speaks `q1`. (The UI uses it from stage 1.8.)
+    var quicAvailable: Bool { peerCaps.quicAvailable(onLan: lanPeerConnected) }
 
     /// Most recent clipboard text received from the peer (decrypted via `ClipCodec`).
     private(set) var lastClip: String?
@@ -209,9 +219,20 @@ final class RelayClient {
     /// Streams a local file to the phone in chunks. Not `@MainActor` — it blocks on an ack window.
     let fileSender = FileSender()
 
-    /// The file currently arriving from the phone, or nil. Counted in chunks — the receiver only
-    /// learns the real size when the last one lands.
+    /// The file currently arriving from the phone, or nil. Counted in chunks on the WebSocket path (the receiver only
+    /// learns the real size when the last one lands), in bytes over QUIC.
     var incomingFile: TransferProgress?
+
+    /// Files from the phone that stopped part way over QUIC, newest first (stage 2.9). The disk is the list; this is the last look at it.
+    private(set) var partialFiles: [QuicFileInbox.Partial] = []
+
+    /// Files arriving over QUIC, oldest first; the card shows the first one.
+    @ObservationIgnored private var quicIncoming: [(key: UInt64, progress: TransferProgress)] = []
+    @ObservationIgnored private var quicInbox: QuicFileInbox?
+    @ObservationIgnored private var incomingRefresh: Task<Void, Never>?
+
+    /// Stops the files arriving over QUIC, set by `QuicService`.
+    @ObservationIgnored var onCancelIncoming: (() -> Void)?
 
     /// The batch currently being sent to the phone (one file or many), or nil. Drives the
     /// drop-zone progress UI: one bar for the whole batch, labelled with the file in flight.
@@ -225,6 +246,9 @@ final class RelayClient {
     /// The files of the batch in flight (all drops that joined it), kept so `finishBatch` can turn
     /// the sender's name-only result into history rows that can be retried.
     @ObservationIgnored private var batchItems: [OutgoingItem] = []
+
+    /// The files behind the `.waitingForLan` rows, by row id (stage 2.8). In memory, like the history they belong to.
+    @ObservationIgnored private var waitingItems: [UUID: OutgoingItem] = [:]
 
     /// Reasons files were left out of the batch (empty, too large, unreadable), held until the
     /// batch ends so they land in its single summary notification instead of one banner each.
@@ -268,6 +292,36 @@ final class RelayClient {
     /// Fan-out hook for an outbound SMS reply onto the LAN-direct server, mirroring `onLocalStat`.
     /// Carries the plaintext `{"op":"send",…}` payload; each transport seals it.
     var onLocalSms: ((String) -> Void)?
+
+    /// Hook for a command (`cmd`) bound for the phone over the LAN-direct server. Unlike the fan-out hooks above it is
+    /// NOT called alongside the relay: `sendCommand` picks exactly one link, so a command is never delivered twice.
+    /// Carries the plaintext action; the LAN server seals it.
+    var onLocalCommand: ((String) -> Void)?
+
+    /// A parsed `q.*` action from the phone (stage 1.3); `QuicService` (stage 1.6) answers it.
+    var onQuicControl: ((QuicAction) -> Void)?
+
+    /// Sends one file over a QUIC stream (stage 2.5), set by `QuicService`. Nil until it is: then every file takes the WebSocket path.
+    var quicFileRoute: QuicRoute?
+
+    /// Joins the WebSocket file inbox and the QUIC inbox so one file can continue on the other path (stage 2.7): a WebSocket transfer of an id
+    /// the QUIC inbox holds a partial for continues in it, and a QUIC offer for an id the WebSocket inbox holds a partial for takes it over.
+    func connectQuicInbox(_ quic: QuicFileInbox) {
+        fileInbox.quic = quic
+        quicInbox = quic
+        quic.setWSPartialClaim { [weak self] id in
+            // From the QUIC inbox's queue; the main actor never waits on that queue, so the hop cannot deadlock.
+            DispatchQueue.main.sync { MainActor.assumeIsolated { self?.fileInbox.release(id) ?? .none } }
+        }
+    }
+
+    /// Fired when the phone's LAN-direct link goes away (it was connected, now it is not): a QUIC session needs that link (stage 1.8).
+    var onLanPeerLost: (() -> Void)?
+
+    /// The phone's LAN socket is in doubt (stage 2.11): the owner drops it, and a phone that is there authenticates again.
+    var onLanDoubt: (() -> Void)?
+    /// Counts the phone's LAN authentications, so a doubting sender can see that it answered.
+    @ObservationIgnored private var lanJoins = 0
 
     /// Fired when the pairing (room/key) changes — e.g. after `unpair()`. Lets the LAN server
     /// re-advertise under the new pairing id and invalidate any stale authenticated socket.
@@ -327,7 +381,8 @@ final class RelayClient {
         reconnectTask = nil
         teardown()
         status = .disconnected
-        peerOnline = false
+        phoneLinks.relayReported(online: false)
+        peerLinksChanged()
         lastError = nil
     }
 
@@ -372,6 +427,36 @@ final class RelayClient {
             return
         }
         Task { [weak self] in try? await self?.send(.stat(nonce: nonce, ct: ct)) }
+    }
+
+    /// Send a command (`cmd`) to the phone over exactly ONE link: the LAN when the phone is connected to it, otherwise the
+    /// relay when the phone is online there (`CommandRoute`). Both links are never written, so a command cannot arrive
+    /// twice. With no link it returns false and queues nothing: the QUIC `q.req` this carries must be fresh on arrival.
+    /// `true` means a socket took the frame, not that the phone received it. Fail closed: an empty action or a malformed
+    /// pairing key sends nothing.
+    @discardableResult
+    func sendCommand(_ action: String) -> Bool {
+        guard !action.isEmpty else { return false }
+        guard let route = CommandRoute.choose(lanConnected: lanPeerConnected, relayOnline: peerOnline) else {
+            log("cmd not sent: no link to the phone")
+            return false
+        }
+        switch route {
+        case .lan:
+            guard let hook = onLocalCommand else {
+                log("cmd not sent: LAN transport is not wired")
+                return false
+            }
+            hook(action)
+            return true
+        case .relay:
+            guard let (nonce, ct) = CommandFrame.seal(action: action, keyBase64: pairing.key) else {
+                log("encrypt failed (bad pairing key); not sending cmd")
+                return false
+            }
+            Task { [weak self] in try? await self?.send(.cmd(nonce: nonce, ct: ct)) }
+            return true
+        }
     }
 
     /// Ask the phone to play / pause / skip / seek / set its volume. Travels as a small `stat`
@@ -473,9 +558,20 @@ final class RelayClient {
             parts.append("\"prox\":\"\(state)\"")
             if let r = proxRSSI { parts.append("\"rssi\":\(r)") }
         }
+        // Stage 1.4: tell the phone this Mac speaks `q1` once it really does (the listener of stage 1.6). Nothing is added until then.
+        if let caps = QuicCaps.statFragment(supportsQuic: Self.supportsQuic) { parts.append(caps) }
+        // Where this Mac listens on the LAN, so the phone can reach it without mDNS (a campus Wi-Fi dropped the multicast). Never logged.
+        if Config.lanEnabled,
+           let lan = LanAddressHint.statFragment(LanAddressHint.pick(interfaces: LanAddressHint.currentInterfaces(), port: Config.lanPort)) {
+            parts.append(lan)
+        }
         guard !parts.isEmpty else { return nil }
         return "{" + parts.joined(separator: ",") + "}"
     }
+
+    /// Whether this Mac can serve the QUIC session protocol (`QuicService` + `QuicServer`, stage 1.6): it answers a phone's `q.req` and
+    /// says `q.reject unsupported` for a kind it does not serve yet, so advertising `q1` is honest.
+    private static let supportsQuic = true
 
     /// This Mac's user-visible name, as System Settings ▸ General ▸ About shows it. Computed once:
     /// it can only change via a relaunch-worthy system setting.
@@ -576,23 +672,74 @@ final class RelayClient {
         }
     }
 
+    // MARK: files arriving over QUIC (stage 2.9)
+
+    /// `QuicService` reports every accepted file here, at most four times a second.
+    func quicFileProgress(_ progress: QuicFileProgress) {
+        let shown = TransferProgress(name: progress.name, done: Int(progress.done), total: Int(progress.size), cancellable: progress.done < progress.size)
+        if let at = quicIncoming.firstIndex(where: { $0.key == progress.key }) {
+            quicIncoming[at].progress = shown
+        } else {
+            quicIncoming.append((progress.key, shown))
+            refreshPartialsSoon()   // a resumed file is not "incomplete" any more
+        }
+        incomingFile = currentIncoming()
+    }
+
+    func quicFileEnded(_ key: UInt64) {
+        quicIncoming.removeAll { $0.key == key }
+        // Not cleared at once: the next file of a folder starts a moment later, and the card would flicker 50 times.
+        if quicIncoming.isEmpty { refreshPartialsSoon() } else { incomingFile = currentIncoming() }
+    }
+
+    func cancelIncoming() { onCancelIncoming?() }
+
+    private func currentIncoming() -> TransferProgress? {
+        quicIncoming.first?.progress ?? fileInbox.progress.map { TransferProgress(name: $0.name, done: $0.received, total: $0.total) }
+    }
+
+    /// Looks at the inbox folder again, once for everything that happens within 300 ms.
+    func refreshPartialsSoon() {
+        guard incomingRefresh == nil else { return }
+        incomingRefresh = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self else { return }
+            self.incomingRefresh = nil
+            self.incomingFile = self.currentIncoming()
+            self.quicInbox?.scan { [weak self] result in
+                Task { @MainActor in self?.showPartials(result.partials) }
+            }
+        }
+    }
+
+    private func showPartials(_ found: [QuicFileInbox.Partial]) {
+        let arriving = fileInbox.activeQuicIds()
+        let shown = found.filter { !arriving.contains($0.id) }
+        if shown != partialFiles { partialFiles = shown }
+    }
+
+    /// "Clear" on an incomplete file. Nothing happens to one that is arriving right now, over either path.
+    func clearPartial(_ partial: QuicFileInbox.Partial) {
+        guard fileInbox.letGoOfQuicPartial(partial.id) else { return }
+        quicInbox?.discard(partial.id) { [weak self] _ in
+            Task { @MainActor in self?.refreshPartialsSoon() }
+        }
+    }
+
     /// Mirror the inbox's progress into the observable `incomingFile`, and keep a sweeper running
     /// for as long as something is arriving.
     private func publishIncoming() {
-        incomingFile = fileInbox.progress.map {
-            TransferProgress(name: $0.name, done: $0.received, total: $0.total)
-        }
-        guard incomingFile != nil, incomingSweeper == nil else { return }
+        incomingFile = currentIncoming()
+        guard fileInbox.progress != nil, incomingSweeper == nil else { return }
         incomingSweeper = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(15))
                 guard let self else { return }
                 self.fileInbox.sweep()
-                self.incomingFile = self.fileInbox.progress.map {
-                    TransferProgress(name: $0.name, done: $0.received, total: $0.total)
-                }
-                if self.incomingFile == nil {
+                self.incomingFile = self.currentIncoming()
+                if self.fileInbox.progress == nil {
                     self.incomingSweeper = nil
+                    self.refreshPartialsSoon()   // a QUIC partial this path was continuing in may have stopped again
                     return
                 }
             }
@@ -625,12 +772,8 @@ final class RelayClient {
             guard let self else { return }
             switch outcome {
             case let .success(url):
-                self.log("file saved: \(url.path)")
                 self.replyAck(frame)
-                self.announceSaved(url)
-                let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                self.record(FileTransferRecord(direction: .received, name: url.lastPathComponent, bytes: bytes,
-                                               status: .done, date: Date(), location: url))
+                self.recordReceivedFile(url)
             case let .failure(error):
                 self.log("file save failed: \(error.localizedDescription)")
                 self.replyNack(frame, "The Mac couldn't write the file")
@@ -642,6 +785,23 @@ final class RelayClient {
                 }
             }
         }
+    }
+
+    /// Everything that follows a received file being in its final place: the log line, the (burst-grouped) banner and the Files history
+    /// row. The WebSocket path (`saveIncomingFile`) and the QUIC path (`QuicService`) both end here, so a file looks the same either way.
+    func recordReceivedFile(_ url: URL) {
+        refreshPartialsSoon()
+        log("file saved: \(url.path)")
+        announceSaved(url)
+        let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        record(FileTransferRecord(direction: .received, name: url.lastPathComponent, bytes: bytes,
+                                  status: .done, date: Date(), location: url))
+    }
+
+    /// A file that arrived over QUIC could not be written (the phone was told). The WebSocket path posts the same banner with the name.
+    func reportReceivedFileFailure() {
+        log("file save failed")
+        Task { await MacNotifier.post(title: "Couldn't save file", body: "A file from your phone could not be written.") }
     }
 
     /// One banner for a burst of received files, updated in place: the first is named, later ones
@@ -683,7 +843,8 @@ final class RelayClient {
     /// Add a row to the Files history (newest first, capped).
     private func record(_ row: FileTransferRecord) {
         fileHistory.insert(row, at: 0)
-        if fileHistory.count > Self.fileHistoryCap { fileHistory.removeLast(fileHistory.count - Self.fileHistoryCap) }
+        // The oldest goes first, but never a row whose file is still going to be sent.
+        while fileHistory.count > Self.fileHistoryCap, let at = fileHistory.lastIndex(where: { $0.status != .waitingForLan }) { fileHistory.remove(at: at) }
     }
 
     /// Retry a failed row: send its sources again (same transfer ids, so the phone resumes a
@@ -694,7 +855,30 @@ final class RelayClient {
         sendFilesToPhone(row.resumeSources)
     }
 
-    func clearFileHistory() { fileHistory.removeAll() }
+    /// Empties the history, except for the files that wait for the LAN: a send that is still going to happen must stay visible.
+    func clearFileHistory() { fileHistory.removeAll { $0.status != .waitingForLan } }
+
+    /// The user gave up on a file that waits for the LAN.
+    func cancelWaiting(_ row: FileTransferRecord) {
+        guard let item = waitingItems.removeValue(forKey: row.id), let at = fileHistory.firstIndex(where: { $0.id == row.id }) else { return }
+        fileHistory[at].status = .failed("Cancelled")
+        // A retry sends the bare file, which would lose the folder it came from: offered only for a loose one.
+        if item.dir == nil { fileHistory[at].resumeSources = [item.url] }
+    }
+
+    /// Sends what waits for the LAN once QUIC is possible again (stage 2.8): the same files, so the same transfer ids, so each continues where it
+    /// stopped. Called on every link change and `caps`; the items leave `waitingItems` here, on the main actor, so nothing is sent twice.
+    private func resumeWaiting() {
+        guard !waitingItems.isEmpty, lanIsActive, quicAvailable else { return }
+        let rows = fileHistory.filter { waitingItems[$0.id] != nil }.reversed()   // oldest first
+        let items = rows.compactMap { waitingItems.removeValue(forKey: $0.id) }
+        waitingItems.removeAll()
+        fileHistory.removeAll { $0.status == .waitingForLan }
+        guard let first = items.first else { return }
+        log("files -> phone: the LAN is back, continuing \(items.count) waiting file(s)")
+        if outgoingBatch == nil { outgoingBatch = .starting(name: first.name, count: items.count) }
+        startBatch(FileBatchPlanner.Plan(items: items))
+    }
 
     /// Abandon the batch in flight (the drop zone's Cancel).
     func cancelOutgoing() { fileSender.cancel() }
@@ -710,6 +894,13 @@ final class RelayClient {
             return
         }
         log("files -> phone: \(plan.items.count) file(s) (\(lanPeerConnected ? "lan" : "relay"))")
+        // Which path each file takes (stage 2.1's rule, acted on since stage 2.5; `FileSender` asks again per file). Fixed words only: nothing
+        // about the files or the peer.
+        let verdicts = plan.items.map {
+            FileTransportChoice.choose(link: lanIsActive ? .lan : .relay, peerCaps: peerCaps.caps, size: Int64($0.size), isClipboardImage: false)
+        }
+        let counted = Dictionary(grouping: verdicts, by: \.logWord).map { "\($0.key) \($0.value.count)" }.sorted().joined(separator: ", ")
+        log("files -> phone: transport choice \(counted)")
 
         fileSender.send(
             items: plan.items,
@@ -720,7 +911,7 @@ final class RelayClient {
                 DispatchQueue.main.sync {
                     MainActor.assumeIsolated {
                         guard let self else { return nil }
-                        if self.lanPeerConnected {
+                        if self.lanIsActive {
                             self.onLocalFile?(payload)
                             return .lan
                         }
@@ -731,6 +922,29 @@ final class RelayClient {
                         return nil
                     }
                 }
+            },
+            choose: { [weak self] size in
+                // Asked per file, from the sender's queue: the link and the phone's capabilities are main-actor state (like the transport's).
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated {
+                        guard let self else { return .ws }
+                        return FileTransportChoice.choose(link: self.lanIsActive ? .lan : .relay, peerCaps: self.peerCaps.caps, size: Int64(size), isClipboardImage: false)
+                            .orWait(peerSpokeQuic: self.peerCaps.lastSpokeQuic)
+                    }
+                }
+            },
+            quic: quicFileRoute,
+            recheckLan: { [weak self] isCancelled in
+                // On the sender's queue, which may block; main never waits for it.
+                let joins: @Sendable () -> Int = { DispatchQueue.main.sync { MainActor.assumeIsolated { self?.lanJoins ?? 0 } } }
+                let before = joins()
+                DispatchQueue.main.sync { MainActor.assumeIsolated { self?.log("files -> phone: the LAN link is in doubt"); self?.onLanDoubt?() } }
+                let deadline = Date().addingTimeInterval(LanDoubt.answerTimeout)
+                while joins() == before {
+                    if isCancelled() || Date() >= deadline { return false }
+                    Thread.sleep(forTimeInterval: LanDoubt.answerInterval)
+                }
+                return true
             },
             progress: { [weak self] progress in
                 DispatchQueue.main.async {
@@ -750,15 +964,31 @@ final class RelayClient {
         let problems = batchProblems
         batchProblems = []
         for row in FileHistoryBuilder.sentRecords(items: batchItems, result: result).reversed() { record(row) }
+        // Only files of this pairing's batch (unpairing empties `batchItems`): one that waited for the old phone must never go to a new one.
+        for item in result.waiting where batchItems.contains(item) {
+            let row = FileHistoryBuilder.waitingRow(for: item)
+            waitingItems[row.id] = item
+            record(row)
+        }
         batchItems = []
-        log("file batch done: \(result.sent.count) sent, \(result.failures.count) failed, \(result.notSent) not sent")
+        log("file batch done: \(result.sent.count) sent, \(result.failures.count) failed, \(result.notSent) not sent, \(result.waiting.count) waiting for the LAN")
+        #if DEBUG
+        NSLog("[QuicSendTest] done: %d sent, %d failed, %d not sent", result.sent.count, result.failures.count, result.notSent)   // stderr is unbuffered: the device script reads it
+        if !result.waiting.isEmpty { NSLog("[QuicSendTest] waiting: %d", result.waiting.count) }
+        #endif
+        defer { resumeWaiting() }   // the LAN may have come back between a file's break and its pause
 
-        let total = result.sent.count + result.failures.count + result.notSent
+        let total = result.sent.count + result.failures.count + result.notSent + result.waiting.count
         let title: String
         var body: String
         if result.cancelled {
             title = "Sending cancelled"
             body = "\(result.sent.count) of \(total) sent"
+        } else if !result.waiting.isEmpty, result.failures.isEmpty, result.notSent == 0 {
+            title = "Waiting for local network"
+            let what = result.waiting.count == 1 ? result.waiting[0].name : "\(result.waiting.count) files"
+            body = "\(what) will continue when your phone is on the same Wi-Fi"
+            if !result.sent.isEmpty { body += " · \(result.sent.count) sent" }
         } else if result.failures.isEmpty && result.notSent == 0 {
             if result.sent.count == 1 {
                 title = "Sent to your phone"
@@ -867,6 +1097,30 @@ final class RelayClient {
         if let charging = stat.charging { phoneCharging = charging }
         if let name = stat.name, !name.isEmpty { phoneName = name }
         applyMedia(json)
+        applyCaps(json)
+    }
+
+    /// The `caps` of a phone `stat`. A stat without a usable `caps` (battery, proximity, media...) leaves what is known alone.
+    private func applyCaps(_ json: String) {
+        guard let raw = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] else { return }
+        peerCaps.applyStat(raw)
+        resumeWaiting()   // the phone's `caps` arrive a moment after the LAN link itself
+    }
+
+    /// The LAN server tells us whether a phone is connected over the LAN-direct link. Set through here (not the bare flag) so the
+    /// capabilities are forgotten once the phone has left both links.
+    func lanPeerChanged(_ connected: Bool) {
+        let wasConnected = lanPeerConnected
+        phoneLinks.lanReported(connected)
+        if connected { lanJoins += 1 }
+        peerLinksChanged()
+        if wasConnected && !connected { onLanPeerLost?() }
+    }
+
+    /// One phone can be on the relay AND on the LAN; its capabilities are forgotten only when it is gone from both.
+    private func peerLinksChanged() {
+        peerCaps.linksChanged(relayOnline: peerOnline, lanConnected: lanPeerConnected)
+        resumeWaiting()
     }
 
     /// The media fields of a phone `stat`. A stat that carries none (battery, name…) leaves the card
@@ -1108,6 +1362,9 @@ final class RelayClient {
         clipHistory.removeAll()
         fileHistory.removeAll()
         batchItems.removeAll()
+        waitingItems.removeAll()
+        quicIncoming.removeAll()
+        incomingFile = nil
         notifications.removeAll()
         messages.removeAll()
         pendingReplies.removeAll()
@@ -1254,13 +1511,15 @@ final class RelayClient {
         case let .joined(peers):
             status = .joined
             reconnectAttempt = 0
-            peerOnline = peers.contains(Config.peerDevice)
+            phoneLinks.relayReported(online: peers.contains(Config.peerDevice))
+            peerLinksChanged()
             log("joined; peers=\(peers)")
             if peerOnline { pushStatNow() } // give the phone a fresh value without waiting for the poll
         case let .peer(state, device):
             if device == Config.peerDevice {
                 let cameOnline = (state == "online") && !peerOnline
-                peerOnline = (state == "online")
+                phoneLinks.relayReported(online: state == "online")
+                peerLinksChanged()
                 if cameOnline { pushStatNow() }
             }
             log("peer \(device) \(state)")
@@ -1338,7 +1597,38 @@ final class RelayClient {
             log("cmd: lock screen")
             ScreenLock.lock()
         default:
-            log("cmd: ignoring unknown action \(action)")
+            if action.hasPrefix("{") {
+                handleQuicControl(action)
+            } else {
+                log("cmd: ignoring unknown action \(action)")
+            }
+        }
+    }
+
+    /// A JSON action from the phone: one of the `q.*` actions that open and close a QUIC session. The `echo` kind exists in a debug
+    /// build only. Never logs the payload (later stages route secrets through here), only the kind of outcome.
+    private func handleQuicControl(_ action: String) {
+        #if DEBUG
+        let allowEcho = true
+        #else
+        let allowEcho = false
+        #endif
+        switch QuicControl.parse(action, allowEcho: allowEcho) {
+        case let .action(parsed):
+            let what: String
+            switch parsed {
+            case .request: what = "request"
+            case .accept: what = "accept"
+            case .offer: what = "offer"
+            case .reject: what = "reject"
+            case .end: what = "end"
+            }
+            log("cmd: quic \(what) received")
+            onQuicControl?(parsed)
+        case .unknown:
+            log("cmd: ignoring unknown action (json, \(action.utf8.count) bytes)")
+        case let .invalid(code):
+            log("cmd: invalid quic action (\(code))")
         }
     }
 
@@ -1430,6 +1720,10 @@ extension RelayClient {
     /// Whether the phone is reachable on *either* transport (relay peer online or a LAN peer).
     /// Drives the menu-bar icon's brightness (full when linked, dimmed when not).
     var isLinked: Bool { peerOnline || lanPeerConnected }
+
+    /// The phone is really on the LAN-direct link: it is the only one up, or the one it joined last (`PhoneLinks`, stages 2.7 and 2.11). Files
+    /// and QUIC sessions are routed by this, not by the bare `lanPeerConnected`, which can be stale.
+    var lanIsActive: Bool { phoneLinks.active == .lan }
 
     /// JSON payload encoded into the pairing QR shown to the phone.
     var pairingQRPayload: String { PairingStore.qrPayload(pairing) }

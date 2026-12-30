@@ -34,11 +34,12 @@ fourth is a stock-Android system service the Android app talks to through a tric
 | Path | Transport | Touches the relay? | Direction |
 |---|---|---|---|
 | **Clipboard sync** | WebSocket `clip` frames (images: `file`) | Yes — *or* LAN-direct (§5.1) | Both ways |
-| **Files and folders** | WebSocket `file` frames, chunked + acked (§5.4) | Yes — *or* LAN-direct (§5.1) | Both ways |
-| **Remote lock** | WebSocket `cmd` frames | Yes — *or* LAN-direct (§5.1) | Phone → Mac |
+| **Files and folders** | On the LAN-direct link with a QUIC-capable peer: one QUIC stream per file (§5.6). Otherwise WebSocket `file` frames, chunked + acked (§5.4) | QUIC: never. WebSocket: yes — *or* LAN-direct (§5.1) | Both ways |
+| **Remote lock** | WebSocket `cmd` frames | Yes — *or* LAN-direct (§5.1) | Phone → Mac (`cmd` also carries the Mac → phone QUIC control actions, §5.6) |
 | **Battery telemetry** | WebSocket `stat` frames | Yes — *or* LAN-direct (§5.1) | Both ways (Mac↔Phone) |
 | **Notification mirroring** | WebSocket `note` frames | Yes — *or* LAN-direct (§5.1) | Phone → Mac |
 | **Message (SMS) mirroring + replies** | WebSocket `sms` frames | Yes — *or* LAN-direct (§5.1) | Phone → Mac (mirror); Mac → phone (reply request), phone → Mac (ack) |
+| **QUIC data plane** *(files ride on it; screen, audio and camera are planned)* | QUIC (UDP) between the phone and the Mac, set up through `cmd` control actions (§5.6) | No — LAN only | Both ways |
 | **App updates** | Sparkle appcast (Mac) / GitHub "latest release" API (Android: the app downloads the APK itself, §3.9) | No — GitHub | GitHub → app |
 | **Media (now playing + controls)** | WebSocket `stat` frames (`media`, `mediaArt` / `mediaCmd`, §5.5) | Yes — *or* LAN-direct (§5.1) | Phone → Mac (state); Mac → phone (controls) |
 | **Proximity auto-lock** | BLE advertisement | **No** (fully local) | Phone advertises → Mac decides |
@@ -657,7 +658,7 @@ phone panel, a Notifications / Messages tab strip, clip history and Settings.
 | `ScreenLock.swift` | Locks the screen (§4.3) |
 | `Pairing.swift` / `PairingWindow.swift` | Room/key generation, Keychain, the v3 QR |
 | `LoginItem.swift` | `SMAppService` auto-start at login |
-| `MenuPanel.swift`, `DashboardWindow.swift`, `PhonePanel.swift`, `FeaturePanel.swift`, `ClipHistoryScreen.swift` | The popover and the dashboard: phone identity, Notifications/Messages tabs (the Messages tab has the reply composer), clip history |
+| `MenuPanel.swift`, `DashboardWindow.swift`, `OverviewPage.swift`, `FilesPage.swift`, `FeaturePanel.swift`, `ClipHistoryScreen.swift` | The popover and the dashboard: phone identity, Notifications/Messages tabs (the Messages tab has the reply composer), clip history |
 | `SettingsWindow.swift`, `AppearanceSettings.swift`, `AboutView.swift`, `DashboardComponents.swift` | Settings, appearance, relay, about, shared M3 components |
 | `ShareExtension/` | Finder ▸ Share ▸ "Send to Phone" — sandboxed, so it records **everything the share selected** (up to 500 files/folders, in order) in its own container (`ShareHandoff`) and opens ONE `linktomac://send?id=<uuid>` (`NSWorkspace.open`; `NSExtensionContext.open` does nothing for a Finder share extension). Inert under ad-hoc signing, runs in the Developer-ID build |
 | `ShareHandoff.swift` | Foundation-only, compiled into the app, the extension **and** the test target so the writer and the reader are one source. `write` (extension) puts `{paths, created}` in `<container>/Data/Library/Caches/ShareHandoff/<uuid>.json`; `consume` (app) returns the paths as `[URL]` and accepts only a canonical-UUID id, a regular file owned by the user, ≤ 1 MiB, well-formed, ≤ 120 s old, 1…500 absolute paths of ≤ 1024 bytes — **one bad path rejects the whole record** — and deletes the record whether or not it passes (single use); leftovers older than 10 min are swept. `maxPaths` (500) equals the extension's `NSExtensionActivationSupportsFileWithMaxCount`: with a smaller activation count Finder hides the entry for a selection the app would accept, with a larger one it would offer a selection the app refuses. `ShareHandoffTests` |
@@ -671,11 +672,11 @@ receive/heartbeat run as detached `Task`s. App-level ping every 25 s with a 50 s
 "pong timeout" that tears down a half-open socket (after sleep/wake or a NAT timeout, *sending*
 proves nothing — only receiving does); exponential backoff reconnect capped at 30 s. Joins as `"mac"`.
 On a received `clip` it writes to the pasteboard (and appends to an in-memory clip-history ring the
-dashboard reads); on a `cmd` it dispatches to a handler (currently only `"lock"`). It also **reports the
+dashboard reads); on a `cmd` it dispatches to a handler: `"lock"`, or — for an action that starts with `{` — the QUIC control actions of §5.6 (`handleCommand` → `onQuicControl`, logging only the *kind* of outcome, never the payload). It also **reports the
 Mac's battery** as `stat` frames (`BatteryMonitor.swift`, IOKit power sources) merged with the BLE
 proximity reading (§8): pushed the moment a peer connects and whenever either changes; a desktop Mac with
 no battery sends only proximity. **Inbound** `stat` is decoded into `phoneBatteryLevel`/`phoneCharging`/
-`phoneName` for the PhonePanel. Inbound `note` frames are upserted by key into the notification ring and
+`phoneName` for the dashboard. Inbound `note` frames are upserted by key into the notification ring and
 raised as banners (§5.2); inbound `sms` frames feed the message store and resolve reply acks (§5.3);
 inbound `file` frames go through `receiveRemoteFile` (§4.4). Two persisted outbound gates
 (`sendToAndroid`, `syncImages`, Settings ▸ Clipboard) are the Mac-side switches for one-way flows — the
@@ -748,14 +749,14 @@ notification identifier).
 
 JSON text frames over WebSocket. The relay reads control frames but treats `clip`/`cmd`/`stat`/`note`/`sms`/`file`
 payloads as opaque. Defined in `server/src/protocol.ts`, mirrored by `RelayProtocol.swift`
-(Mac) and inline `JSONObject` building in `RelayClient.kt` (Android).
+(Mac) and inline `JSONObject` building in `RelayClient.kt` (Android). `cmd` travels **both ways** since the QUIC work and carries JSON control actions as well as `lock` — see §5.6; the relay is unchanged because it never reads a `cmd`.
 
 ```jsonc
 // client → relay
 { "t": "join", "room": "<roomId>", "device": "android" | "mac" }
 { "t": "clip", "nonce": "<base64>", "ct": "<base64>" }   // forwarded verbatim
 { "t": "cmd",  "nonce": "<base64>", "ct": "<base64>" }   // action E2E-encrypted, forwarded verbatim
-{ "t": "stat", "nonce": "<base64>", "ct": "<base64>" }   // telemetry (battery ± name; Mac also ± BLE prox/rssi), bidirectional, E2E-encrypted, forwarded verbatim
+{ "t": "stat", "nonce": "<base64>", "ct": "<base64>" }   // telemetry (battery ± name; Mac also ± BLE prox/rssi ± lan address hints, §5.1), bidirectional, E2E-encrypted, forwarded verbatim
 { "t": "note", "nonce": "<base64>", "ct": "<base64>" }   // mirrored notification (phone → Mac), E2E-encrypted, forwarded verbatim
 { "t": "sms",  "nonce": "<base64>", "ct": "<base64>" }   // phone → Mac: mirrored SMS batch/delta, reply ack; Mac → phone: reply request. E2E-encrypted, forwarded verbatim
 { "t": "file", "nonce": "<base64>", "ct": "<base64>" }   // both ways: clipboard image, file chunk, chunk ack/nack. plaintext = u16 header-len ‖ header JSON ‖ raw bytes (§5.4), E2E-encrypted, forwarded verbatim
@@ -766,7 +767,7 @@ payloads as opaque. Defined in `server/src/protocol.ts`, mirrored by `RelayProto
 { "t": "peer",   "state": "online" | "offline", "device": "mac" }
 { "t": "clip",   "nonce": "...", "ct": "..." }            // the peer's frame, relayed
 { "t": "cmd",    "nonce": "...", "ct": "..." }            // the peer's command, relayed
-{ "t": "stat",   "nonce": "...", "ct": "..." }            // the peer's telemetry (battery ± name; Mac also ± BLE prox/rssi), relayed
+{ "t": "stat",   "nonce": "...", "ct": "..." }            // the peer's telemetry (battery ± name; Mac also ± BLE prox/rssi ± lan hints), relayed
 { "t": "note",   "nonce": "...", "ct": "..." }            // the peer's mirrored notification, relayed
 { "t": "sms",    "nonce": "...", "ct": "..." }            // the peer's mirrored SMS batch/delta, reply request or reply ack, relayed
 { "t": "file",   "nonce": "...", "ct": "..." }            // the peer's clipboard image, file chunk, or chunk ack/nack, relayed
@@ -796,6 +797,21 @@ is the client (`LanClient.kt`, OkHttp). Transport is plain `ws://` (no TLS on th
   Wi-Fi network is present and not already LAN-joined, and stops on join. Off Wi-Fi (e.g. cellular)
   the Mac can't be on the LAN, so the phone drops discovery — releasing its battery-draining Wi-Fi
   multicast lock — and leans on the relay.
+- **Finding the Mac without mDNS.** mDNS alone proved fragile: on a campus Wi-Fi the phone's NSD sent six queries and found nothing while
+  the Mac advertised normally (`dns-sd` saw it), so the LAN stayed down for good. `ConnectionManager` therefore keeps a `LanHostBook`
+  (`LanHostBook.kt`, plain Kotlin) ordered **mDNS result > the Mac's own hint > the manual seed > the last address that joined**, with the
+  address that is *currently* joined first; one that fails twice yields to the next, and a new network clears the failures. (1) The
+  **last joined address** is persisted (`SharedPreferences`) and tried the moment Wi-Fi is up, before mDNS answers. (2) The Mac writes
+  its private IPv4 addresses into its `stat` as **`"lan":["192.168.1.10:53124", …]`** (`LanAddressHint.swift`: only `en<n>`
+  interfaces that are up and running, RFC 1918 only, at most three, only when LAN-direct is on); the phone, on Wi-Fi without a LAN link,
+  tries them — over the relay this brings the LAN up whatever the network does to multicast. The hint is **untrusted input**: strict
+  canonical parsing (`StatLan`, pinned by `protocol-vectors/stat-lan.json`, run by both sides), a bad item is skipped, a bad field is
+  "no information", and the HMAC handshake below authenticates whoever answers. Addresses are never logged (`host`/`addr` are
+  forbidden log names); the book and its entries print no address either.
+  **IPv6 and failures** (`LanAddress.kt`): an IPv6 address is bracketed in the URL only (the book and the QUIC client keep it raw), a
+  link-local one with a zone (`%wlan0`) never enters the book, and of several resolved addresses IPv4 is picked first. One failed attempt
+  counts once: the client reports "connecting" again when the retry starts, and only the status that carries an error is a failure. The
+  first attempt after Wi-Fi returns often leaves over mobile data and fails, so counting it twice dropped the right address at once.
 - **Auth handshake** (LAN has no relay token/room gate): on connect the Mac sends
   `{ t:"hello", nonce }`; the phone replies `{ t:"auth", proof }` where
   `proof = base64(HMAC-SHA256(key, nonce))`; the Mac verifies in constant time and replies
@@ -915,6 +931,22 @@ grant rows carry the same hint until the permission is held.
 
 ### 5.4 File transfer (`file`, both directions)
 
+**Two paths, one feature.** Which path a file takes is decided per file, when it is sent (`FileTransportChoice`, Swift and Kotlin twins pinned by the
+`transport` vectors). This section describes the **WebSocket path**: the relay, an older peer, and every clipboard image. On the LAN-direct link with a
+peer that announced `q1`, a file goes over its own **QUIC stream** instead (§5.6). The Files screens, history, notifications, folder rules, transfer id
+and honest receipts are the same; what differs:
+
+| | WebSocket path (this section) | QUIC path (§5.6) |
+|---|---|---|
+| Size | **1 GiB** per file | no limit but free space; above 1 GiB a file whose link falls to the relay **waits** for the LAN |
+| Pieces | 640 KiB chunks, each acked, 4 in flight, paced on the relay | one stream of raw bytes; no chunks, acks or pacing |
+| Resume point | whole chunks (`have` = chunks) | whole MiB (`have` = bytes) |
+| Half-received file | temp file, kept **10 min**, known only to the running app | kept until **6 h** without a new byte, **survives a restart**: Mac `~/Library/Application Support/LinkToMac/inbox/<id>.qpart` (excluded from Time Machine), phone a pending `Downloads` row plus a register in `noBackupFilesDir` (not in Auto Backup) |
+| Shown when incomplete | no | "Incomplete" in both Files screens, removable |
+| Cancel | sender only | either side |
+
+A half-received file can continue on the other path (stage 2.7). Once a file has touched QUIC, the QUIC column's retention applies to it.
+
 One frame type carries four things: a **clipboard image**, a **chunk of a file**, and a chunk's **ack** or
 **nack**. The plaintext inside the v2 envelope (AAD `"file"`) is
 
@@ -964,13 +996,13 @@ both senders, so sending the *same file again* reuses it. The receiver recognise
 reports `have`, and the sender seeks past those chunks (clamped so the last chunk always goes: it is what
 completes the file and earns the final ack). Only the few chunks that were in the ack window when it
 stopped are re-sent. No UI is needed — re-drop on the Mac, re-share on the phone, or Retry in the phone's
-Files screen. A receiver keeps a half-received transfer for **10 min**; one idle for 2 min stops showing as
+Files screen. On this path a receiver keeps a half-received transfer for **10 min**; one idle for 2 min stops showing as
 "receiving" and may be evicted to make room for a new transfer (a live one never is). An edited file changes
 size or mtime and so starts fresh (an edit preserving both can't be told apart). An old peer ignores `have`
 and re-sends everything — correct, just slower. Resume needs the *receiver* to still hold the partial, so it
-survives a dropped link or a cancel, not a restart of the receiving app.
+survives a dropped link or a cancel, not a restart of the receiving app (a QUIC partial survives that too, §5.6).
 
-**Size and memory.** The cap is **1 GiB per file** (`FileFrame.maxTransferBytes` / `MAX_TRANSFER_BYTES` —
+**Size and memory.** The cap of this path is **1 GiB per file** (`FileFrame.maxTransferBytes` / `MAX_TRANSFER_BYTES` —
 they must match). Both receivers stream each chunk into a temp file at `seq × chunk size` and move the
 finished file into place, so a gigabyte costs one chunk of RAM instead of two gigabytes (holding chunks in a
 dictionary is what used to cap files at 64 MB). The phone also sends a large share-sheet file straight from
@@ -983,12 +1015,12 @@ in Kotlin) split on `/` and `\`, drop empty / `.` / `..` parts, replace `:`, cap
 the path at 8 levels, so it can't escape the folder — pinned by `protocol-vectors/dir-sanitize.json`. A
 sender walks at most 1,000 files per folder and skips hidden entries and nested symlinks.
 
-**Cancel** is one-sided: the Mac drop zone's Cancel and the phone notification's Cancel just stop sending.
+**Cancel** is one-sided on this path (over QUIC either side can cancel, §5.6): the Mac drop zone's Cancel and the phone notification's Cancel just stop sending.
 There is deliberately no `cancel` op: an *old* peer parses an unknown `op` as a data chunk, so adding one
 would corrupt transfers with older apps. The receiver stops hearing from the sender and drops the partial
 when it expires.
 
-**Receiver bounds** (an inbound transfer is peer-controlled): 2 concurrent transfers, 1 GiB each, no chunk
+**Receiver bounds** of this path (an inbound transfer is peer-controlled; §5.6 has the QUIC ones): 2 concurrent transfers, 1 GiB each, no chunk
 longer than the chunk size, a temp file name that can't be steered by the (untrusted) id (the phone sanitises
 the id into the name; the Mac uses a random one), a 10 min retention, and a purge of leftover temp files at
 startup.
@@ -1031,9 +1063,104 @@ existing `stat` plaintext, so the relay is untouched. Pinned by `protocol-vector
   an app that doesn't offer an action (`PlaybackState.actions`) shows as `can:{…:false}` and the Mac
   disables the button. The Mac sends `seek`/`vol` once, on release (not while dragging).
 - Logs carry no title, artist or app name (`check-log-privacy.mjs` forbids `title`/`artist`/`album`).
+- **Why every session is watched.** Many players activate their `MediaSession` first and write the title a moment later. The phone used to choose
+  a session only when the platform's session *list* changed and only if it already had a title, so it followed nothing, registered no callback,
+  and never heard about the title: the Mac's card stayed empty until "Mirror media" was switched off and on. Two sessions that were both already
+  listed (one paused, one just started) never triggered a new choice either, so the Mac kept the paused one. `MediaSessionTracker` (plain Kotlin,
+  JVM-tested) now watches **every** listed session and chooses again (`MediaState.pickCurrent`, unchanged) whenever any of them reports a
+  metadata or playback change. Reproduced and verified on a device with a debug session that is active first and titled 3 s later
+  (`mobile/scripts/media-check.sh`).
 - Out of scope for now (a possible phase 2, not built): streaming the phone's *audio* to the Mac. It would
   need `MediaProjection` + `AudioPlaybackCapture` (per-session consent, apps may opt out) and a LAN-direct
   binary stream — the relay's 1 MiB frame and 120 frames/10 s limits don't fit continuous audio.
+
+### 5.6 QUIC data plane: control, session and files
+
+> **Status.** The control and session layer (Phase 1) and **file transfer in both directions** (Phase 2, stages 2.1–2.9) are built; they are on
+> `feat/quic-foundation` and in no release yet. A file takes QUIC when the phone is on the LAN-direct link and announced `q1`, and the WebSocket path
+> (§5.4) otherwise. Screen, audio and camera streams arrive in later phases (plan `docs/plans/2026-11-14-quic-data-plane.md`), and this section is
+> rewritten in full when they do (stage 6.11). What is described here is what the code does today; the per-component detail lives in
+> `mac/CLAUDE.md` (`Quic/`) and `mobile/CLAUDE.md` (`quic/`, `native-src/quic-core`).
+
+**Why.** Large files, screen and media streaming don't fit the WebSocket path (the relay's 1 MiB frame and 120
+frames/10 s limits, TCP head-of-line blocking, no datagrams). QUIC gives independent streams and unreliable
+datagrams over one UDP port. The WebSocket link stays the **control plane**: it is already authenticated,
+end-to-end encrypted and relayed, so it is where a session is asked for, offered and ended.
+
+**`cmd` is two-way.** `cmd` used to be phone → Mac (`lock`). The Mac now sends it too:
+`RelayClient.sendCommand` writes it to exactly **one** link — `CommandRoute.choose(lanConnected:relayOnline:)`
+picks the LAN-direct link, else the relay, else nothing — and **never queues** (a `q.req` must be fresh). The
+envelope is unchanged (v2, AAD `"cmd"`); the phone opens it with `InboundCmd.open`. `true` means a socket took
+the frame, not that the phone received it. The relay learns nothing: a `cmd` is opaque to it.
+
+**Control actions.** A `cmd` whose action string starts with `{` is a JSON object with an `a` field:
+
+| `a` | Fields | Meaning |
+|---|---|---|
+| `q.req` | `sid`, `kind` | "open a session of this kind" (`cast`, `file`, `audio`, `cam`; `echo` only in a debug build) |
+| `q.accept` | `sid` | the asked side agrees |
+| `q.offer` | `sid`, `port`, `fp`, `tok` | **always the Mac's**: where to connect (`port` 1024–65535), the SHA-256 fingerprint to pin (`fp`, 64 lower-case hex), the single-use session token (`tok`, unpadded base64url of 32 bytes) |
+| `q.reject` | `sid`, `reason` | `busy`, `relay`, `unsupported`, … |
+| `q.end` | `sid` | best-effort "this session is over" |
+
+Rules (identical on both sides, pinned by `protocol-vectors/quic-control.json`): at most 4096 UTF-8 bytes, `sid` a
+canonical UUID (lower-cased), `port` a JSON **integer**, an object with a missing or unknown `a` is **ignored
+quietly** (so a newer peer can't break an older one — an old Mac that predates all this simply drops the frame),
+anything else malformed is `invalid`. Encoding writes keys alphabetically so both sides produce the same bytes.
+Either side may ask; if the phone asked there is no accept step; an offer before the accept is ignored.
+
+**Capabilities and the gate.** Each side learns whether the other speaks this protocol from the optional
+`caps:["q1"]` of its `stat` (§5.5): a `stat` without a usable `caps` never changes what is known, an array sets it,
+`[]` means none, and the set is cleared when the peer leaves both links. `QuicGate` is the one place that decides
+who may open a session: **busy** (a session is already running — checked first so it is never disturbed) >
+**relay** (QUIC runs on the LAN-direct link only) > **unsupported** (that kind isn't served here); the UI shows the
+controls only on the LAN link with `q1` announced. A session also ends when the LAN-direct link goes away
+(phone: `ConnectionManager`'s `onLanLost`; Mac: `onLanPeerLost`). Measured on a Galaxy S24 Ultra: the phone's
+session ends 1.7 s after Wi-Fi is switched off, the Mac releases its socket 4.2 s after (bounded by the phone's
+relay reconnect); a phone that vanishes without a trace is noticed by QUIC's own 30 s idle timeout, because the
+Mac never pings it.
+
+**The QUIC connection.** The Mac listens on UDP (preferred 53125, else a free port), TLS 1.3, ALPN `ltm/1`, with a
+long-lived self-signed P-256 identity in its login Keychain (`QuicIdentity`, hand-built DER because macOS can't
+create certificates). The phone is a `quinn` + `rustls` client (`mobile/native-src/quic-core`, behind a thin JNI):
+it accepts **only** a certificate whose SHA-256 equals the `fp` of the offer — host name and clock are ignored —
+and connects by IP literal. The first bidirectional stream is the **session stream**: the client writes the 32 raw
+token bytes; the Mac answers `OK\n`, or `NO\n` + FIN (then the client closes — Network.framework can't), and later
+maybe `END\n`. A token is single use, a wrong one refuses only that connection (up to 4 may wait at once, so a
+stranger on the LAN can't lock the real phone out). Every later stream starts with a channel varint (1 file
+(bidi), 2 screen, 3 camera (uni)); datagrams are accepted only after authentication. Time limits: token within 5 s
+of the connection, offer valid 30 s, idle 30 s (the client also sends a QUIC keep-alive every 5 s), accept 60 s;
+the phone waits 10 s for an offer and 12 s for the connection.
+
+**The file stream (Phase 2, stage 2.2).** One bidirectional stream per file, started with the file channel varint `0x01`. The sender writes a header message (`u16 BE length ‖ canonical JSON`: `id` 8 lower-case hex, `mime`, `mtime`, `name` ≤ 200 bytes, `size` ≤ 2^53−1, optional `dir`; at most 4096 bytes); the receiver answers `{"have":N}` (the bytes it already holds, so a resumed file skips them) or a refusal `{"err":"space|busy|bad-id|write|too-many|bad-header|size|cancelled","ok":false}`; the sender writes exactly `size − have` raw bytes and closes its side (no chunks, no ack window, no pacing: QUIC is reliable and ordered); the receiver answers `{"ok":true}` only **after the file is in its final place**, which is the delivery receipt, or a refusal (`size` for a stream that ended short or carried more, `write` for a disk that failed). A receiver recognises a file stream by its first byte; a bidirectional stream that sends none within 2 s (Network.framework's reserved, byte-less server-initiated stream) is ignored and never delays a real one. Pinned bytes: `protocol-vectors/quic-control.json` section `file_stream`; code: `QuicFileStream` (Swift, Kotlin) and `quic-core/src/file.rs` (Rust, which also holds `send_file` / `receive_file` / `classify_incoming`).
+
+**Receiving on the phone (Phase 2, stage 2.3).** The Rust client accepts the bidirectional streams the Mac starts, judges each by its first byte and, for a file, emits `FileOffer(key, header)`. Kotlin (`QuicFileInbound` on its own thread, rules in `QuicFileReceiver`) answers through `QuicCore.fileDecide`: a refusal code, or a **detached file descriptor** of a pending MediaStore row plus `have`; the core then owns that descriptor and closes it even when the answer is late. The body is written into it in blocks of at least 1 MiB (quinn hands the stream out in ~1.4 kB parts; a write per part cost about a millisecond each), then the core syncs the file and emits `FileWritten`; only when Kotlin has **published the row** (`IS_PENDING=0`, after checking that the file is exactly `size` bytes) and answers `fileFinish(Ok)` does the Mac hear `{"ok":true}`. Every offer ends with exactly one `FileWritten` or `FileFailed`. **Where the data goes:** straight into `Download/Link to Mac[/<dir>]` as a pending row, never into a private temporary file, so there is no copy at the end and no second copy of the file on the disk. **Resume:** the register (`<noBackupFilesDir>/inbox/journal.json`, written atomically) maps the transfer id to the row; a row is trusted only while it exists, is still pending, is ours and was meant for a file of this size, and `have` is the file's real length (from the descriptor, not the SIZE column) rounded **down** to a whole MiB, because the last block of an interrupted write may be torn. **Free space:** the rest of the file plus 64 MiB, or the Mac hears `space`. **At most two transfers at once** (`too-many`), one per id (`busy`). **Janitor:** MediaStore's own expiry of pending rows cannot be set on the target phone (a fixed seven days), so at every service start and after every failed transfer the app deletes its OWN pending rows under `Download/Link to Mac%` that are not running and are either in the register and quiet for more than six hours, or not in it and added more than an hour ago (a younger one may be a WebSocket save in progress); nobody else's rows and no finished file are ever touched. Measured on the phone (Galaxy S24 Ultra, campus Wi-Fi, 2 GB pushed by the Mac's Debug build): the SHA-256 is right, the Mac's elapsed time and the phone's accepted→published time differ by 0.06 s (no step after the last byte), the free space fell by about the file size (not twice), and a `kill -9` at ~211 MB resumed after exactly 202 MiB. The library grew by 178 KB (2,335,320 B at the end of Phase 1 → 2,513,664 B) once the file code, `serde_json` and `tokio` `fs` were really linked. Code: `quic-core/src/{file,client,jni_api}.rs`, `quic/{QuicFileReceiver,QuicFileInbound,PendingJournal,MediaStorePending}.kt`; device scenarios `mobile/scripts/quic-device-test.sh file|filebig|fileresume`.
+
+**Receiving on the Mac (Phase 2, stage 2.4).** `QuicListener` hands every bidirectional stream of the file channel to a small state machine (`driveFile`): the header is decoded (`QuicFileStream.HeaderDecoder`, which reads the channel varint itself, so the listener only peeks at it), `QuicFileInbox.offer` decides, the Mac answers `{"have":N}` or a refusal, the body is written, `finish` moves the file, and the result goes out. **Rules** are pure (`QuicFileReceiverRules`, the same order of checks as the phone's): the id is checked first, because it becomes a file name (`<id>.qpart`; anything but 8 lower-case hex is `bad-id` before any file is touched), then at most two transfers at once (`too-many`), one per id (`busy`), the resume point, and free space. **The partial file** lives in `~/Library/Application Support/LinkToMac/inbox/`, not in the temporary folder (macOS may empty that while a transfer sleeps), and the folder is excluded from Time Machine on every use. **Resume:** an existing `<id>.qpart` is cut to its last whole MiB (the last block of an interrupted write may be torn) and `have` is that length; a partial longer than the file is thrown away. **Free space** (same 64 MiB margin as the phone): `size − have + 64 MiB` on the volume of the partial file, and when the save folder is on **another volume** (`volumeIdentifierKey` differs, so the final rename becomes a copy) also `size + 64 MiB` there. **Back pressure:** the stream is read in pieces of at most 1 MiB, collected to 1 MiB before one write, and the next read is asked for only when the write is done, so QUIC's flow control slows the phone to the disk's speed. **Finishing:** the length must be exactly `size` (a FIN that comes early is `size` and deletes the partial), the file is synced and moved into the save folder with the existing `FileDropStore.moveIn` (collision names, folders from `dir`), and only then does the phone hear `{"ok":true}`; the notification and the Files history row come from the same `recordReceivedFile` the WebSocket path uses. **A broken transfer is not a short one:** a stream that ends with an ERROR (the connection was lost) abandons the transfer and keeps the `.qpart` for a resume, whereas a FIN with too few bytes is a protocol violation. **The slot stays until the move is over**, and the move runs on its own queue: a copy to another disk moves no byte over the connection for as long as it takes, and `QuicFileInbox.hasActive` is what keeps the session from being ended as idle meanwhile (found on a device: 2 GB to an external disk, the session was ended 20 s after the last byte while the file was still being copied, and the phone saw a broken transfer although the file was saved; `QuicFileReceiveIntegrationTests` reproduces it with a slow mover). At launch, `.qpart` files untouched for more than six hours are deleted (stage 2.6, below). **The phone's debug sender** exists only to try all this on a real device before the real sender (stage 2.5): `Client::send_test_file` opens a bidirectional stream and runs `send_file` over `PatternReader` (the pattern `(i·31+7) mod 251`), reached only through the debug-only `QUIC_FILE_PUSH` broadcast; its Rust code is in the shipped library (the crate has no debug configuration), which grew by 20 KB (2,513,664 B → 2,534,064 B). **Measured** (Galaxy S24 Ultra → Mac Debug build, campus Wi-Fi): 64 MB in 3.6 s with the right SHA-256; 2 GB in 83.4 s (24.5 MB/s) into a folder on the Mac's own disk and in 126.5 s (16.2 MB/s, the move included) into a folder on an external disk, both with the right SHA-256 and nothing left in the inbox folder; a Mac killed with `kill -9` at ~201 MB resumed after exactly 191 MiB and the 1 GB file was right. Code: `mac/Sources/LinkToMac/Quic/{QuicFileReceiver,QuicFileInbox,QuicListener}.swift`; tests `QuicFileReceiverTests`, `QuicFileInboxTests`, `QuicFileReceiveIntegrationTests` (the real listener against `echo_client`'s `file`, `file-many`, `file-short`, `file-cut`, `file-stall`); device scenarios `mobile/scripts/quic-device-test.sh macfile|macfilebig|macfileext|macfileresume`.
+
+**Sending (Phase 2, stage 2.5).** Both real senders are on. `FileTransportChoice` is now acted on, per file and at send time (`FileSender` asks again for every file, since the link can change between files): QUIC when the phone is on the LAN-direct link and announced `q1` (no size limit), the WebSocket path otherwise (≤ 1 GiB), a wait for the LAN above that without one (stage 2.8, below). The planner no longer caps the size. **A session is made on demand**: the `file` kind is served and auto-accepted in every build; the sending side asks (`q.req {kind:"file"}`; the Mac as `QuicServer.ensureSession`, the phone as `QuicManager.ensureFileSession`, several callers sharing one request), waits at most 10 s for the offer, and keeps the session while a transfer runs (it is not idle); 30 s after the last transfer the existing idle rule closes it. When no session can be had, a file ≤ 1 GiB still goes the WebSocket way. **The Mac's sender** (`QuicFileSender`, one instance per file, scripted fakes in `QuicFileSenderTests`): header, the phone's `have`, then 1 MiB blocks with at most 4 queued (with a rate limit set: 64 KiB blocks, ≤ 1 MiB queued, each waiting for `TokenBucket` tokens, the rate changeable while it runs), the FIN as its own empty final message right after the last data (stage 0.6), and **"delivered" only on the phone's `{ok:true}`**; a source that gives fewer bytes than promised ends the stream with a reset so the phone keeps its partial file. `QuicFileRoute` is the blocking glue `FileSender` calls (session, stream, cancel flag polled every 200 ms); progress is what the stack has taken, capped one byte below the size until the receipt. **The phone's sender** is the Rust core: `Client::send_file(key, header, fd)` takes a detached descriptor (`ParcelFileDescriptor.detachFd`, so no byte crosses JNI), skips the phone's `have` by `seek` (reading and discarding when the descriptor cannot seek), reports `FileProgress` (every 1 MiB, at most 4 times a second, the first one at once) and exactly one `FileSent` (delivered / refused with the Mac's code / cancelled / broke) before `Closed`; `cancel_file` **resets** the stream (a quinn `SendStream` that is merely dropped is FINISHED, which the Mac would take for a short complete file and delete its partial). Kotlin's `QuicFileSender` blocks the existing batch thread, so notification, Files history, cancel and result sentences are unchanged; it owns the descriptor only when it never reached the core (`SendStart`). Ids are the existing deterministic `SHA-256(name|size|mtime|dir)[:8]`, so sending the same file again resumes in either direction (`have` a multiple of 1 MiB). **One file on both paths (stage 2.7).** A half-received file continues on the other path, in either direction, because the two receivers hand it to each other. The numbers are four pure functions (`CrossResume`, Swift and Kotlin twins pinned by the `cross_resume` vectors): WS → QUIC the partial covers `chunks × 640 KiB` and the QUIC receiver answers that rounded DOWN to a whole MiB; QUIC → WS the QUIC rounding comes first, then `floor(have / 640 KiB)` leading chunks count as stored, **never the last chunk** (it always crosses the wire: it is what completes the file). *QUIC → WS:* the WebSocket inbox, on the first chunk of an id, opens an idle QUIC partial (Mac: `<id>.qpart`; phone: the pending MediaStore row through `WsBridge.claimForWs`, written at `seq × 640 KiB`, never shortened) and finishes IN it (Mac: the `.qpart` goes through `moveIn`; phone: `IS_PENDING=0`, no copy). A QUIC partial is never deleted by the WebSocket TTL or eviction (only its 6 h rule) and the QUIC side answers `busy` for an id a WebSocket continuation is writing. *WS → QUIC:* the QUIC offer takes the WebSocket partial over (Mac: its temp file is renamed to `<id>.qpart`; phone: the prefix is copied into a new pending row), except while a chunk arrived less than 3 s ago (`busy`); a QUIC partial that already exists wins. **The sender falls back by itself:** when a QUIC stream breaks mid-file, `FileSender` / `sendAsFile` ask the transport rule again every 0.5 s for up to 20 s (`QuicFallback`); `.ws` (link now on the relay, ≤ 1 GiB) continues the SAME file over the WebSocket path from the receiver's `have`; still `.quic` gets one more QUIC attempt, then the error. There is NO mid-file upgrade from WebSocket to QUIC: a WebSocket file ends as one, and sending it again later resumes over QUIC. **Which link is in use (Mac):** the phone keeps exactly ONE link joined (a joined LAN link stops the relay), but either one can still look up after the phone has left it: a phone that vanishes says no goodbye, the LAN socket looks connected for about a minute and the relay lists the phone for another 50–100 s (its ping interval is 50 s). So `PhoneLinks` keeps the order of the news, and while both look up **the link the phone joined last wins**; the relay reports every join, also one that replaces its own stale socket. Files and QUIC sessions are routed by it (`RelayClient.lanIsActive`). Both directions were found by device tests: with the bare LAN state a file waited 30 s on a dead socket (stage 2.7), and with "the relay always wins" the same happened to a phone that lost mobile data and came straight back to the Wi-Fi (stage 2.11). Wire reality check: the first QUIC connection after the Mac app starts still times out once (stage 2.3 finding, cause not found); a file sent right then silently goes the WebSocket way, which is why the device scenarios warm QUIC up first.
+
+**After a restart (stage 2.6)** the Mac's `QuicFileInbox.scan()` (at launch) and the phone's `QuicFileReceiver.partials()` (from the register and the MediaStore row) rebuild the list of partials from the disk; a partial is deleted only when it has been quiet for more than 6 h, and anything in the inbox folder that is not `<id>.qpart` (or its `<id>.json`, stage 2.9) is left alone.
+
+**Waiting for the LAN (stage 2.8).** A file over 1 GiB cannot follow the link to the relay, so it pauses instead of failing: it leaves its batch (the next files go on), shows as "Waiting for local network" in the Files list of the side that sends it, and is sent again by itself, with the same transfer id and so from the receiver's `have`, once the transport rule says QUIC again. That is the LAN-direct link AND the peer's `q1`, not the link alone: `caps` arrive in a `stat` a moment later, so both sides check on every link change and every stat (`resumeWaiting`). The rule itself (`FileTransportChoice.choose`, the vectors) is unchanged; on top of it `orWait(PeerCaps.lastSpokeQuic)` turns "too large" into the wait while the peer's capabilities are briefly unknown, between the LAN dropping and the relay joining. A file only QUIC can carry also settles and tries once more when no session could be had. The user can stop a wait; Clear and the row limit never remove one, and unpairing drops them all (a file meant for one Mac or phone never goes to another by itself). **Phone:** `quic/LanWait.kt`, status `waitForLan` in `file-history.json`, so it survives a service restart when the row has a readable `source` (picker sends; the share sheet refuses files over 1 GiB anyway), otherwise it becomes `Interrupted`. **Mac:** `BatchResult.waiting`, `RelayClient.waitingItems`; in memory like the rest of the Mac's file history, so quitting forgets it.
+
+**A side that vanishes without a goodbye (stage 2.11).** A sleeping Mac closes nothing. The QUIC stream breaks after 30 s, the rule is asked for 20 s more and one more attempt is made, all within about a minute, while the phone's LAN socket learns of the death from its own 60 s ping (60-120 s) and the Mac, which never pings, may not learn of a vanished phone at all. In that window the rule still says "LAN, QUIC". So when a file only QUIC can carry (over 1 GiB) has failed twice and the rule still says LAN, the sender **doubts the link**: the phone reconnects its LAN socket (`ConnectionManager.recheckLan`), the Mac drops the phone's (`LanServer.dropPeer`; a phone that is there dials again), and a fresh LAN authentication is awaited for 10 s. No answer: the file waits for the LAN like any other. An answer means the other side is awake and QUIC itself is failing: the file is tried again, but the third time in a row without 1 MiB of progress it fails (`LanDoubt`, twins in `quic/LanDoubt.kt` and `Quic/LanDoubt.swift`). Rounds without an answer are never counted, so a long sleep cannot fail a file. On mains power a sleeping Mac with "Wake for network access" is woken for 45 s at a time by the transfer itself and simply finishes it; on battery it stays asleep and the file resumes after the wake.
+
+**Cancelling, progress and incomplete files (stage 2.9).** Over QUIC **both** sides can cancel (a WebSocket transfer keeps its one-sided cancel, §5.4). A *sender* that cancels resets the stream; the receiver treats it as a broken link, so it keeps the partial and reports no error. On the Mac this needs `streamApplicationErrorCode` set before `NWConnection.cancel()`: a plain `cancel()` ends the stream with a FIN, which the phone read as a file that is too short and reported as "Couldn't save file". A *receiver* that cancels first writes `{"ok":false,"err":"cancelled"}` and stops the stream about a second later. The code is what tells a decision from a lost link, which would be retried by itself (stage 2.7). The sender then stops its **whole batch** (rows "Cancelled", no error notification); otherwise the next file of a folder would start at once. For this to work both senders listen for the answer **while the body is still flowing**, wait up to 2 s for it after a write error before they call the link broken, and treat an `ok:true` before the end of the body as broken. This also fixed an earlier fault: a refusal in the middle of a file (a full disk, say) was taken for a lost link and the file was sent again. A cancel that comes after the last byte is ignored. Cancelling never deletes: the partial stays for its 6 h and the same file resumes. Received bytes are reported at most four times a second and drive the "Receiving from your Mac" notification and the Mac's receiving card, both with Cancel. A partial is listed under **Incomplete** in both Files screens (name, bytes held of the total) and can be removed there, except while a transfer, on either path, is writing it. The phone takes the name from its register; the Mac writes a sidecar `<id>.json` next to `<id>.qpart` (name, folder, size, mtime), which goes whenever the `.qpart` goes. Android drops an app's notification updates beyond about five a second without a word, so the "Saved from your Mac" count is posted at most once a second and the last count always gets through (`LatestOnly`), and Files-screen progress events share one gate per batch (`ProgressGate`).
+
+**Privacy.** Only the LAN, only a pinned certificate, a single-use token; log lines are fixed sentences (§10 —
+the address, port, fingerprint, token and session id never appear in a log, and the sanitizer has shape rules for the
+last two as a second defence); the Diagnostics report carries a "QUIC data plane" section of availability, session
+state and RTT / loss / congestion numbers only. Honest caveat: the RTT is quinn's smoothed value on a mostly idle
+link — it read 76–81 ms where `ping` said 19–32 ms — so it is not a ping.
+
+**Tests.** Shared vectors (`protocol-vectors/quic-control.json`, run by Swift, Kotlin and, for the ALPN and channels,
+Rust); pure rule engines on both sides with an injected clock (`QuicSession`, `QuicHandshake`, `QuicGate`, `PeerCaps`);
+the real Mac listener against the real Rust client over localhost (`mac/scripts/quic-it.sh`); a phone debug build
+against a Mac Debug build (`mobile/scripts/quic-device-test.sh`). Two Network.framework behaviours cost time and are
+recorded in `mac/CLAUDE.md`: a datagram arriving with no datagram flow attached shows up as a *connection* with
+stream id 0 (told apart only by `usableDatagramFrameSize > 0`), and `group.cancel()` alone does not release the
+connection's UDP socket while the peer stays connected (streams and the datagram flow are cancelled first).
 
 ---
 
@@ -1202,9 +1329,9 @@ also rotates the BLE UUID, so proximity stops matching the old device automatica
 - Remote lock uses no entitlement and can't *unlock*.
 - **Everything a peer sends is validated before it touches the disk or the UI.** A received file name is
   reduced to a safe last path component (`sanitize`), a folder path is sanitised by twin functions
-  pinned by shared vectors (no `..`, no separators, bounded depth/length — §5.4), the transfer id never
-  becomes a path, sizes and chunk lengths are capped (1 GiB, ≤ one chunk), and a received file is
-  never overwritten. The shell daemon refuses to read a clipboard-image URI its setter couldn't read
+  pinned by shared vectors (no `..`, no separators, bounded depth/length — §5.4), sizes and chunk lengths are capped on the WebSocket path (1 GiB, ≤ one chunk), a
+  QUIC file must fit the free space and be exactly as long as it said, the transfer id never becomes a path (it is part of a
+  file name only after being reduced to safe characters or, over QUIC, checked to be 8 hex digits), and a received file is never overwritten. The shell daemon refuses to read a clipboard-image URI its setter couldn't read
   itself (confused-deputy guard, §3.4).
 - **Android logs carry no user data — enforced twice, and nothing is sent automatically.** The relay has its
   own rule (room-id prefix + ciphertext length only); this is the phone's. (1) *At the source:* a
@@ -1212,7 +1339,13 @@ also rotates the BLE UUID, so proximity stops matching the old device automatica
   *class* names — never clipboard text, file names, hosts/IPs, package names, URIs/paths or the pairing
   secrets. `mobile/scripts/check-log-privacy.mjs` (chained after `expo lint`) fails the build on an
   interpolated `text`/`name`/`url`/`host`/`pkg`/`uri`/…; a reviewed exception carries a
-  `// log-privacy: ok — <reason>` comment. `e.message` stays allowed (free text, so (2) cleans it).
+  `// log-privacy: ok — <reason>` comment. `e.message` stays allowed (free text, so (2) cleans it), except in the two socket
+  clients: there it names the Mac or the relay, so `LinkError` logs the class plus errno, HTTP status or "timeout". The QUIC data plane's
+  values — peer address, port, certificate fingerprint, session token, session id, and the offer object that
+  carries them all — are forbidden names too (`QUIC_FORBIDDEN`: `tok`, `fp`, `port`, `sid`, `offer`, …), in Kotlin
+  and TypeScript only (the Java daemon has no QUIC); the Mac's twin is `QuicLogPrivacyTests`, which reads the
+  `Quic/` sources and rejects an interpolated or secret-named log call. Both check **names, not values**, which
+  is why (2) also has explicit shape rules for a 64-hex fingerprint and a UUID session id.
   (2) *At the boundary:* Logs, Daemon Log and the Diagnostics report draw and share
   `src/features/diagnostics/sanitize.ts` output — idempotent patterns for clipboard lines, file names,
   URLs/IPs/hosts, content URIs and paths, packages, e-mail/phone/tokens, plus the runtime-known Mac and
@@ -1285,9 +1418,9 @@ also rotates the BLE UUID, so proximity stops matching the old device automatica
 | Phone reboot | Wireless Debugging usually off → app self-enables it (if it holds `WRITE_SECURE_SETTINGS`), mDNS-reconnects, relaunches the daemon, turns WD back off |
 | adbd forgot the key (Samsung) | `connect` throws `AdbPairingRequiredException` → routed to `need-pair` for a fresh code |
 | Mac sleep/wake | `URLSession` task fails (or the 50 s no-inbound-frame timeout fires on a half-open socket) → generation-guarded reconnect |
-| A file transfer is interrupted (link drop, cancel, a timeout) | The sender fails that file — at once on a nack, a lost link or a cancel, after 30 s of unacked chunks otherwise. The receiver keeps the partial for 10 min; sending the same file again **resumes** (§5.4) |
-| Phone service killed mid-transfer | `START_STICKY` restarts it; the Files-screen row that was `active` is shown as "Interrupted"; the Mac keeps its partial for a resume |
-| Mac app quit mid-transfer | The phone keeps its partial (in memory) for 10 min; re-dropping the file resumes it |
+| A file transfer is interrupted (link drop, cancel, a timeout) | The sender fails that file — at once on a nack, a lost link or a cancel, after 30 s of unacked chunks otherwise. The receiver keeps the partial (10 min on the WebSocket path, 6 h over QUIC); sending the same file again **resumes** (§5.4). A QUIC file that loses the LAN goes on by itself: over the relay up to 1 GiB, above that when the LAN is back (§5.6) |
+| Phone service killed mid-transfer | `START_STICKY` restarts it; the Files-screen row that was `active` is shown as "Interrupted"; the Mac keeps its partial for a resume. A file the phone was *receiving* over QUIC resumes after the restart when it is sent again; over the WebSocket path it starts over |
+| Mac app quit mid-transfer | The phone keeps its partial (10 min on the WebSocket path, 6 h over QUIC); re-dropping the file resumes it. A file the Mac was *receiving* over QUIC resumes after the restart when it is sent again |
 | An update is out | Mac: Sparkle checks the appcast; Android: the foreground service checks the GitHub latest release every 6 h, downloads + verifies the APK and posts "Update ready — tap to install" (§3.9); an OTA JS update installs in place via `expo-updates` |
 | The app was just updated (Android) | The process is replaced and nothing restarts the service by itself → `PackageReplacedReceiver` restarts `ClipForegroundService` and forgets the installed update |
 | Mac crash | `SMAppService` login item relaunches at next login |
@@ -1316,6 +1449,8 @@ in one step. The relay's `RELAY_AUTH_TOKEN` must match the password you set on t
 | Android (dev) | `cd mobile && bun install && bun run android` — builds the **`.dev`** variant (own app id, own daemon port 53125) so it coexists with a release install; custom native module → **no Expo Go** |
 | Android tests | `cd mobile/android && ./gradlew :selfadb:testDebugUnitTest` (JUnit + the real `org.json`; first run needs network); `cd mobile && npx tsc --noEmit && npx expo lint` |
 | Clipboard agent | rebuild dex with `native-src/clipboard-agent/build-dex.sh` only if `ClipboardAgent.java` changes |
+| QUIC core (Rust) | `cd mobile/native-src/quic-core && cargo test && cargo clippy --all-targets -- -D warnings`; `./build-so.sh` (cargo-ndk, arm64-v8a) writes the **gitignored** `libquic_core.so` into the module — rebuild it when `quic-core` changes and **always before a release** (a build without it still works but has no QUIC) |
+| QUIC integration | `mac/scripts/quic-it.sh` (the real Mac listener against the Rust client over localhost; `--release` proves the debug echo code is not in a Release binary); `mobile/scripts/quic-device-test.sh basic\|link\|relay\|macasked\|status\|oldmac\|all` (a phone debug build against a Mac Debug build; header lists the setup) |
 
 There is no CI: `protocol-vectors/` (run by both the Swift and the Kotlin suite), the Mac and Android
 test suites, `tsc` and `expo lint` are run by hand before a change merges. The cross-language contracts
@@ -1348,7 +1483,7 @@ v1 links **one phone and one Mac**. Implemented:
   images** (`file`; §5.4 — auto-fitted under the 1 MiB frame cap, applied on the phone as a FileProvider
   content URI, read on the phone by the shell daemon via a system Context).
 - **Files and folders, both ways** (`file`; §5.4) — chunked, windowed, acked, with honest receipts,
-  **resume**, a 1 GiB per-file cap, folders that keep their structure, and cancel. Phone → Mac comes from
+  **resume**, a 1 GiB per-file cap on the WebSocket path (none over QUIC on the same Wi-Fi, §5.6), folders that keep their structure, and cancel. Phone → Mac comes from
   the system share sheet ("Send to Clipboard" for images, "Send as a File" for anything, several at once),
   from the phone's **Files screen** (send files, send a folder, a persisted history, retry), and lands in
   the folder chosen under the Mac's Settings ▸ Files. Mac → phone comes from dropping files and/or folders
@@ -1392,6 +1527,8 @@ server/
 protocol-vectors/   wire vectors BOTH codecs must pass (README.md explains the format)
   file-frame.json   the `file` frame plaintext: parse, encode, over-long header, malformed
   dir-sanitize.json how a peer-supplied folder path is made safe
+  stat-media.json   the media fields of `stat` (now playing + controls)
+  quic-control.json the QUIC control plane: q.* actions, channels, handshake, stat.caps, the gate (§5.6)
 
 mac/
   project.yml                    XcodeGen spec (app + share extension + LinkToMacTests); the .xcodeproj is generated
@@ -1415,11 +1552,18 @@ mac/
     ScreenLock.swift             SACLockScreenImmediate / CGSession
     Pairing.swift / PairingWindow.swift   room/key, Keychain, v3 QR
     LoginItem.swift              SMAppService auto-start
-    MenuPanel.swift / DashboardWindow.swift / PhonePanel.swift / FeaturePanel.swift / ClipHistoryScreen.swift   popover + dashboard
+    MenuPanel.swift / DashboardWindow.swift / OverviewPage.swift / FilesPage.swift / FeaturePanel.swift / ClipHistoryScreen.swift   popover + dashboard
     SettingsWindow.swift / AppearanceSettings.swift / AboutView.swift   settings surfaces
     DashboardComponents.swift                           shared M3 components
   ShareExtension/                Finder ▸ Share ▸ "Send to Phone" (needs a Developer ID build to run; hands the path over via linktomac://)
-  Tests/                         swift-testing: AckWindow, FileSender (resume), FileInbox, FileBatchPlanner, FileFrame, FileFrameVectors, BurstCounter
+  Sources/LinkToMac/Quic/        the QUIC data plane (§5.6): QuicControl (q.* actions, QuicChannel, QuicGate, QuicCaps/PeerCaps), QuicSession (rules, pure),
+                                 QuicListener (NWListener glue + QuicServer driver), QuicService (wiring), QuicIdentity + DERWriter (Keychain identity,
+                                 self-signed cert), DelayRateController (file-rate controller, not used by the app yet); files: FileTransportChoice,
+                                 QuicFileStream (codec), QuicFileReceiver (rules), QuicFileInbox (.qpart files), QuicFileSender + QuicFileRoute +
+                                 TokenBucket, CrossResume (one file across both paths)
+  scripts/quic-it.sh             integration tests against the Rust client (+ --release check that the debug echo is absent)
+  Tests/                         swift-testing: AckWindow, FileSender (resume), FileInbox, FileBatchPlanner, FileFrame, FileFrameVectors, BurstCounter,
+                                 Quic* (control + caps vectors, session, identity, listener integration, log privacy), NowPlaying, DelayRateController
 
 mobile/modules/selfadb/android/src/main/java/expo/modules/selfadb/
   SelfAdbModule.kt          Expo module: autoStart / pair / relay / proximity / SMS-permission / file-history APIs
@@ -1447,11 +1591,22 @@ mobile/modules/selfadb/android/src/main/java/expo/modules/selfadb/
   SmsMirror.kt              FGS-owned SMS reader/sender → sms frames
   BleAdvertiser.kt          BLE presence beacon
   ClipBus.kt                service ↔ module bridge + ring buffers + file-transfer and app-update events
+  quic/                     the QUIC data plane (§5.6): QuicControl (q.* actions, gate, caps), QuicSession (rules, pure), QuicManager (host + link stats),
+                            QuicCore (guarded JNI loader/facade), QuicSelfTest (debug echo check); files: FileTransportChoice, QuicFileStream (codec),
+                            QuicFileReceiver (rules) + QuicFileInbound (glue) + PendingJournal (register) + MediaStorePending, QuicFileSender,
+                            QuicFallback / CrossResume / WsBridge (one file across both paths), LanWait (files waiting for the LAN), LanDoubt (a side that vanished silently)
+  ProgressGate.kt / LatestOnly.kt   rate limits for Files-screen progress events and for the received-files notification
+mobile/modules/selfadb/android/src/debug/…/QuicSelfTestReceiver.kt   debug variant only: lets adb start the echo self-test / read the status
 mobile/modules/selfadb/android/src/test/…/   JUnit: FileFrameVectorTest, FileInboxTest, FileSinkTest, FolderWalkerTest, FileHistoryTest, AppUpdateTest
 
 mobile/native-src/clipboard-agent/
   ClipboardAgent.java       the privileged daemon source
   build-dex.sh              javac → d8 → dex
+
+mobile/native-src/quic-core/  Rust crate → libquic_core.so (gitignored; build-so.sh): client.rs (the phone's QUIC client), pin.rs (fingerprint pinning),
+                              file.rs (the file stream: codec, send, receive), channel.rs / batch.rs / params.rs / error.rs, jni_api.rs (thin JNI); tests/ (in-process server, vectors, pin, Mac cert);
+                              examples/ (echo_client, session_client — driven by the Mac's quic-it.sh)
+mobile/scripts/               check-log-privacy.mjs (+ test), quic-device-test.sh (on-device QUIC scenarios), build-brand-assets.mjs
 
 mobile/src/
   app/                      Expo Router screens (all Compose): index (Home), files, settings, appearance, notifications,

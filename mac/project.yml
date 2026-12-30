@@ -83,6 +83,36 @@ targets:
       - path: Sources/LinkToMac/ShareHandoff.swift
       - path: Sources/LinkToMac/DropStaging.swift
       - path: Sources/LinkToMac/NowPlaying.swift
+      # E2E envelope (ChaCha20-Poly1305, v2): CommandFrame seals Mac -> phone `cmd` frames with it. Foundation + CryptoKit only.
+      - path: Sources/LinkToMac/ClipCodec.swift
+      # QUIC server identity (stage 0.2 of docs/plans/2026-11-14-quic-data-plane.md): Foundation / Security /
+      # CryptoKit only. The Keychain tests use their own throwaway labels and clean up after themselves.
+      - path: Sources/LinkToMac/Quic/DERWriter.swift
+      - path: Sources/LinkToMac/Quic/QuicIdentity.swift
+      # Delay-driven file-rate controller (stage 0.7 / Faz 6.1): pure Foundation, tested against a simulated bottleneck.
+      - path: Sources/LinkToMac/Quic/DelayRateController.swift
+      # The q.* control actions that open and close a QUIC session (stage 1.3), plus the pure handshake rules. Foundation only.
+      - path: Sources/LinkToMac/Quic/QuicControl.swift
+      # The pure session rules of the QUIC server (stage 1.6): injected clock and token source, no sockets. Foundation only.
+      - path: Sources/LinkToMac/Quic/QuicSession.swift
+      # The Network.framework QUIC server (stage 1.6) and its driver; tested against the Rust client over localhost.
+      - path: Sources/LinkToMac/Quic/QuicListener.swift
+      # The Mac's LAN address hint written into `stat.lan` (and the strict parser both sides share the vectors for). Foundation + Darwin only.
+      - path: Sources/LinkToMac/LanAddressHint.swift
+      # Which path one file takes (stage 2.1, Faz 2): QUIC stream, the WebSocket path, wait for the LAN, too large. Pure Foundation.
+      - path: Sources/LinkToMac/Quic/FileTransportChoice.swift
+      - path: Sources/LinkToMac/Quic/LanDoubt.swift
+      # The QUIC file stream's bytes (stage 2.2, Faz 2): header, have, result, limits. Pure Foundation.
+      - path: Sources/LinkToMac/Quic/QuicFileStream.swift
+      # The Mac's side of receiving a file over QUIC (stage 2.4, Faz 2): the pure rules and the disk half (.qpart, resume, move).
+      - path: Sources/LinkToMac/Quic/QuicFileReceiver.swift
+      - path: Sources/LinkToMac/Quic/QuicFileInbox.swift
+      # Sending a file over QUIC (stage 2.5, Faz 2): the byte-rate bucket and the per-file send rules. Pure Foundation.
+      - path: Sources/LinkToMac/Quic/TokenBucket.swift
+      - path: Sources/LinkToMac/Quic/QuicFileSender.swift
+      - path: Sources/LinkToMac/Quic/QuicFileRoute.swift
+      # Resume across the WebSocket and QUIC paths (stage 2.7): the chunk/byte formulas. Pure Foundation.
+      - path: Sources/LinkToMac/Quic/CrossResume.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.grkn.LinkToMacTests

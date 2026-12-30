@@ -17,6 +17,7 @@ struct LinkToMacApp: App {
                 client: delegate.client,
                 proximity: delegate.proximity,
                 appearance: delegate.appearance,
+                quic: delegate.quic,
                 onApplyLan: { delegate.applyLanSettings() },
                 onCheckForUpdates: { delegate.checkForUpdates() }
             )
@@ -41,6 +42,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the same network connects straight to us; rebuilt by `applyLanSettings()` when the port or
     /// the enabled toggle changes. Reads the pairing fresh on each handshake.
     private var lan: LanServer?
+    /// Answers the phone's `q.*` actions: opens the QUIC listener and offers a session (stage 1.6). Built on first use; it touches
+    /// neither the network nor the Keychain until the first request. (The Settings window reaches it for the debug test session.)
+    lazy var quic = QuicService(client: client)
     /// The menu-bar item + its panel. Owns the `NSStatusItem`, so it can be a drop target.
     private lazy var statusItem = StatusItemController(
         client: client,
@@ -70,12 +74,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         client.onLocalFile = { [weak self] payload in self?.lan?.sendFile(payload) }
         // An SMS reply request fans out to the LAN server too, mirroring stat/file.
         client.onLocalSms = { [weak self] payload in self?.lan?.sendSms(payload) }
+        // A command for the phone goes to the LAN server only when `sendCommand` chose the LAN link (never both links).
+        client.onLocalCommand = { [weak self] action in self?.lan?.sendCommand(action) }
+        // A phone's QUIC session request (`q.req`, `q.end`, …) goes to the QUIC service.
+        client.onQuicControl = { [weak self] action in self?.quic.handle(action) }
         // Forward the BLE proximity this Mac measures to the phone (over whichever transport is up),
         // so the phone can show the Mac's distance — it can't measure that itself, it only advertises.
         proximity.onReading = { [weak self] reading in self?.client.updateProximity(reading) }
         // Re-advertise under the fresh pairing id (and drop stale auth) when the user re-pairs.
         client.onPairingChanged = { [weak self] in
             self?.applyLanSettings()
+            // The old QUIC identity belongs to the old pairing: end any session and mint a fresh one on next use.
+            self?.quic.pairingChanged()
             // A rotated pairing is a phone with nothing to scan: show the code straight away.
             self?.showPairingWindow()
         }
@@ -112,6 +122,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `path=` form is simply ignored. Each recorded path is still checked for being on disk before
     /// anything is read.
     func application(_ application: NSApplication, open urls: [URL]) {
+        #if DEBUG
+        // Debug builds only: `open -a <Debug app> linktomac://quic-test` starts the same test session as Settings ▸ General ▸ Developer.
+        if urls.contains(where: { $0.scheme == "linktomac" && $0.host == "quic-test" }) { quic.startTestSession() }
+        // Debug builds only (stage 2.5): `linktomac://send-test?size=<bytes>&name=<file name>` sends a pattern file to the phone through the REAL
+        // sender (`sendFilesToPhone`, the one a drop uses). The file is kept between calls with a fixed mtime, so asking again for the same name
+        // and size is the same transfer id (a resume). `mobile/scripts/quic-device-test.sh send2phone` drives it.
+        // Debug builds only (stage 2.9): what the Cancel buttons and an incomplete file's Clear do, for the same script.
+        for url in urls where url.scheme == "linktomac" {
+            switch url.host {
+            case "cancel-send": client.cancelOutgoing()
+            case "cancel-receive": client.cancelIncoming()
+            case "clear-partials": client.partialFiles.forEach(client.clearPartial)
+            case "transfer-state":
+                NSLog("[QuicSendTest] state: incoming=%d%% cancellable=%d notes=%d battery=%d partials=%d", client.incomingFile?.percent ?? -1,
+                      client.incomingFile?.cancellable == true ? 1 : 0, client.notifications.count, client.phoneBatteryLevel ?? -1,
+                      client.partialFiles.count)
+            default: break
+            }
+        }
+        // `linktomac://send-test-folder?name=<folder>&count=<n>&size=<bytes>`: a folder of small files as one batch.
+        for url in urls where url.scheme == "linktomac" && url.host == "send-test-folder" {
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            func number(_ key: String) -> Int? { items.first(where: { $0.name == key })?.value.flatMap(Int.init) }
+            guard let count = number("count"), (1...500).contains(count), let size = number("size"), (1...10_000_000).contains(size),
+                  let name = items.first(where: { $0.name == "name" })?.value, !name.isEmpty, !name.contains("/"), !name.hasPrefix(".")
+            else { NSLog("[QuicSendTest] bad send-test URL"); continue }
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LinkToMacDebugSend/\(name)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let bytes = Data((0..<size).map { UInt8(($0 % 251 * 31 + 7) % 251) })
+            for i in 1...count { try? bytes.write(to: folder.appendingPathComponent(String(format: "file-%03d.bin", i))) }
+            NSLog("[QuicSendTest] sending a test folder")
+            client.sendFilesToPhone([folder])
+        }
+        for url in urls where url.scheme == "linktomac" && url.host == "send-test" {
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            guard let size = items.first(where: { $0.name == "size" })?.value.flatMap(Int.init), size > 0,
+                  let name = items.first(where: { $0.name == "name" })?.value, !name.isEmpty, !name.contains("/")
+            else { NSLog("[QuicSendTest] bad send-test URL"); continue }
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LinkToMacDebugSend", isDirectory: true)
+            let file = folder.appendingPathComponent(name)
+            let existing = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int) ?? nil
+            if existing != size {
+                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                FileManager.default.createFile(atPath: file.path, contents: nil)
+                if let out = try? FileHandle(forWritingTo: file) {
+                    let period = (0..<251).map { UInt8(($0 * 31 + 7) % 251) }
+                    var block = Data(); for _ in 0..<4400 { block.append(contentsOf: period) }   // 1 103 400 bytes: any offset's pattern
+                    var written = 0
+                    while written < size {
+                        let n = min(1_048_576, size - written), start = written % 251
+                        out.write(block.subdata(in: start..<(start + n)))
+                        written += n
+                    }
+                    try? out.close()
+                }
+                try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: file.path)
+            }
+            NSLog("[QuicSendTest] sending a test file")
+            client.sendFilesToPhone([file])
+        }
+        #endif
         var files: [URL] = []
         for url in urls where url.scheme == "linktomac" && url.host == "send" {
             guard let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?
@@ -147,7 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applyLanSettings() {
         lan?.stop()
         lan = nil
-        client.lanPeerConnected = false // rebuilding: no LAN peer until one re-authenticates
+        client.lanPeerChanged(false) // rebuilding: no LAN peer until one re-authenticates
         let s = ServerSettingsStore.load()
         guard s.lanEnabled, let port = UInt16(exactly: s.lanPort) else { return }
         let server = LanServer(port: port, pairingProvider: { PairingStore.load() })
@@ -162,10 +233,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // push the current battery immediately so the phone shows it without waiting for the poll.
         server.onPeerChange = { [weak server] connected in
             Task { @MainActor in
-                client.lanPeerConnected = connected
+                client.lanPeerChanged(connected)
                 if connected, let payload = client.currentStatPayload() { server?.sendStat(payload) }
             }
         }
+        client.onLanDoubt = { [weak server] in server?.dropPeer() }
         lan = server
         server.start()
     }

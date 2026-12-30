@@ -43,8 +43,21 @@ class ConnectionManager(
   /** Decrypted `sms` JSON from the Mac (an `{"op":"send",…}` reply request), from whichever link
    *  is active. */
   private val onSmsReceived: (String) -> Unit,
+  /** Decrypted `cmd` action from the Mac (plain string or `q.*` JSON), from whichever link is active. */
+  private val onCmdReceived: (String) -> Unit,
   /** transport is "lan" or "relay"; status/peerOnline/error/attempt mirror the child client. */
   private val onStatus: (transport: String, status: String, peerOnline: Boolean, error: String?, attempt: Int) -> Unit,
+  /**
+   * The LAN-direct link went away (it was up, now it is not): Wi-Fi lost, the LAN client dropped, or the Mac's address changed. A QUIC session
+   * needs that link and ends here (stage 1.8). Called on this manager's thread; do not block.
+   */
+  private val onLanLost: () -> Unit = {},
+  /** The last Mac address that joined ("host:port", remembered from an earlier session): tried as soon as Wi-Fi is up, before mDNS answers. */
+  private val rememberedLan: String? = null,
+  /** Called on this manager's thread when a LAN link authenticates, so the address can be persisted. Never log what it receives. */
+  private val onLanRemember: (host: String, port: Int) -> Unit = { _, _ -> },
+  /** Debug builds only: false switches mDNS off so the other ways of finding the Mac can be tested on their own. */
+  private val discoveryEnabled: Boolean = true,
   private val log: (String) -> Unit,
 ) {
   private val appCtx = context.applicationContext
@@ -61,6 +74,23 @@ class ConnectionManager(
    *  [RelayClient] is not enough — its `ws?.send` silently no-ops until the socket is up. */
   private var relayJoined = false
   private var lastLanHost: String? = null
+  private var lastLanPort = 0
+
+  /** Every address worth trying for the Mac, from mDNS, the Mac's own `stat.lan` hint, the manual seed and the last one that joined. */
+  private val book = LanHostBook()
+
+  /**
+   * The Mac's LAN address while the LAN link is up, else null: where a QUIC session connects (stage 1.7). Kept in memory only and never
+   * logged. A volatile mirror of [lanUp]/[lastLanHost], which are touched on this manager's own thread, so other threads can read it.
+   */
+  @Volatile private var lanHostInUse: String? = null
+
+  fun activeLanHost(): String? = lanHostInUse
+
+  /** How many times a LAN link has authenticated: a sender that doubts the link ([recheckLan]) sees by it whether the Mac answered. */
+  @Volatile var lanJoins: Int = 0
+    private set
+
   private var fallbackFuture: ScheduledFuture<*>? = null
 
   /** Outbound frames produced while no link is joined (service just started, the relay grace
@@ -96,6 +126,12 @@ class ConnectionManager(
     running = true
     post {
       canLan = lanEnabled && lanPort > 0 && room.isNotEmpty() && key.isNotEmpty()
+      lanHost?.takeIf { it.isNotEmpty() }?.let { book.add(it, lanPort, LanHostBook.Source.SEED) }
+      rememberedLan?.let { raw ->
+        val colon = raw.lastIndexOf(':')
+        val remPort = if (colon > 0) raw.substring(colon + 1).toIntOrNull() else null
+        if (remPort != null) book.add(raw.substring(0, colon), remPort, LanHostBook.Source.REMEMBERED)
+      }
       if (canLan) {
         // Drive LAN off Wi-Fi presence: onAvailable fires immediately for an already-connected
         // Wi-Fi and kicks off discovery + the seed-host connect. The grace timer then falls back
@@ -118,6 +154,7 @@ class ConnectionManager(
       lan?.shutdown(); lan = null
       relay?.shutdown(); relay = null
       lanUp = false
+      lanHostInUse = null
       relayJoined = false
       pending.clear()
       wifiNets.clear()
@@ -199,7 +236,7 @@ class ConnectionManager(
     if (cm == null) {
       // No ConnectivityManager (shouldn't happen on a real device): degrade to always-on discovery.
       startDiscovery()
-      lanHost?.takeIf { it.isNotEmpty() }?.let { tryLan(it, lanPort) }
+      tryBest()
       return
     }
     val req = NetworkRequest.Builder()
@@ -217,7 +254,7 @@ class ConnectionManager(
       netCallback = null
       // Degrade gracefully: behave like the old always-on discovery so LAN still works.
       startDiscovery()
-      lanHost?.takeIf { it.isNotEmpty() }?.let { tryLan(it, lanPort) }
+      tryBest()
     }
   }
 
@@ -229,35 +266,45 @@ class ConnectionManager(
 
   private fun onWifiUp(network: Network) {
     wifiNets.add(network)
+    log("wifi up (${wifiNets.size} network(s), lan ${if (lanUp) "joined" else "not joined"})")
     if (!running || !canLan || lanUp) return
+    book.resetFailures() // a (re)joined network: an address that failed on the last one may work here
+    tryBest()
     startDiscovery()
-    lanHost?.takeIf { it.isNotEmpty() }?.let { tryLan(it, lanPort) }
     // No new grace timer needed: at startup start() already armed one; on a later Wi-Fi reconnect
     // the relay is already serving, and a LAN "joined" will stop it.
   }
 
   private fun onWifiDown(network: Network) {
     wifiNets.remove(network)
+    log("wifi down (${wifiNets.size} network(s) left)")
     if (!running || wifiNets.isNotEmpty()) return // another Wi-Fi still up
     // No Wi-Fi -> LAN is impossible. Release discovery's multicast lock, drop any LAN link, relay.
     stopDiscovery()
     lan?.shutdown(); lan = null; lastLanHost = null
     if (lanUp) {
       lanUp = false
+      lanHostInUse = null
       log("wifi lost -> relay fallback")
+      onLanLost()
     }
     ensureRelay()
   }
 
   private fun startDiscovery() {
+    if (!discoveryEnabled) {
+      log("lan: mDNS discovery is switched off (debug)")
+      return
+    }
     // An existing instance may have had its start() fail (NsdManager error released its state):
     // start() is a no-op while healthy and a retry after a failure, so call it either way —
     // otherwise a failed discovery stays dead until Wi-Fi cycles.
-    discovery?.let { it.start(); return }
+    discovery?.let { log("lan: discovery already running"); it.start(); return }
+    log("lan: starting discovery")
     discovery = LanDiscovery(
       appCtx,
       room,
-      onFound = { host, port -> post { if (running) tryLan(host, port) } },
+      onFound = { host, port -> post { if (running && book.add(host, port, LanHostBook.Source.DISCOVERED)) tryLan(host, port) } },
       log = log,
     ).also { it.start() }
   }
@@ -267,11 +314,51 @@ class ConnectionManager(
     discovery = null
   }
 
+  /** Try the most preferred address in the book that has not failed; no-op when there is none or it is already the target. */
+  private fun tryBest() {
+    book.best()?.let { tryLan(it.host, it.port) }
+  }
+
+  /** The Mac told us (over any link) where it listens on the LAN. Used right away when we are on Wi-Fi without a LAN link. */
+  fun offerLanHints(hints: List<StatLan.Hint>) = post {
+    if (!running || !canLan) return@post
+    book.offerHints(hints)
+    if (!lanUp && wifiNets.isNotEmpty()) {
+      log("lan: the Mac announced ${hints.size} address(es)")
+      tryBest()
+    }
+  }
+
+  /**
+   * The LAN link says it is up but QUIC gets nowhere: the Mac may have fallen asleep without a goodbye, which this link's own 60 s ping would
+   * notice much later (stage 2.11). Treat it as lost and dial the same address again; a Mac that is awake authenticates within a second or two.
+   */
+  fun recheckLan() = post {
+    val host = lastLanHost
+    if (!running || !lanUp || host == null) return@post
+    val port = lastLanPort
+    log("lan: the link is in doubt, reconnecting")
+    lan?.shutdown(); lan = null
+    lastLanHost = null
+    lanUp = false
+    lanHostInUse = null
+    onLanLost()
+    if (wifiNets.isNotEmpty()) startDiscovery()
+    ensureRelay()
+    tryLan(host, port)
+  }
+
   private fun tryLan(host: String, port: Int) {
     if (!running) return
-    if (lan != null && host == lastLanHost) return // already targeting this Mac
+    if (lan != null && host == lastLanHost && port == lastLanPort) return // already targeting this Mac
     lan?.shutdown()
     lastLanHost = host
+    lastLanPort = port
+    if (lanHostInUse != null) {
+      // The Mac's address changed under a live link: the address a QUIC session was opened to is stale (stage 1.8).
+      lanHostInUse = null
+      onLanLost()
+    }
     lan = LanClient(
       host = host,
       port = port,
@@ -280,6 +367,7 @@ class ConnectionManager(
       onStatReceived = onStatReceived,
       onFileReceived = onFileReceived,
       onSmsReceived = onSmsReceived,
+      onCmdReceived = onCmdReceived,
       onStatus = { status, peerOnline, error, attempt -> post { onLanStatus(status, peerOnline, error, attempt) } },
       log = log,
     ).also { it.start() }
@@ -288,6 +376,9 @@ class ConnectionManager(
   private fun onLanStatus(status: String, peerOnline: Boolean, error: String?, attempt: Int) {
     if (status == "joined") {
       lanUp = true
+      lanJoins++
+      lanHostInUse = lastLanHost
+      lastLanHost?.let { book.markJoined(it, lastLanPort); onLanRemember(it, lastLanPort) }
       cancelFallback()
       stopDiscovery() // found & connected -> stop scanning and release the multicast lock
       stopRelay() // LAN wins -> ensure a single active link
@@ -301,9 +392,16 @@ class ConnectionManager(
     // just died -> fail over to the relay now. LanClient keeps retrying; when it re-auths we
     // switch back (the "joined" branch stops the relay again). During the initial bring-up
     // (lanUp already false) the grace timer governs the first fallback, so don't pre-empt it here.
+    if (!lanUp && book.isFailure(status, error)) {
+      // The target did not answer: after two failures the book offers the next address, if any.
+      lastLanHost?.let { book.markFailed(it, lastLanPort) }
+      tryBest()
+    }
     if (lanUp) {
       lanUp = false
+      lanHostInUse = null
       log("lan link lost ($status) -> relay fallback")
+      onLanLost()
       // Re-scan to re-find the Mac (e.g. its DHCP lease changed) while we're still on Wi-Fi.
       if (wifiNets.isNotEmpty()) startDiscovery()
       ensureRelay()
@@ -327,6 +425,7 @@ class ConnectionManager(
       onStatReceived = onStatReceived,
       onFileReceived = onFileReceived,
       onSmsReceived = onSmsReceived,
+      onCmdReceived = onCmdReceived,
       onStatus = { status, peerOnline, error, attempt -> post { onRelayStatus(status, peerOnline, error, attempt) } },
       log = log,
     ).also { it.start() }

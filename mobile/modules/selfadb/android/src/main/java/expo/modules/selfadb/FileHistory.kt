@@ -9,7 +9,8 @@ import java.util.UUID
 /**
  * One row of the Files screen: a file that came in from the Mac or went out to it.
  *
- * `status` is `queued` (waiting its turn in a batch), `active`, `done`, `failed` or `cancelled`.
+ * `status` is `queued` (waiting its turn in a batch), `active`, `done`, `failed`, `cancelled` or [WAIT_FOR_LAN] (paused: too big for the relay, goes
+ * on by itself when the phone is back on the Mac's network).
  * [uri] is where a received file now lives (a MediaStore URI, so it can be opened); [source] is
  * where a sent one came from **when a persisted read grant makes it retryable** (picker sends —
  * a share-sheet URI's grant dies with the activity).
@@ -44,6 +45,9 @@ data class HistoryEntry(
     .put("uri", uri ?: JSONObject.NULL).put("source", source ?: JSONObject.NULL)
 
   companion object {
+    /** Paused until the LAN-direct link is back (stage 2.8, `quic/LanWait.kt`). */
+    const val WAIT_FOR_LAN = "waitForLan"
+
     fun fromJson(o: JSONObject): HistoryEntry = HistoryEntry(
       id = o.getString("id"),
       direction = o.getString("direction"),
@@ -69,7 +73,8 @@ data class HistoryEntry(
  * swiped away (transfers keep running and keep recording). To keep a fast transfer from rewriting
  * the file on every chunk, only a **status change** is persisted; progress updates stay in memory.
  * An entry still `queued`/`active` when the file is loaded belongs to a process that died, so it is
- * marked `failed` ("Interrupted") rather than shown spinning forever.
+ * marked `failed` ("Interrupted") rather than shown spinning forever. A row that waits for the LAN keeps waiting when its [HistoryEntry.source] can
+ * still be read; without one its file is gone with the process, so it is interrupted too.
  */
 class FileHistoryStore(private val file: File, private val max: Int = MAX_ENTRIES) {
   private val entries = ArrayList<HistoryEntry>() // newest first
@@ -87,13 +92,15 @@ class FileHistoryStore(private val file: File, private val max: Int = MAX_ENTRIE
     ensureLoaded()
     val at = entries.indexOfFirst { it.id == entry.id }
     if (at >= 0) entries[at] = entry else entries.add(0, entry)
-    while (entries.size > max) entries.removeAt(entries.size - 1)
+    // The oldest goes first, but never a row whose file is still going to be sent.
+    while (entries.size > max) entries.removeAt(entries.indexOfLast { it.status != HistoryEntry.WAIT_FOR_LAN }.takeIf { it >= 0 } ?: (entries.size - 1))
     if (persist) save()
     return entry
   }
 
+  /** Empties the list, except for the files that wait for the LAN: a send that is still going to happen must stay visible. */
   @Synchronized
-  fun clear() { ensureLoaded(); entries.clear(); save() }
+  fun clear() { ensureLoaded(); entries.retainAll { it.status == HistoryEntry.WAIT_FOR_LAN }; save() }
 
   private fun ensureLoaded() {
     if (loaded) return
@@ -103,7 +110,8 @@ class FileHistoryStore(private val file: File, private val max: Int = MAX_ENTRIE
       val arr = JSONArray(file.readText())
       for (i in 0 until arr.length()) {
         val e = HistoryEntry.fromJson(arr.getJSONObject(i))
-        entries += if (e.status == "queued" || e.status == "active") e.copy(status = "failed", error = "Interrupted") else e
+        val orphaned = e.status == "queued" || e.status == "active" || (e.status == HistoryEntry.WAIT_FOR_LAN && e.source == null)
+        entries += if (orphaned) e.copy(status = "failed", error = "Interrupted") else e
       }
     } catch (e: Exception) {
       // A corrupt file shouldn't take the Files screen down with it: start over.

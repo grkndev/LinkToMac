@@ -105,7 +105,7 @@ class SelfAdbModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("SelfAdb")
 
-    Events("onClip", "onMacClip", "onMacStat", "onLog", "onStatus", "onRelay", "onFileTransfer", "onAppUpdate")
+    Events("onClip", "onMacClip", "onMacStat", "onLog", "onStatus", "onRelay", "onFileTransfer", "onPartialFiles", "onAppUpdate")
 
     // Attach UI callbacks to the (possibly already-running) service.
     // Each callback runs on ClipForegroundService's thread, not JS's — a sendEvent() that
@@ -119,6 +119,7 @@ class SelfAdbModule : Module() {
       ClipBus.onLog = { msg -> safeSendEvent("onLog", mapOf("message" to msg)) }
       ClipBus.onRelay = { payload -> safeSendEvent("onRelay", payload) }
       ClipBus.onFileTransfer = { entry -> safeSendEvent("onFileTransfer", entry) }
+      ClipBus.onPartialFiles = { safeSendEvent("onPartialFiles", emptyMap()) }
       ClipBus.onAppUpdate = { state -> safeSendEvent("onAppUpdate", state) }
     }
 
@@ -163,6 +164,25 @@ class SelfAdbModule : Module() {
     // storage of ours is involved. Only the reason, importance, status and a capped description go
     // out — never the ANR trace stream, which is large and can carry data. minSdk is 30, which is
     // where getHistoricalProcessExitReasons starts, so there is no version gate.
+    // The QUIC developer screen (stage 1.8). Only fixed words and flags: never an address, port, fingerprint, token or session id.
+    AsyncFunction("getQuicStatus") {
+      ClipForegroundService.instance?.quicStatus() ?: mapOf(
+        "available" to false,
+        "state" to "Idle",
+        "last" to null,
+        "reason" to "the connection service is not running",
+        "debuggable" to (appCtx.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0),
+        "rttMs" to null,
+        "lostPackets" to null,
+        "congestionEvents" to null,
+      )
+    }
+
+    // Debug builds only (the service ignores it otherwise): the on-device echo check. mode = none | fp | tok | hold | force.
+    AsyncFunction("runQuicSelfTest") { mode: String ->
+      ClipForegroundService.instance?.runQuicSelfTest(mode)
+    }
+
     AsyncFunction("getExitReasons") { limit: Int ->
       val am = appCtx.getSystemService(ActivityManager::class.java)
       am.getHistoricalProcessExitReasons(appCtx.packageName, 0, limit.coerceIn(1, 30)).map { info ->
@@ -697,6 +717,12 @@ class SelfAdbModule : Module() {
       FileHistory.clear(appCtx)
     }
 
+    /** Files the Mac started sending that are not complete yet (kept for a resume), newest first; one being written now is not listed. */
+    AsyncFunction("getPartialFiles") { ClipForegroundService.partialFiles() }
+
+    /** Delete one of them. False when it is gone already or arriving right now. */
+    AsyncFunction("clearPartialFile") { id: String -> ClipForegroundService.clearPartialFile(id) }
+
     /** Open a received file (a MediaStore URI) in whatever app handles its type. */
     AsyncFunction("openFile") { uri: String, mime: String ->
       try {
@@ -718,6 +744,8 @@ class SelfAdbModule : Module() {
     AsyncFunction("pickFolder") { startPicker(PickActivity.MODE_FOLDER) }
 
     AsyncFunction("retryFileSend") { id: String -> ClipForegroundService.retrySend(appCtx, id) }
+
+    AsyncFunction("cancelWaitingFile") { id: String -> ClipForegroundService.cancelWaiting(appCtx, id) }
 
     AsyncFunction("cancelFileSend") { ClipForegroundService.cancelTransfer(appCtx) }
 
