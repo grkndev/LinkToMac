@@ -9,8 +9,8 @@ import android.content.Intent
 import android.os.SystemClock
 
 /**
- * The two notifications of a native update: a quiet progress bar while the APK downloads, and the
- * "ready" one whose tap opens [InstallActivity].
+ * The notifications of a native update: a quiet progress bar while the APK downloads, the "ready" one whose tap opens
+ * [InstallActivity], and "available" when it was not downloaded because the network has a data limit (its tap opens the app).
  *
  * The tap is the whole reason this exists. Android 10+ stops a background app from opening an
  * Activity, so when the download finishes with the app swiped away "start the installer now" is not
@@ -25,6 +25,7 @@ object UpdateNotifier {
   private const val ID_PROGRESS = 1007
   private const val ID_READY = 1006
   private const val REQ_INSTALL = 4101
+  private const val REQ_OPEN = 4102
   private const val PROGRESS_THROTTLE_MS = 1000L
 
   private var lastProgressPost = 0L
@@ -42,8 +43,13 @@ object UpdateNotifier {
       }
       else -> {
         cancel(ctx, ID_PROGRESS)
-        // `idle` after a reset (installed, or no longer newer) must also take the "ready" one down.
-        cancel(ctx, ID_READY)
+        if (next.heldForData) {
+          // Once per version: the check runs every few hours and must not nag.
+          if (!prev.heldForData || prev.release?.version != next.release?.version) available(ctx, next)
+        } else {
+          // `idle` after a reset (installed, or no longer newer) must also take the "ready" one down.
+          cancel(ctx, ID_READY)
+        }
       }
     }
   }
@@ -71,6 +77,24 @@ object UpdateNotifier {
         .setOnlyAlertOnce(true)
         // Not ongoing: a download the process dies in must not leave an undismissable notification.
         .setOngoing(false)
+        .build(),
+    )
+  }
+
+  /** Same slot as "ready": the two never apply at once. */
+  private fun available(ctx: Context, rec: UpdateRecord) {
+    val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName) ?: return
+    channel(ctx, CHANNEL_READY, "App updates ready", NotificationManager.IMPORTANCE_DEFAULT)
+    manager(ctx).notify(
+      ID_READY,
+      Notification.Builder(ctx, CHANNEL_READY)
+        .setContentTitle("Update available")
+        .setContentText("Version ${rec.release?.version ?: ""}. Not downloaded, to save your data. Tap to choose.")
+        .setSmallIcon(R.drawable.ic_stat_link)
+        .setContentIntent(
+          PendingIntent.getActivity(ctx, REQ_OPEN, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE),
+        )
+        .setAutoCancel(true)
         .build(),
     )
   }

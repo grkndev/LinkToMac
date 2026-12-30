@@ -268,7 +268,7 @@ export default function SettingsScreen() {
               colors={colors}
               icon={icons.systemUpdate}
               label="Download updates automatically"
-              hint="Fetches new versions in the background. You still confirm the install."
+              hint="Fetches new versions in the background, not over mobile data. You still confirm the install."
               value={autoUpdate}
               onValueChange={(v) => {
                 setAutoUpdate(v);

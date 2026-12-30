@@ -92,6 +92,28 @@ class AppUpdateTest {
     assertEquals(0L, UpdateLogic.resumeOffset(part, 100)) // bigger than the asset: corrupt
   }
 
+  @Test fun aNetworkWithADataLimitOnlyHoldsTheAutomaticDownload() {
+    fun verdict(wanted: Boolean = true, hasApk: Boolean = true, development: Boolean = false, metered: Boolean = false) =
+      UpdateLogic.autoDownload(wanted, hasApk, development, metered)
+    assertEquals(AutoDownload.START, verdict())
+    assertEquals(AutoDownload.HOLD_METERED, verdict(metered = true))
+    // Nothing is held back that would not have been fetched anyway: no "to save your data" notification for these.
+    for (metered in listOf(true, false)) {
+      assertEquals(AutoDownload.NO, verdict(wanted = false, metered = metered))
+      assertEquals(AutoDownload.NO, verdict(hasApk = false, metered = metered))
+      assertEquals(AutoDownload.NO, verdict(development = true, metered = metered))
+    }
+  }
+
+  @Test fun aHeldUpdateIsRememberedAndToldToJs() {
+    val held = UpdateRecord(ReleaseInfo("0.14.0", null, null, "https://x/a.apk", 181_379_267, sha), heldForData = true)
+    assertEquals(held, UpdateRecord.fromJson(held.toJson())) // so the notification is not posted again after a restart
+    assertEquals(true, held.toMap()["heldForData"])
+    assertEquals(181_379_267.0, held.toMap()["size"])
+    assertEquals("idle", held.toMap()["state"])
+    assertFalse(UpdateRecord.fromJson("{\"state\":\"IDLE\"}").heldForData) // a record of an older version
+  }
+
   @Test fun recordSurvivesARoundTrip() {
     val rec = UpdateRecord(
       release = ReleaseInfo("0.13.0", "n", "https://x/r", "https://x/a.apk", 99, sha),

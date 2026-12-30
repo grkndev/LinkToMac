@@ -27,6 +27,17 @@ data class ReleaseInfo(
 
 enum class UpdateState { IDLE, DOWNLOADING, READY, FAILED }
 
+/** What a check may do on its own with a newer version it found. The person's own tap on Download is never held back by this. */
+enum class AutoDownload(val logWord: String) {
+  START("started"),
+
+  /** The network has a data limit (mobile data, or somebody's hotspot): say that there is an update and leave the 180 MB to the person. */
+  HOLD_METERED("held, data limit"),
+
+  /** Switched off, nothing to fetch, or a development build, which could never install the release APK. */
+  NO("no"),
+}
+
 /** Everything persisted about the pending update, so the service and the JS side agree across restarts. */
 data class UpdateRecord(
   val release: ReleaseInfo?,
@@ -42,6 +53,8 @@ data class UpdateRecord(
    * re-downloading the same version every few hours; an explicit tap on Download still tries.
    */
   val retryable: Boolean = true,
+  /** Found on a network with a data limit, so it was not fetched on its own ([AutoDownload.HOLD_METERED]). */
+  val heldForData: Boolean = false,
 ) {
   fun toJson(): String = JSONObject().apply {
     put("state", state.name)
@@ -49,6 +62,7 @@ data class UpdateRecord(
     put("path", path ?: JSONObject.NULL)
     put("error", error ?: JSONObject.NULL)
     put("retryable", retryable)
+    put("heldForData", heldForData)
     release?.let {
       put(
         "release",
@@ -73,6 +87,8 @@ data class UpdateRecord(
     "downloadable" to (release?.apkUrl != null),
     "progress" to progress,
     "error" to error,
+    "size" to (release?.apkSize ?: 0L).toDouble(),
+    "heldForData" to heldForData,
   )
 
   companion object {
@@ -97,6 +113,7 @@ data class UpdateRecord(
           path = o.optStringOrNull("path"),
           error = o.optStringOrNull("error"),
           retryable = o.optBoolean("retryable", true),
+          heldForData = o.optBoolean("heldForData", false),
         )
       } catch (e: Exception) {
         UpdateRecord(null)
@@ -109,6 +126,12 @@ private fun JSONObject.optStringOrNull(key: String): String? =
   if (isNull(key) || !has(key)) null else optString(key).ifBlank { null }
 
 object UpdateLogic {
+  fun autoDownload(wanted: Boolean, hasApk: Boolean, development: Boolean, metered: Boolean): AutoDownload = when {
+    !wanted || !hasApk || development -> AutoDownload.NO
+    metered -> AutoDownload.HOLD_METERED
+    else -> AutoDownload.START
+  }
+
   /**
    * Compare two versions: >0 when [a] is newer than [b], 0 when equal, <0 when older. Tolerates a leading "v" and differing segment counts
    * ("0.2" vs "0.2.0"). A pre-release comes BEFORE its release, in the order of semver: 0.14.0-beta.1 < 0.14.0-beta.2 < 0.14.0-rc.1 < 0.14.0.

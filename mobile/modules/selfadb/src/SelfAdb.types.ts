@@ -125,6 +125,10 @@ export type AppUpdateState = {
   progress: number;
   /** why the last attempt failed (`failed` only) */
   error: string | null;
+  /** the APK's size in bytes, 0 when unknown */
+  size?: number;
+  /** found on a network with a data limit, so it was not fetched on its own */
+  heldForData?: boolean;
 };
 
 /** One entry of `ApplicationExitInfo`: why Android ended this app's process. */
