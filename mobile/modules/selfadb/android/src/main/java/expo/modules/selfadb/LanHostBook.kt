@@ -48,8 +48,9 @@ class LanHostBook(private val maxEntries: Int = 4, private val maxFailures: Int 
     trim()
   }
 
-  /** The address to try now, or null when there is none left that has not failed. */
-  fun best(): Entry? = slots.filter { it.failures < maxFailures }.minWithOrNull(order)?.entry()
+  /** The address to try now out of those that are [usable], or null when there is none left that has not failed. */
+  fun best(usable: (String) -> Boolean = { true }): Entry? =
+    slots.filter { it.failures < maxFailures }.sortedWith(order).firstOrNull { usable(it.host) }?.entry()
 
   /** Every address, most preferred first (failed ones included). */
   fun entries(): List<Entry> = slots.sortedWith(order).map { it.entry() }

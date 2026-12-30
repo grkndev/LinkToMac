@@ -1457,9 +1457,6 @@ class ClipForegroundService : Service() {
     if (p.getString(PREF_LAST_LAN, null) != now) p.edit().putString(PREF_LAST_LAN, now).apply()
   }
 
-  /** Debug builds only, stage 2b.1's measurement. */
-  fun debugHotspot(mdns: Boolean) { conn?.debugHotspot(mdns) }
-
   /** Debug builds only (via the debug receiver): switch mDNS off/on and reconnect, to prove the other ways of finding the Mac. */
   fun debugSetDiscovery(on: Boolean) {
     if (!debuggable) return
