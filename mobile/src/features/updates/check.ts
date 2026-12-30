@@ -3,6 +3,7 @@ import * as Updates from 'expo-updates';
 
 import { LATEST_RELEASE_API } from '@/constants/links';
 import SelfAdb, { type AppUpdateState, type AppUpdateStatus } from '@/features/selfadb/client';
+import { compareVersions } from '@/features/updates/version';
 
 /**
  * Two different kinds of "newer version" can exist for the Android app, and each needs a different
@@ -46,23 +47,6 @@ export type AppUpdate =
 /** The app's installed native version (e.g. "0.2.0"). */
 export function currentVersion(): string {
   return Constants.expoConfig?.version ?? '0.0.0';
-}
-
-/**
- * Compare dotted numeric versions. Returns >0 when `a` is newer than `b`, 0 when equal, <0 when
- * older. Tolerates a leading "v" and differing segment counts ("0.2" vs "0.2.0").
- */
-export function compareVersions(a: string, b: string): number {
-  const parse = (v: string) =>
-    v.replace(/^v/, '').split('.').map((n) => parseInt(n, 10) || 0);
-  const pa = parse(a);
-  const pb = parse(b);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (d !== 0) return d;
-  }
-  return 0;
 }
 
 /** Map the native updater's state onto what the sheet shows. Null when nothing newer is pending. */

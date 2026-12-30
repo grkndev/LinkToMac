@@ -110,19 +110,42 @@ private fun JSONObject.optStringOrNull(key: String): String? =
 
 object UpdateLogic {
   /**
-   * Compare dotted numeric versions: >0 when [a] is newer than [b], 0 when equal, <0 when older.
-   * Tolerates a leading "v", differing segment counts ("0.2" vs "0.2.0") and a suffix on a segment
-   * ("0.12.0-beta" reads as 0.12.0). Mirrors `compareVersions` in `src/features/updates/check.ts`.
+   * Compare two versions: >0 when [a] is newer than [b], 0 when equal, <0 when older. Tolerates a leading "v" and differing segment counts
+   * ("0.2" vs "0.2.0"). A pre-release comes BEFORE its release, in the order of semver: 0.14.0-beta.1 < 0.14.0-beta.2 < 0.14.0-rc.1 < 0.14.0.
+   * Without that rule somebody on a beta would never be offered the final version. Mirrors `compareVersions` in
+   * `src/features/updates/version.ts`: change both together, the test tables are the same.
    */
   fun compareVersions(a: String, b: String): Int {
-    fun parse(v: String) = v.removePrefix("v").split('.').map { seg -> seg.takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
-    val pa = parse(a)
-    val pb = parse(b)
-    for (i in 0 until maxOf(pa.size, pb.size)) {
-      val d = (pa.getOrElse(i) { 0 }) - (pb.getOrElse(i) { 0 })
+    val (coreA, preA) = parseVersion(a)
+    val (coreB, preB) = parseVersion(b)
+    for (i in 0 until maxOf(coreA.size, coreB.size)) {
+      val d = coreA.getOrElse(i) { 0 }.compareTo(coreB.getOrElse(i) { 0 })
       if (d != 0) return d
     }
-    return 0
+    if (preA.isEmpty() || preB.isEmpty()) return preB.size.compareTo(preA.size)
+    for (i in 0 until minOf(preA.size, preB.size)) {
+      val d = compareIdentifiers(preA[i], preB[i])
+      if (d != 0) return d
+    }
+    return preA.size.compareTo(preB.size)
+  }
+
+  private fun parseVersion(version: String): Pair<List<Int>, List<String>> {
+    val v = version.removePrefix("v").substringBefore('+')
+    val core = v.substringBefore('-').split('.').map { seg -> seg.takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
+    return core to v.substringAfter('-', "").split('.').filter { it.isNotEmpty() }
+  }
+
+  /** Numbers compare as numbers and come before words; words compare by character. */
+  private fun compareIdentifiers(a: String, b: String): Int {
+    val na = a.toIntOrNull()
+    val nb = b.toIntOrNull()
+    return when {
+      na != null && nb != null -> na.compareTo(nb)
+      na != null -> -1
+      nb != null -> 1
+      else -> a.compareTo(b)
+    }
   }
 
   /**

@@ -21,7 +21,19 @@ class AppUpdateTest {
     assertEquals(0, UpdateLogic.compareVersions("0.2", "0.2.0")) // differing segment counts
     assertTrue(UpdateLogic.compareVersions("0.10.0", "0.9.0") > 0) // numeric, not lexical
     assertTrue(UpdateLogic.compareVersions("1.0.0", "0.99.99") > 0)
-    assertEquals(0, UpdateLogic.compareVersions("0.12.0-beta", "0.12.0")) // suffix ignored
+    assertEquals(0, UpdateLogic.compareVersions("0.14.0+5", "0.14.0")) // build metadata ignored
+    assertEquals(0, UpdateLogic.compareVersions("v0.14.0-beta.1", "0.14.0-beta.1"))
+  }
+
+  /** The same table as `src/features/updates/version.test.ts`: a beta must be offered the final version, and never the other way round. */
+  @Test fun preReleasesComeBeforeTheirRelease() {
+    val order = listOf(
+      "0.9.0", "0.10.0", "0.13.0", "0.14.0-alpha", "0.14.0-beta", "0.14.0-beta.1", "0.14.0-beta.2", "0.14.0-beta.10", "0.14.0-rc.1", "0.14.0",
+      "0.14.1-beta.1", "0.14.1", "1.0.0",
+    )
+    for (i in order.indices) for (j in order.indices) {
+      assertEquals("${order[i]} ? ${order[j]}", i.compareTo(j), Integer.signum(UpdateLogic.compareVersions(order[i], order[j])))
+    }
   }
 
   @Test fun parsesAReleaseWithAnApk() {
