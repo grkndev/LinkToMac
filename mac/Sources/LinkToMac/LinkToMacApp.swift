@@ -112,6 +112,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Quit only via the menu or ⌘Q.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    /// ⌘Q, a logout, and Sparkle's relaunch after an update all come through here. The relay notices a quit by itself, the direct link did not.
+    func applicationWillTerminate(_ notification: Notification) { lan?.sayGoodbye() }
+
     /// Handle `linktomac://send?id=<uuid>` — the Finder Share extension handing over what it can't
     /// send itself (it's sandboxed; this app is not, so the paths are readable as-is).
     ///
