@@ -30,6 +30,7 @@ import { useHostTheme, useM3Colors } from "@/components/m3";
 import { SmoothProgress } from "@/components/motion";
 import { SheetButton, SheetText } from "@/components/sheet";
 import { Spacing } from "@/constants/theme";
+import { formatBytes } from "@/lib/text";
 import type { NativeUpdate } from "./check";
 import { useAppUpdate, type PendingUpdate } from "./use-app-update";
 
@@ -53,7 +54,7 @@ const PROGRESS_SCALE_Y = 0.5;
  * Shapes, one component:
  *  - **native** — a newer APK exists. The background updater usually has fetched it already, so
  *    the primary action is **Install** (opens the system installer, where the user confirms). If it
- *    hasn't (automatic download off, or it failed) the action is **Download**, which fetches it
+ *    hasn't (automatic download off, a network with a data limit, or it failed) the action is **Download**, which fetches it
  *    here and flips the sheet to a progress state; with no APK asset it falls back to the browser.
  *  - **ota** — a JS update exists; the primary action fetches it and restarts the app in place.
  *  - **updating** — an OTA fetch in flight (`applyingOta`) or a native APK download, with a
@@ -314,14 +315,17 @@ function UpdateAvailable({
 /** The body text for a native update, by how far the background updater got. */
 function nativeMessage(u: NativeUpdate): string {
   const kept = "your settings and pairing are kept";
+  const size = u.size > 0 ? ` (${formatBytes(u.size)})` : "";
   switch (u.state) {
     case "ready":
       return `Version ${u.version} is downloaded. Tap Install and confirm in the system dialog — ${kept}.`;
     case "failed":
       return `Version ${u.version} couldn't be downloaded automatically${u.error ? ` (${u.error})` : ""}. Download it again to update — ${kept}.`;
     default:
+      if (u.heldForData)
+        return `Version ${u.version}${size} is available. It wasn't downloaded automatically because this network may have a data limit. Download it now, or open the app again on Wi-Fi — ${kept}.`;
       return u.downloadable
-        ? `Version ${u.version} is available. Download it here and install with one tap — ${kept}.`
+        ? `Version ${u.version}${size} is available. Download it here and install with one tap — ${kept}.`
         : `Version ${u.version} is available. Download the new app to update — ${kept}.`;
   }
 }

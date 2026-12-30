@@ -585,6 +585,11 @@ installer, where the user presses Update. That is deliberate (no silent install,
   without publishing a release. `UpdateLogic` (version compare, release parsing, resume offset, the record)
   is covered by `AppUpdateTest` (`./gradlew :selfadb:testDebugUnitTest`).
 
+**Mobile data.** The APK is about 180 MB, so the periodic check downloads it on its own only when the active network has no data limit
+(`ConnectivityManager.isActiveNetworkMetered`; mobile data is limited, and so is a Wi-Fi marked that way, which a phone's hotspot usually is).
+Otherwise the version is recorded as `heldForData`: one "Update available" notification per version, a sentence and the size in the update sheet, and
+Download is the user's tap. The next check on an unlimited network downloads it as usual. Until 0.14.0 the updater did not look at the network at all.
+
 ### 3.10 The UI layer: native Compose (`@expo/ui`)
 
 None of the clipboard/file/link logic lives in JS; the JS side is a thin control plane over the module, and

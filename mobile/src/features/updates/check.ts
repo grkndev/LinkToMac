@@ -35,6 +35,10 @@ export type NativeUpdate = {
   downloadable: boolean;
   /** Why the last background download failed (`failed` only). */
   error: string | null;
+  /** The APK's size in bytes, 0 when unknown. */
+  size: number;
+  /** Not downloaded on its own because the network has a data limit. */
+  heldForData: boolean;
 };
 
 export type AppUpdate =
@@ -61,6 +65,8 @@ export function toNativeUpdate(s: AppUpdateState): NativeUpdate | null {
     progress: s.progress,
     downloadable: s.downloadable,
     error: s.error,
+    size: s.size ?? 0,
+    heldForData: s.heldForData ?? false,
   };
 }
 
@@ -97,6 +103,8 @@ async function fetchLatestFromGithub(signal?: AbortSignal): Promise<NativeUpdate
       progress: 0,
       downloadable: false,
       error: null,
+      size: 0,
+      heldForData: false,
     };
   } catch {
     return 'failed';

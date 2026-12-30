@@ -15,6 +15,7 @@ Full notes: [`release-notes/v0.14.0-beta.1.md`](release-notes/v0.14.0-beta.1.md)
 - The Files screen no longer re-renders in a loop during a transfer.
 - Never runs two connection managers at once.
 - The Mac's media card no longer stays empty when a player writes its title late.
+- **Updates are no longer downloaded over mobile data by themselves.** The updater never asked what kind of network it was on, so a new version (about 180 MB) could go out of a mobile plan. On mobile data or another network with a data limit the app now says that there is an update; Download is the user's tap.
 - **The updater understands pre-releases:** 0.14.0-beta.1 comes before 0.14.0. It used to read as newer, so somebody on a beta would never have been offered the final version.
 
 ### Mac — Fixes
