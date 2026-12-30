@@ -1466,7 +1466,11 @@ public release channel). `cd mac && ./scripts/build-release.sh --publish` builds
 EdDSA-signs it, writes the appcast and creates the GitHub release; then attach the APK
 (`gh release upload`) — **exactly one `.apk` asset**: the in-app updater takes the first one it finds, and
 GitHub's `digest` for that asset is what it verifies the download against. The release must stay signed
-with the same keystore, or phones can't update in place. Native changes mean a new APK — a JS-only change could go out as an EAS Update on
+with the same keystore, or phones can't update in place. **A pre-release** is the same with a suffix in both versions (`0.14.0-beta.1`): the script then marks the GitHub release as a
+pre-release, which keeps it out of `releases/latest`, the one place both updaters look (Sparkle's appcast and the phone's `AppUpdater`). The build
+number still has to go up, and the final version needs a higher one again. **The APK needs `libquic_core.so`,** which is not in git and which EAS
+would therefore leave out: the `eas-build-post-install` hook in `mobile/package.json` builds it from source inside the EAS build (Rust, `cargo-ndk`
+and the NDK must be installed), and Gradle fails a release build without it (`-PallowNoQuic` overrides). Native changes mean a new APK — a JS-only change could go out as an EAS Update on
 the same `runtimeVersion`, but nothing that touches `modules/selfadb` can.
 
 First run: enter your relay in the Mac's **Settings ▸ Relay Server** (or stay LAN-only), show the pairing QR, scan it on

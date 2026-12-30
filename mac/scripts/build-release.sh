@@ -9,6 +9,9 @@
 #   → mac/build/release/LinkToMac-<version>.dmg
 #   → mac/build/release/appcast.xml
 #
+# A version with a suffix (MARKETING_VERSION 0.14.0-beta.1) is published as a GitHub PRE-RELEASE. That is what keeps it from
+# existing installs: the Mac's appcast and the phone's updater both read releases/latest, which skips pre-releases.
+#
 # Release notes live in `release-notes/v<version>.md` at the repo root (they cover BOTH apps, not
 # just the Mac). Publishing without one is refused up front — 0.9.0 shipped with a "LinkToMac 0.9.0"
 # placeholder body because nothing stopped it, and the notes had to be pasted in afterwards.
@@ -64,6 +67,7 @@ done
 NOTES_DIR=../release-notes
 PLANNED_VERSION=$(awk -F'"' '/MARKETING_VERSION:/ {print $2; exit}' project.yml)
 NOTES_FILE="$NOTES_DIR/v$PLANNED_VERSION.md"
+[[ "$PLANNED_VERSION" == *-* ]] && echo "==> $PLANNED_VERSION is a pre-release: existing installs will not be offered it"
 if [ "$PUBLISH" -eq 1 ] && [ "$REQUIRE_NOTES" -eq 1 ] && [ ! -s "$NOTES_FILE" ]; then
   cat >&2 <<EOF
 error: no release notes for v$PLANNED_VERSION
@@ -288,14 +292,25 @@ if [ "$PUBLISH" -eq 1 ]; then
   else
     NOTES_ARGS=(--notes "LinkToMac $VERSION")
   fi
+  # Decided from the BUILT version, like the notes. Always spelled out, so re-publishing can't leave the wrong mark behind.
+  if [[ "$VERSION" == *-* ]]; then MARK=(--prerelease=true --latest=false); else MARK=(--prerelease=false); fi
   if gh release view "v$VERSION" --repo "$REPO" >/dev/null 2>&1; then
     gh release upload "v$VERSION" "$DMG" "$OUT/appcast.xml" --repo "$REPO" --clobber
     # A re-publish refreshes the body too, so fixing a typo in the notes doesn't mean editing
     # the release by hand.
-    gh release edit "v$VERSION" --repo "$REPO" "${NOTES_ARGS[@]}"
+    gh release edit "v$VERSION" --repo "$REPO" "${MARK[@]}" "${NOTES_ARGS[@]}"
   else
     gh release create "v$VERSION" "$DMG" "$OUT/appcast.xml" --repo "$REPO" \
-      --title "LinkToMac $VERSION" "${NOTES_ARGS[@]}"
+      --title "LinkToMac $VERSION" "${MARK[@]}" "${NOTES_ARGS[@]}"
+  fi
+  if [[ "$VERSION" == *-* ]]; then
+    LATEST="$(gh api "repos/$REPO/releases/latest" --jq .tag_name)"
+    if [ "$LATEST" = "v$VERSION" ]; then
+      echo "ERROR: the pre-release v$VERSION is marked as the latest release: every install is being offered it." >&2
+      echo "       Fix it now: gh release edit v$VERSION --repo $REPO --prerelease --latest=false" >&2
+      exit 1
+    fi
+    echo "==> pre-release; releases/latest is still $LATEST"
   fi
   echo "==> published: https://github.com/$REPO/releases/tag/v$VERSION"
 else

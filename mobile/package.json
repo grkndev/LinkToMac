@@ -53,7 +53,8 @@
     "ios": "APP_VARIANT=development expo run:ios",
     "web": "APP_VARIANT=development expo start --web",
     "lint": "APP_VARIANT=development expo lint && node scripts/check-log-privacy.mjs",
-    "test": "bun test src/ scripts/"
+    "test": "bun test src/ scripts/",
+    "eas-build-post-install": "./native-src/quic-core/build-so.sh"
   },
   "private": true
 }
