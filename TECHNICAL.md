@@ -585,6 +585,11 @@ installer, where the user presses Update. That is deliberate (no silent install,
   without publishing a release. `UpdateLogic` (version compare, release parsing, resume offset, the record)
   is covered by `AppUpdateTest` (`./gradlew :selfadb:testDebugUnitTest`).
 
+**Mobile data.** The APK is about 180 MB, so the periodic check downloads it on its own only when the active network has no data limit
+(`ConnectivityManager.isActiveNetworkMetered`; mobile data is limited, and so is a Wi-Fi marked that way, which a phone's hotspot usually is).
+Otherwise the version is recorded as `heldForData`: one "Update available" notification per version, a sentence and the size in the update sheet, and
+Download is the user's tap. The next check on an unlimited network downloads it as usual. Until 0.14.0 the updater did not look at the network at all.
+
 ### 3.10 The UI layer: native Compose (`@expo/ui`)
 
 None of the clipboard/file/link logic lives in JS; the JS side is a thin control plane over the module, and
@@ -828,6 +833,10 @@ is the client (`LanClient.kt`, OkHttp). Transport is plain `ws://` (no TLS on th
   `ServerConfig` (`lanEnabled`/`lanPort`/`lanHost`). Cleartext `ws://` is permitted via the
   module manifest's `usesCleartextTraffic` (Android) and `NSAllowsLocalNetworking` (macOS); the
   Mac also declares `NSLocalNetworkUsageDescription` + `NSBonjourServices`.
+
+**Quitting.** The Mac closes the phone's LAN socket itself when the app terminates (`LanServer.sayGoodbye`, a WebSocket close with `goingAway`, at most
+0.5 s). Relying on the process exit was not enough: with the released build the phone never heard of it and kept the dead link until its 60 s ping timed
+out. A Mac that sleeps or crashes still says nothing; that case is `LanDoubt` (§5.6).
 
 ### 5.2 Notification mirroring (`note`, phone → Mac)
 
@@ -1466,7 +1475,11 @@ public release channel). `cd mac && ./scripts/build-release.sh --publish` builds
 EdDSA-signs it, writes the appcast and creates the GitHub release; then attach the APK
 (`gh release upload`) — **exactly one `.apk` asset**: the in-app updater takes the first one it finds, and
 GitHub's `digest` for that asset is what it verifies the download against. The release must stay signed
-with the same keystore, or phones can't update in place. Native changes mean a new APK — a JS-only change could go out as an EAS Update on
+with the same keystore, or phones can't update in place. **A pre-release** is the same with a suffix in both versions (`0.14.0-beta.1`): the script then marks the GitHub release as a
+pre-release, which keeps it out of `releases/latest`, the one place both updaters look (Sparkle's appcast and the phone's `AppUpdater`). The build
+number still has to go up, and the final version needs a higher one again. **The APK needs `libquic_core.so`,** which is not in git and which EAS
+would therefore leave out: the `eas-build-post-install` hook in `mobile/package.json` builds it from source inside the EAS build (Rust, `cargo-ndk`
+and the NDK must be installed), and Gradle fails a release build without it (`-PallowNoQuic` overrides). Native changes mean a new APK — a JS-only change could go out as an EAS Update on
 the same `runtimeVersion`, but nothing that touches `modules/selfadb` can.
 
 First run: enter your relay in the Mac's **Settings ▸ Relay Server** (or stay LAN-only), show the pairing QR, scan it on

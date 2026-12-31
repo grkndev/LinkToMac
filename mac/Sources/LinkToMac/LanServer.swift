@@ -98,6 +98,33 @@ final class LanServer: @unchecked Sendable {
         }
     }
 
+    /// The app is about to exit: closes the phone's socket properly and waits for that, at most `timeout`. Without it a quit (or an update's
+    /// relaunch) of the released app never reached the phone, which then believed in the dead link until its own ping timed out, up to two
+    /// minutes, and failed every file it sent meanwhile. Blocks the caller; the server does not start again.
+    func sayGoodbye(timeout: TimeInterval = 0.5) {
+        let closed = DispatchSemaphore(value: 0)
+        queue.async { [self] in
+            running = false
+            listener?.cancel()
+            listener = nil
+            pending?.cancel()
+            pending = nil
+            guard let peer = connection else { closed.signal(); return }
+            connection = nil
+            peer.stateUpdateHandler = { state in
+                switch state {
+                case .cancelled, .failed: closed.signal()
+                default: break
+                }
+            }
+            let close = NWProtocolWebSocket.Metadata(opcode: .close)
+            close.closeCode = .protocolCode(.goingAway)
+            peer.send(content: nil, contentContext: .init(identifier: "close", metadata: [close]), isComplete: true,
+                      completion: .contentProcessed { _ in peer.cancel() })
+        }
+        _ = closed.wait(timeout: .now() + timeout)
+    }
+
     /// Restart to re-advertise under a (possibly) new pairing-derived service id after a re-pair.
     func reload() {
         queue.async { [self] in

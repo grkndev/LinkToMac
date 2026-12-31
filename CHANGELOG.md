@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.14.0-beta.1 (2026-12-31)
+
+Full notes: [`release-notes/v0.14.0-beta.1.md`](release-notes/v0.14.0-beta.1.md). **Both apps:** Android 0.13.0 → 0.14.0-beta.1, Mac 0.13.0 → 0.14.0-beta.1. Published as a GitHub pre-release, so existing installs are not offered it.
+
+### Both apps — Features
+- **Files over QUIC on the same Wi-Fi** — one stream per file, no size limit but free space, resume by bytes (partials are kept 6 h and survive a restart). The relay path is unchanged (1 GiB, chunked). A half-received file can move between the two paths.
+- **A file over 1 GiB waits for the LAN** instead of failing, and goes on by itself, also when the other side vanished without a goodbye (a sleeping Mac).
+- **Cancel while receiving**, and a list of incomplete files that can be cleared.
+- **The phone finds the Mac without mDNS** — remembered address plus the Mac's own hint (`stat.lan`).
+
+### Android — Fixes
+- Returns to the LAN after Wi-Fi comes back on an IPv6 network.
+- The Files screen no longer re-renders in a loop during a transfer.
+- Never runs two connection managers at once.
+- The Mac's media card no longer stays empty when a player writes its title late.
+- **Updates are no longer downloaded over mobile data by themselves.** The updater never asked what kind of network it was on, so a new version (about 180 MB) could go out of a mobile plan. On mobile data or another network with a data limit the app now says that there is an update; Download is the user's tap.
+- **The updater understands pre-releases:** 0.14.0-beta.1 comes before 0.14.0. It used to read as newer, so somebody on a beta would never have been offered the final version.
+
+### Mac — Fixes
+- Sends on the link the phone joined last, not on a stale relay entry.
+- **Tells the phone when it quits.** On the direct link the phone was not told, not even when the app restarted for an update. It believed the Mac was still there for up to two minutes, and files sent meanwhile failed.
+
+### Internal
+- `mobile/native-src/quic-core` (Rust: quinn, rustls) is the phone's QUIC client; `libquic_core.so` is not in git. EAS builds make it (`eas-build-post-install`), and a release build without it now fails.
+- `build-release.sh` publishes a version with a suffix as a GitHub pre-release and checks that `releases/latest` did not move.
+
 ## v0.13.0 (2026-11-13)
 
 Full notes: [`release-notes/v0.13.0.md`](release-notes/v0.13.0.md). **Both apps:** Android 0.12.1 → 0.13.0, Mac 0.12.1 → 0.13.0.

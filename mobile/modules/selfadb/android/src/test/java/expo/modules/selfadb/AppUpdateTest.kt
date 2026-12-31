@@ -21,7 +21,19 @@ class AppUpdateTest {
     assertEquals(0, UpdateLogic.compareVersions("0.2", "0.2.0")) // differing segment counts
     assertTrue(UpdateLogic.compareVersions("0.10.0", "0.9.0") > 0) // numeric, not lexical
     assertTrue(UpdateLogic.compareVersions("1.0.0", "0.99.99") > 0)
-    assertEquals(0, UpdateLogic.compareVersions("0.12.0-beta", "0.12.0")) // suffix ignored
+    assertEquals(0, UpdateLogic.compareVersions("0.14.0+5", "0.14.0")) // build metadata ignored
+    assertEquals(0, UpdateLogic.compareVersions("v0.14.0-beta.1", "0.14.0-beta.1"))
+  }
+
+  /** The same table as `src/features/updates/version.test.ts`: a beta must be offered the final version, and never the other way round. */
+  @Test fun preReleasesComeBeforeTheirRelease() {
+    val order = listOf(
+      "0.9.0", "0.10.0", "0.13.0", "0.14.0-alpha", "0.14.0-beta", "0.14.0-beta.1", "0.14.0-beta.2", "0.14.0-beta.10", "0.14.0-rc.1", "0.14.0",
+      "0.14.1-beta.1", "0.14.1", "1.0.0",
+    )
+    for (i in order.indices) for (j in order.indices) {
+      assertEquals("${order[i]} ? ${order[j]}", i.compareTo(j), Integer.signum(UpdateLogic.compareVersions(order[i], order[j])))
+    }
   }
 
   @Test fun parsesAReleaseWithAnApk() {
@@ -78,6 +90,28 @@ class AppUpdateTest {
     assertEquals(0L, UpdateLogic.resumeOffset(part, 100)) // already "complete" but never promoted: start over
     part.writeBytes(ByteArray(150))
     assertEquals(0L, UpdateLogic.resumeOffset(part, 100)) // bigger than the asset: corrupt
+  }
+
+  @Test fun aNetworkWithADataLimitOnlyHoldsTheAutomaticDownload() {
+    fun verdict(wanted: Boolean = true, hasApk: Boolean = true, development: Boolean = false, metered: Boolean = false) =
+      UpdateLogic.autoDownload(wanted, hasApk, development, metered)
+    assertEquals(AutoDownload.START, verdict())
+    assertEquals(AutoDownload.HOLD_METERED, verdict(metered = true))
+    // Nothing is held back that would not have been fetched anyway: no "to save your data" notification for these.
+    for (metered in listOf(true, false)) {
+      assertEquals(AutoDownload.NO, verdict(wanted = false, metered = metered))
+      assertEquals(AutoDownload.NO, verdict(hasApk = false, metered = metered))
+      assertEquals(AutoDownload.NO, verdict(development = true, metered = metered))
+    }
+  }
+
+  @Test fun aHeldUpdateIsRememberedAndToldToJs() {
+    val held = UpdateRecord(ReleaseInfo("0.14.0", null, null, "https://x/a.apk", 181_379_267, sha), heldForData = true)
+    assertEquals(held, UpdateRecord.fromJson(held.toJson())) // so the notification is not posted again after a restart
+    assertEquals(true, held.toMap()["heldForData"])
+    assertEquals(181_379_267.0, held.toMap()["size"])
+    assertEquals("idle", held.toMap()["state"])
+    assertFalse(UpdateRecord.fromJson("{\"state\":\"IDLE\"}").heldForData) // a record of an older version
   }
 
   @Test fun recordSurvivesARoundTrip() {

@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -128,11 +129,24 @@ class AppUpdater private constructor(private val ctx: Context) {
     }
     if (!sameVersion) deleteDownloads()
     // A transient failure at the same version is retried (the partial file, if any, resumes).
-    publish(UpdateRecord(latest))
-    ClipBus.log("update: ${latest.version} available (installed $installed)")
-    if (autoDownload && latest.apkUrl != null) downloadNow()
+    val verdict = UpdateLogic.autoDownload(autoDownload, latest.apkUrl != null, development(), metered())
+    publish(UpdateRecord(latest, heldForData = verdict == AutoDownload.HOLD_METERED))
+    ClipBus.log("update: ${latest.version} available (installed $installed), automatic download: ${verdict.logWord}")
+    if (verdict == AutoDownload.START) downloadNow()
     return true
   }
+
+  /** The network in use has a data limit: mobile data, or a Wi-Fi marked so (a phone's hotspot usually is). Unknown counts as limited. */
+  private fun metered(): Boolean = try {
+    ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
+  } catch (e: Exception) {
+    true
+  }
+
+  /** A development build reading the real feed: the release APK is another app to it, so fetching it is 180 MB for nothing. */
+  private fun development(): Boolean = debuggable() && prefs.getString(KEY_FEED_OVERRIDE, null) == null
+
+  private fun debuggable(): Boolean = ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
 
   private fun fetchLatest(): ReleaseInfo? {
     val req = Request.Builder().url(feedUrl()).header("Accept", "application/vnd.github+json").build()
@@ -148,8 +162,7 @@ class AppUpdater private constructor(private val ctx: Context) {
 
   /** The release feed. A debuggable build may point it elsewhere to rehearse an update end to end. */
   private fun feedUrl(): String {
-    val debuggable = ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
-    return (if (debuggable) prefs.getString(KEY_FEED_OVERRIDE, null) else null) ?: FEED_URL
+    return (if (debuggable()) prefs.getString(KEY_FEED_OVERRIDE, null) else null) ?: FEED_URL
   }
 
   /** Test hook: only honoured by a debuggable build (see [feedUrl]). Pass null to clear. */
@@ -189,7 +202,7 @@ class AppUpdater private constructor(private val ctx: Context) {
         finalFile.delete()
       }
 
-      publish(rec.copy(state = UpdateState.DOWNLOADING, progress = 0, error = null))
+      publish(rec.copy(state = UpdateState.DOWNLOADING, progress = 0, error = null, heldForData = false))
       val startAt = UpdateLogic.resumeOffset(part, release.apkSize)
       if (startAt > 0) ClipBus.log("update: resuming ${release.version} at $startAt bytes")
       if (!streamTo(part, release, url, startAt)) {

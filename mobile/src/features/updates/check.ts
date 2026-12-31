@@ -3,6 +3,7 @@ import * as Updates from 'expo-updates';
 
 import { LATEST_RELEASE_API } from '@/constants/links';
 import SelfAdb, { type AppUpdateState, type AppUpdateStatus } from '@/features/selfadb/client';
+import { compareVersions } from '@/features/updates/version';
 
 /**
  * Two different kinds of "newer version" can exist for the Android app, and each needs a different
@@ -34,6 +35,10 @@ export type NativeUpdate = {
   downloadable: boolean;
   /** Why the last background download failed (`failed` only). */
   error: string | null;
+  /** The APK's size in bytes, 0 when unknown. */
+  size: number;
+  /** Not downloaded on its own because the network has a data limit. */
+  heldForData: boolean;
 };
 
 export type AppUpdate =
@@ -48,23 +53,6 @@ export function currentVersion(): string {
   return Constants.expoConfig?.version ?? '0.0.0';
 }
 
-/**
- * Compare dotted numeric versions. Returns >0 when `a` is newer than `b`, 0 when equal, <0 when
- * older. Tolerates a leading "v" and differing segment counts ("0.2" vs "0.2.0").
- */
-export function compareVersions(a: string, b: string): number {
-  const parse = (v: string) =>
-    v.replace(/^v/, '').split('.').map((n) => parseInt(n, 10) || 0);
-  const pa = parse(a);
-  const pb = parse(b);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (d !== 0) return d;
-  }
-  return 0;
-}
-
 /** Map the native updater's state onto what the sheet shows. Null when nothing newer is pending. */
 export function toNativeUpdate(s: AppUpdateState): NativeUpdate | null {
   if (!s.version || !s.url) return null;
@@ -77,6 +65,8 @@ export function toNativeUpdate(s: AppUpdateState): NativeUpdate | null {
     progress: s.progress,
     downloadable: s.downloadable,
     error: s.error,
+    size: s.size ?? 0,
+    heldForData: s.heldForData ?? false,
   };
 }
 
@@ -113,6 +103,8 @@ async function fetchLatestFromGithub(signal?: AbortSignal): Promise<NativeUpdate
       progress: 0,
       downloadable: false,
       error: null,
+      size: 0,
+      heldForData: false,
     };
   } catch {
     return 'failed';

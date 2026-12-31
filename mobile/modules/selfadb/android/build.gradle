@@ -44,8 +44,8 @@ android {
 
 // QUIC core (Rust, mobile/native-src/quic-core). libquic_core.so is NOT committed: build-so.sh produces it
 // into src/main/jniLibs/arm64-v8a. A build without it must still work (a dev client without Rust installed,
-// an x86_64 emulator): QuicCore.kt then reports "unavailable". So this only WARNS, it never fails the build,
-// but a release must be cut after running build-so.sh or QUIC is silently absent from that APK.
+// an x86_64 emulator): QuicCore.kt then reports "unavailable". So a debug build only WARNS. A RELEASE build
+// FAILS, because the APK would work and QUIC would just be silently absent. On purpose without it: -PallowNoQuic.
 def quicCoreSo = file("src/main/jniLibs/arm64-v8a/libquic_core.so")
 tasks.register("checkQuicCoreSo") {
   doLast {
@@ -56,6 +56,15 @@ tasks.register("checkQuicCoreSo") {
   }
 }
 tasks.matching { it.name == "preBuild" }.configureEach { dependsOn("checkQuicCoreSo") }
+tasks.register("requireQuicCoreSo") {
+  doLast {
+    if (!quicCoreSo.exists() && !project.hasProperty("allowNoQuic")) {
+      throw new GradleException("libquic_core.so is missing: this release APK would ship WITHOUT QUIC. " +
+                                "Run mobile/native-src/quic-core/build-so.sh, or pass -PallowNoQuic to build without it.")
+    }
+  }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn("requireQuicCoreSo") }
 
 dependencies {
   // ===================================================================
