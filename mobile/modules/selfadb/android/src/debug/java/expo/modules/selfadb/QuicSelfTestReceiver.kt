@@ -32,6 +32,11 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
       }
       return
     }
+    // Stage 2b.6: the app's Lock button without its screen (the dev build's screen needs Metro).
+    if (intent.action == "expo.modules.selfadb.LOCK_MAC") {
+      ClipForegroundService.instance?.sendCmd("lock")
+      return
+    }
     if (intent.action == "expo.modules.selfadb.MEDIA_FAKE") {
       FakeMedia.start(context, intent.getLongExtra("delay", 3_000L))
       return

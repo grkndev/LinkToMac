@@ -1010,6 +1010,12 @@ Hotspot'u test betiği açıp kapatamayabilir; o adımları kullanıcı yapar. *
 6. Regresyon: `rejoin`, `nomdns`, `cross2phone`, `crossback2phone`, `wait2mac`, `wait2phone`, `freeze2mac`; bütün birim paketleri.
 7. Eski (0.13.0 ve beta.1) Mac ile bağlantı bozulmaz.
 
+*(Ara sonuç, 2026-12-31, <campus Wi-Fi>: **6. maddenin cihaz testleri geçti.** `rejoin`, `nomdns`, `cross2phone`, `crossback2phone` (2b.4'ün sonucunda). `wait2mac` ve `wait2phone`, 3 GB: Wi-Fi ≈ 200 MB'ta kesildi, dosya
+bekledi, relay ayaktayken hiçbir şey gelmedi, Wi-Fi dönünce kendiliğinden 192 MiB'tan sürdü. `freeze2mac`, 1,5 GB: donmadan 70 sn sonra bekledi, çözülünce 1 sn'de 97 MiB'tan sürdü. Üçünde de SHA-256 eşit; üçü birlikte
+0,2 MB mobil veri. **Birim paketleri geçti:** Mac 478, JVM 426 (2 atlanan = elle kanıt), Rust 142 + `clippy`, bun 143, `lint`, `tsc`, relay `typecheck`, log gizliliği 135 dosya. **7. madde geçti:** Mac kodu beta.1'den beri aynı,
+yani yukarıdaki koşular beta.1 Mac'iyle uyumu da gösterir; 0.13.0 Mac (imzalı DMG'den) ile doğrudan bağlantı, iki yönde metin, 20 MB dosya (WebSocket, SHA-256 eşit) ve telefonun "bu Mac QUIC bilmiyor" kararı doğru.
+**Kalan: hotspot isteyen 1–5. maddeler.** Betiği hazır ve özellik kısmı Wi-Fi'da prova edildi; hotspot'u telefonun ayar ekranından kendisi açıp kapatır, kullanıcı yalnız Mac'i hotspot'a bağlar. Kilit için debug alıcısına `LOCK_MAC` eklendi.)*
+
 ---
 
 ## [ ] Faz 3 — Ekran yansıtma (video pipeline)
