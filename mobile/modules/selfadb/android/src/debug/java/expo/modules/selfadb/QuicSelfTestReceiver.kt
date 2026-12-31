@@ -26,7 +26,6 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
     if (intent.action == "expo.modules.selfadb.HOTSPOT_PROBE") {
       when (intent.getStringExtra("what")) {
         "interfaces" -> HotspotProbe.interfaces(context)
-        "listen" -> HotspotProbe.listen(context)
         "find" -> HotspotProbe.find(context)
         "cost" -> HotspotProbe.cost(context)
         "reach" -> HotspotProbe.reach(context, intent.getStringExtra("mac") ?: "")

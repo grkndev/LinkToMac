@@ -11,7 +11,8 @@ import org.junit.Test
 class LocalReachTest {
   private fun nif(
     ip: String, prefix: Int, up: Boolean = true, loopback: Boolean = false, pointToPoint: Boolean = false, carrierOrVpn: Boolean = false,
-  ) = Interface(up, loopback, pointToPoint, carrierOrVpn, listOf(Address(ip, prefix)))
+    joined: Boolean = false,
+  ) = Interface(up, loopback, pointToPoint, carrierOrVpn, joined, listOf(Address(ip, prefix)))
 
   private val hotspot = nif("192.168.43.1", 24)
   private val cellular = nif("10.20.30.41", 29, carrierOrVpn = true)
@@ -79,6 +80,29 @@ class LocalReachTest {
     for (bad in listOf("", "mac.local", "8.8.8.8", "169.254.1.2", "192.168.43", "192.168.43.077", "192.168.43.300", "fe80::1", "fd00::2", "192.168.43.77:53124", " 192.168.43.77")) {
       assertFalse("'$bad'", LocalReach.reachable(bad, wide))
     }
+  }
+
+  // --- is the phone's own hotspot on (stage 2b.4)?
+
+  @Test fun theHotspotIsANetworkOfThePhonesOwn() {
+    assertTrue(LocalReach.ownNetwork(listOf(cellular, hotspot)))
+    assertTrue("USB tethering looks the same", LocalReach.ownNetwork(listOf(nif("192.168.55.1", 24))))
+  }
+
+  @Test fun aNetworkThePhoneHasJoinedIsNotItsOwn() {
+    val wifi = nif("192.168.1.20", 24, joined = true)
+    assertFalse(LocalReach.ownNetwork(listOf(cellular, wifi)))
+    assertTrue("Wi-Fi and hotspot at once", LocalReach.ownNetwork(listOf(wifi, hotspot)))
+    assertTrue("a joined network still counts for reaching the Mac", LocalReach.reachable("192.168.1.10", listOf(wifi)))
+  }
+
+  @Test fun whatIsAlwaysThereDoesNotLookLikeAHotspot() {
+    // Otherwise the search for the Mac would run all day on mobile data.
+    val idle = listOf(cellular, nif("127.0.0.1", 8, loopback = true), nif("10.8.0.2", 24, carrierOrVpn = true), nif("192.168.43.1", 24, up = false),
+      nif("192.0.0.4", 32), nif("10.0.0.1", 8), nif("192.168.43.1", 24, pointToPoint = true), nif("169.254.3.4", 16))
+    for (one in idle) assertFalse(LocalReach.ownNetwork(listOf(one)))
+    assertFalse(LocalReach.ownNetwork(idle))
+    assertFalse(LocalReach.ownNetwork(emptyList()))
   }
 
   @Test fun nothingPrintsAnAddress() {

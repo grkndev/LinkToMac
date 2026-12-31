@@ -944,24 +944,24 @@ bağlı Mac'e ≤ 10 sn'de doğrudan bağlanır, relay bırakılır; hotspot kap
 *(Yeniden yazıldı, kullanıcı onaylı 2026-12-31: hotspot'un açıldığını öğrenmenin resmî yolu bulundu.)*
 
 **Kararlar.**
-1. **Hotspot haberi resmî yoldan alınır.** API 35'ten beri hotspot `NET_CAPABILITY_LOCAL_NETWORK` taşıyan bir ağdır ve onu isteğinde açıkça belirten uygulamaya bildirilir
-   (SDK belgesi). 2b.1'de hiç gelmeyen gizli yayından farklıdır. **Android 15 altı kapsam dışı:** orada hotspot 2b.3'teki gibi çalışır (hatırlanan adres ya da relay), internetsiz
-   ilk tanışma olmaz; belgelenir.
+1. **Telefon kendi arayüzlerine 10 sn'de bir bakar** *(değişti, kullanıcı onaylı 2026-12-31; resmî haber API 37'yi hedeflemek istiyor, aşağıdaki ara sonuca bak)*. Yalnız Mac'e doğrudan bağlı
+   değilken **ve** Wi-Fi istemcisi değilken. Radyo ve internet kullanmaz; işlemci uyurken zamanlayıcı da durur. Bu, "sürekli yoklama yapılmaz" kararının tek istisnasıdır. Kazanç: Android 11 ve üstünün
+   hepsinde çalışır, Android 15 sınırı kalkar.
 2. **mDNS, hotspot açık ve Mac bağlı değilken sürer** (Wi-Fi'daki kuralın aynısı), bağlanınca ya da hotspot kapanınca durur. Süre sınırı yok: Mac dakikalar sonra da katılabilir.
    Çoklu yayın kilidi hotspot'ta alınmaz; onsuz çalışmazsa alınır ve buraya yazılır.
 3. **Adres sırası:** önce telefonun şu anki ağında olan adres, hiçbiri değilse bugünkü sıra. Hotspot'tan eve dönünce bayat hotspot adresiyle vakit kaybedilmez.
 
 **Yapılacaklar.**
-1. **Kapı:** debug yoklaması resmî geri çağrıyı dinler (`clearCapabilities` + `LOCAL_NETWORK` + `TRANSPORT_WIFI`): kayıt anında ve kapat-aç yapınca haber geliyor mu? Gelmezse iş durur ve
-   seçenekler onaya sunulur. İşe yaramayan `listen` ve `watch` parçaları silinir.
+1. `LocalReach.ownNetwork`: açık, loopback / noktadan noktaya / hücresel / VPN olmayan, internet veren bir ağa ait olmayan (yani telefonun katılmadığı, kendi kurduğu) ve özel IPv4 taşıyan bir arayüz
+   var mı? `LocalInterfaces` bu "katılınmış ağ" bilgisini de okur.
 2. `LanTargets`: `onHotspot`, `wantsDiscovery(linked)`, `decide()` içinde erişilebilir adrese öncelik.
-3. `ConnectionManager`: ikinci ağ geri çağrısı (yalnız API ≥ 35); dağınık arama başlatma/durdurma çağrıları tek `updateDiscovery()`'ye iner; mDNS'in bulduğu adres deftere eklenir ve
+3. `ConnectionManager`: yalnız gerektiğinde çalışan 10 sn'lik bakış; dağınık arama başlatma/durdurma çağrıları tek `updateDiscovery()`'ye iner; mDNS'in bulduğu adres deftere eklenir ve
    yalnız denenebilir ise (`mayDial`) denenir.
 4. `LanDiscovery`: çoklu yayın kilidi parametre olur (Wi-Fi'da evet, hotspot'ta hayır).
 
-Mac tarafı, tel biçimi ve relay değişmez. Sürekli yoklama ve ağ taraması yapılmaz.
+Mac tarafı, tel biçimi ve relay değişmez. Ağ taraması yapılmaz; karar 1 dışında yoklama yoktur.
 
-**Testler (beklenen sonuç).** Birim: `LanTargets` sıraları (hotspot, Wi-Fi, ikisi birden, eve dönüş, yönlendirmeli ağ, bağlıyken arama yok). Cihaz, normal Wi-Fi: `rejoin`, `nomdns`,
+**Testler (beklenen sonuç).** Birim: `ownNetwork`, `LanTargets` sıraları (hotspot, Wi-Fi, ikisi birden, eve dönüş, yönlendirmeli ağ, bağlıyken arama yok). Cihaz, normal Wi-Fi: `rejoin`, `nomdns`,
 `cross2phone`, `crossback2phone`. Cihaz, hotspot: adres unutturulmuş ve internet varken ≤ 5 sn; **adres unutturulmuş ve mobil veri kapalıyken ≤ 15 sn**; hatırlanan adres ve mobil veri kapalıyken
 ≤ 15 sn; kapat-aç sonrası Mac ağa girdikten ≤ 10 sn sonra; hotspot kapalıyken arama yok. Ağ aralığı değişirse yine bulunup bulunmadığı ölçülüp yazılır.
 
@@ -971,6 +971,12 @@ Mac tarafı, tel biçimi ve relay değişmez. Sürekli yoklama ve ağ taraması 
 yalnız **API 37'yi hedefleyen** uygulamalara eşleştiriyor (telefonda `ENABLE_MATCH_NON_THREAD_LOCAL_NETWORKS; enableSinceTargetSdk=37`); biz 36'yı hedefliyoruz. API 37'yi hedeflemek yerel ağ için
 çalışma zamanı izni de getirir. **Geçen ölçümler:** kilitsiz mDNS Mac'i 65 ms'de buldu; arayüzlere bir bakış 1,4–1,6 ms işlemci zamanı (radyo yok). **Yazılan kodun kalanı** (`updateDiscovery`, adres sırası, `mayDial`)
 birim testlerinden (423) ve Wi-Fi regresyonundan (`rejoin` 3/3, `nomdns`, `cross2phone`, `crossback2phone`) geçti. Haberin yerine ne konacağı kullanıcı kararını bekliyor.)*
+
+*(Ara sonuç 2, 2026-12-31, 10 sn'lik bakışla: JVM 426 test. **Geçti:** hotspot kendiliğinden görüldü; adres unutulmuş + internet var 3/3 (0,2 / 2,2 / 0,2 sn); adres hatırlanıyor + internet yok 2/2 (≤ 0,1 sn);
+internetsiz bağlantı 20 sn boyunca sabit; hotspot kapanınca arama ve adres denemesi durdu, açılınca hotspot göründükten 0,1 sn sonra bağlandı (adres ve aralık aynı kaldı).
+**Geçmedi:** adres unutulmuş + internet yok ilk koşuda 1/3. Mac o sırada hotspot'taydı ve telefondan 37 sn boyunca hiç bağlantı denemesi almadı, yani telefon onu mDNS'te görmedi; telefon kaydı silindiği için
+**neden bilinmiyor**. Sonraki ayrıntılı koşuda aynı arama üst üste 48/48 (≤ 1 sn) çalıştı, ardından Mac Wi-Fi menüsünden başka ağa geçtiği için kalanlar sayılmadı. Aşama, kaçan arama iki uçtan kayıtla
+incelenmeden ve değişen `ConnectionManager` için Wi-Fi regresyonu yeniden koşulmadan kapanmaz.)*
 
 ### [ ] 2b.5 Dokümantasyon
 

@@ -12,13 +12,16 @@ import java.net.NetworkInterface
  */
 internal object LocalInterfaces {
   fun read(context: Context): List<LocalReach.Interface> = try {
-    val carriers = carrierInterfaces(context.getSystemService(ConnectivityManager::class.java))
+    val cm = context.getSystemService(ConnectivityManager::class.java)
+    val carriers = interfacesWith(cm) { it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) || it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }
+    val joined = interfacesWith(cm) { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) }
     NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().map { nif ->
       LocalReach.Interface(
         up = nif.isUp,
         loopback = nif.isLoopback,
         pointToPoint = nif.isPointToPoint,
         carrierOrVpn = nif.name in carriers,
+        joined = nif.name in joined,
         addresses = nif.interfaceAddresses.mapNotNull { a ->
           (a.address as? Inet4Address)?.hostAddress?.let { LocalReach.Address(it, a.networkPrefixLength.toInt()) }
         },
@@ -28,11 +31,9 @@ internal object LocalInterfaces {
     emptyList()
   }
 
-  /** The names of the interfaces that carry a cellular or a VPN network. */
+  /** The names of the interfaces whose network matches [test]. */
   @Suppress("DEPRECATION") // allNetworks: a snapshot is exactly what is wanted here, a callback would have to be kept for it
-  private fun carrierInterfaces(cm: ConnectivityManager): Set<String> = cm.allNetworks.mapNotNull { n ->
-    val caps = cm.getNetworkCapabilities(n) ?: return@mapNotNull null
-    val carrier = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-    if (carrier) cm.getLinkProperties(n)?.interfaceName else null
+  private fun interfacesWith(cm: ConnectivityManager, test: (NetworkCapabilities) -> Boolean): Set<String> = cm.allNetworks.mapNotNull { n ->
+    cm.getNetworkCapabilities(n)?.takeIf(test)?.let { cm.getLinkProperties(n)?.interfaceName }
   }.toSet()
 }

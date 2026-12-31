@@ -5,7 +5,6 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import android.os.Build
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
@@ -119,9 +118,8 @@ class ConnectionManager(
   /** Live set of Wi-Fi networks (from [netCallback]); non-empty == the Mac could be on the LAN. */
   private val wifiNets = HashSet<Network>()
   private var netCallback: ConnectivityManager.NetworkCallback? = null
-  /** The phone's own hotspot(s), from [hotspotCallback]. */
-  private val hotspotNets = HashSet<Network>()
-  private var hotspotCallback: ConnectivityManager.NetworkCallback? = null
+  /** The repeating look for the phone's own hotspot, while it is needed ([updateSearch]). */
+  private var lookFuture: ScheduledFuture<*>? = null
 
   private companion object {
     // Wait this long for LAN to authenticate before falling back to the relay.
@@ -129,6 +127,10 @@ class ConnectionManager(
 
     // After Wi-Fi went, its interface may outlive the callback for a moment and still look like a network of our own: look again.
     const val REACH_RECHECK_S = 2L
+
+    // How often to look whether our own hotspot is on. Android has news of that only for apps that target API 37. A look reads the interface list
+    // (about 1.5 ms of CPU, no radio) and happens only without a direct link and without Wi-Fi; it stops with the CPU when the phone sleeps.
+    const val LOOK_INTERVAL_S = 10L
 
     // Outbound queue bounds: keep at most this many frames, each for at most this long. The TTL
     // also caps how late a queued `cmd` (e.g. "lock") can fire after the link comes back.
@@ -153,9 +155,9 @@ class ConnectionManager(
         // to the relay if LAN doesn't join in time — which also covers the no-Wi-Fi (cellular)
         // case, where onAvailable never fires and we go straight to relay after the grace.
         registerWifiCallback()
-        registerHotspotCallback()
         scheduleRelayFallback()
         tryBest() // the last address that worked may be right there, before any callback has come
+        updateSearch()
       } else {
         ensureRelay()
       }
@@ -166,7 +168,8 @@ class ConnectionManager(
     running = false
     post {
       cancelFallback()
-      unregisterCallbacks()
+      unregisterWifiCallback()
+      stopLooking()
       stopDiscovery()
       lan?.shutdown(); lan = null
       relay?.shutdown(); relay = null
@@ -175,7 +178,6 @@ class ConnectionManager(
       relayJoined = false
       pending.clear()
       wifiNets.clear()
-      hotspotNets.clear()
     }
     exec.shutdown()
   }
@@ -247,14 +249,14 @@ class ConnectionManager(
   // ---- Wi-Fi gating ---------------------------------------------------------
   // LAN discovery (mDNS) holds a Wi-Fi multicast lock, which is a real battery cost. The Mac can
   // only be on the LAN when we're on Wi-Fi or when it is on our own hotspot, so we run discovery
-  // *only* then (and not already LAN-joined): [updateDiscovery]. Otherwise we lean on the relay.
+  // *only* then (and not already LAN-joined): [updateSearch]. Otherwise we lean on the relay.
 
   private fun registerWifiCallback() {
     if (netCallback != null) return
     if (cm == null) {
       // No ConnectivityManager (shouldn't happen on a real device): degrade to always-on discovery.
       targets.onWifi = true
-      updateDiscovery()
+      updateSearch()
       tryBest()
       return
     }
@@ -273,59 +275,32 @@ class ConnectionManager(
       netCallback = null
       // Degrade gracefully: behave like the old always-on discovery so LAN still works.
       targets.onWifi = true
-      updateDiscovery()
+      updateSearch()
       tryBest()
     }
   }
 
-  /**
-   * The phone's own hotspot is a "local network" to Android since version 15, and an app that asks for those by name is told when one appears
-   * (stage 2b.4). Before that there is no such news: the Mac is then found by its last address or by its hint over the relay.
-   */
-  private fun registerHotspotCallback() {
-    if (cm == null || hotspotCallback != null || Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return
-    val req = NetworkRequest.Builder()
-      .clearCapabilities() // the default ones (a network for internet access) would rule a local network out
-      .addCapability(NetworkCapabilities.NET_CAPABILITY_LOCAL_NETWORK)
-      .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-      .build()
-    val cb = object : ConnectivityManager.NetworkCallback() {
-      override fun onAvailable(network: Network) { post { onHotspotUp(network) } }
-      override fun onLost(network: Network) { post { onHotspotDown(network) } }
-    }
-    try {
-      cm.registerNetworkCallback(req, cb)
-      hotspotCallback = cb
-    } catch (e: Exception) {
-      log("hotspot callback register failed (${e.javaClass.simpleName})") // nothing is lost: the Mac's hint and its last address still work
-    }
-  }
-
-  private fun unregisterCallbacks() {
-    for (cb in listOfNotNull(netCallback, hotspotCallback)) try { cm?.unregisterNetworkCallback(cb) } catch (e: Exception) {}
+  private fun unregisterWifiCallback() {
+    val cb = netCallback ?: return
     netCallback = null
-    hotspotCallback = null
+    try { cm?.unregisterNetworkCallback(cb) } catch (e: Exception) {}
   }
 
-  private fun onHotspotUp(network: Network) {
-    hotspotNets.add(network)
-    targets.onHotspot = true
-    log("own hotspot up (${hotspotNets.size}, lan ${if (lanUp) "joined" else "not joined"})")
-    if (!running || !canLan || lanUp) return
-    book.resetFailures() // a fresh network: what failed before says nothing about it
-    tryBest()
+  /** Looks whether the phone's own hotspot is on, and acts when that has changed. */
+  private fun lookForOwnNetwork() {
+    if (!running || lanUp || targets.onWifi) return
+    val on = LocalReach.ownNetwork(LocalInterfaces.read(appCtx))
+    if (on == targets.onHotspot) return
+    targets.onHotspot = on
+    log(if (on) "own hotspot up" else "own hotspot down")
+    if (on) book.resetFailures() // a fresh network: what failed before says nothing about it
+    tryBest() // dials the Mac's last address if it is there now, or stops dialling one that is out of reach
     updateDiscovery()
   }
 
-  private fun onHotspotDown(network: Network) {
-    hotspotNets.remove(network)
-    log("own hotspot down (${hotspotNets.size} left)")
-    if (hotspotNets.isNotEmpty()) return
-    targets.onHotspot = false
-    if (!running) return
-    updateDiscovery()
-    // Usually the socket has died already and this finds nothing to do.
-    if (lastLanHost?.let { !targets.mayDial(it) } == true) dropLan("own hotspot gone")
+  private fun stopLooking() {
+    lookFuture?.cancel(false)
+    lookFuture = null
   }
 
   private fun onWifiUp(network: Network) {
@@ -335,7 +310,7 @@ class ConnectionManager(
     if (!running || !canLan || lanUp) return
     book.resetFailures() // a (re)joined network: an address that failed on the last one may work here
     tryBest()
-    updateDiscovery()
+    updateSearch()
     // No new grace timer needed: at startup start() already armed one; on a later Wi-Fi reconnect
     // the relay is already serving, and a LAN "joined" will stop it.
   }
@@ -346,7 +321,8 @@ class ConnectionManager(
     if (wifiNets.isNotEmpty()) return // another Wi-Fi still up
     targets.onWifi = false
     if (!running) return
-    updateDiscovery() // releases the multicast lock, or goes on without it when our hotspot is up
+    // Releases the multicast lock. Wi-Fi's interface may outlive this callback for a moment and look like a hotspot, so the first look waits.
+    updateSearch(lookAfterS = REACH_RECHECK_S)
     val host = lastLanHost
     if (host != null && targets.mayDial(host)) {
       // The Mac is on the phone's own hotspot (or Wi-Fi's interface is not quite gone yet, hence the second look).
@@ -373,10 +349,26 @@ class ConnectionManager(
     }
     ensureRelay()
     tryBest()
-    updateDiscovery() // the link was on the network that went; the other one (Wi-Fi or our hotspot) may still have the Mac
+    updateSearch() // the link was on the network that went; the other one (Wi-Fi or our hotspot) may still have the Mac
   }
 
-  /** Starts or stops mDNS to match where we are: the one place that decides it, called after every change of a network or of the link. */
+  /**
+   * Starts or stops everything that looks for the Mac, to match where we are: call it after every change of a network or of the link. Without a link and
+   * without Wi-Fi that includes the look for our own hotspot, the first one after [lookAfterS].
+   */
+  private fun updateSearch(lookAfterS: Long = 0) {
+    if (canLan && !lanUp && !targets.onWifi) {
+      if (lookFuture == null) try {
+        lookFuture = exec.scheduleWithFixedDelay({ lookForOwnNetwork() }, lookAfterS, LOOK_INTERVAL_S, TimeUnit.SECONDS)
+      } catch (e: RejectedExecutionException) {
+        // shutting down
+      }
+    } else {
+      stopLooking()
+    }
+    updateDiscovery()
+  }
+
   private fun updateDiscovery() {
     if (!targets.wantsDiscovery(linked = lanUp)) return stopDiscovery()
     val multicast = targets.onWifi
@@ -462,7 +454,7 @@ class ConnectionManager(
     lanUp = false
     lanHostInUse = null
     onLanLost()
-    updateDiscovery()
+    updateSearch()
     ensureRelay()
     tryLan(host, port)
   }
@@ -499,7 +491,7 @@ class ConnectionManager(
       lanHostInUse = lastLanHost
       lastLanHost?.let { book.markJoined(it, lastLanPort); onLanRemember(it, lastLanPort) }
       cancelFallback()
-      updateDiscovery() // found & connected -> stops scanning and releases the multicast lock
+      updateSearch() // found & connected -> stops scanning and releases the multicast lock
       stopRelay() // LAN wins -> ensure a single active link
       flushPending() // frames queued while nothing was joined go out over the fresh LAN link
       onStatus("lan", "joined", true, null, 0)
@@ -522,7 +514,7 @@ class ConnectionManager(
       log("lan link lost ($status) -> relay fallback")
       onLanLost()
       // Re-scan to re-find the Mac (e.g. its DHCP lease changed) while we're still on a network it can be on.
-      updateDiscovery()
+      updateSearch()
       ensureRelay()
     }
     if (!relayActive()) onStatus("lan", status, false, error, attempt)

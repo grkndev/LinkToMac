@@ -27,7 +27,7 @@ internal class LanTargets(private val book: LanHostBook, private val reachable: 
   /** The phone is a Wi-Fi client of at least one network. */
   var onWifi = false
 
-  /** The phone's own Mobile Hotspot is on (Android tells an app since version 15, stage 2b.4; before that this stays false). */
+  /** The phone runs a network of its own, its Mobile Hotspot ([LocalReach.ownNetwork], stage 2b.4). Only kept up to date while there is no Wi-Fi. */
   var onHotspot = false
 
   /** Whether mDNS should look for the Mac: on a network it can be on, and only until there is a link ([linked]). */

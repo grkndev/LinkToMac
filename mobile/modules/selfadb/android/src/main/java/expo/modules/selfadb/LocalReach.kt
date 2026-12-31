@@ -24,15 +24,23 @@ internal object LocalReach {
     val pointToPoint: Boolean,
     /** It belongs to a cellular or a VPN network. */
     val carrierOrVpn: Boolean,
+    /** It belongs to a network the phone has joined for internet access (a Wi-Fi), as opposed to one the phone runs itself. */
+    val joined: Boolean,
     val addresses: List<Address>,
   ) {
     override fun toString() = "Interface(up=$up, carrierOrVpn=$carrierOrVpn, ${addresses.size} address(es))"
   }
 
+  /** True when the phone runs a network of its own: its hotspot is on. */
+  fun ownNetwork(interfaces: List<Interface>): Boolean =
+    interfaces.any { nif -> isLocal(nif) && !nif.joined && nif.addresses.any { it.prefix in MIN_PREFIX..MAX_PREFIX && privateIpv4(it.ip) != null } }
+
+  private fun isLocal(nif: Interface): Boolean = nif.up && !nif.loopback && !nif.pointToPoint && !nif.carrierOrVpn
+
   /** True when [host] is another device's private IPv4 inside the network of one of [interfaces]. */
   fun reachable(host: String, interfaces: List<Interface>): Boolean {
     val target = privateIpv4(host) ?: return false
-    val local = interfaces.filter { it.up && !it.loopback && !it.pointToPoint && !it.carrierOrVpn }.flatMap { it.addresses }
+    val local = interfaces.filter(::isLocal).flatMap { it.addresses }
     // The phone's own address on any of them is the phone, whatever network it is seen through.
     if (local.any { privateIpv4(it.ip) == target }) return false
     return local.any { contains(it, target) }

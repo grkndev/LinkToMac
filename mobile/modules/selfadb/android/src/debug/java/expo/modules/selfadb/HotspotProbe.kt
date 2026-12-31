@@ -2,10 +2,7 @@ package expo.modules.selfadb
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -17,7 +14,6 @@ import java.net.NetworkInterface
  * an interface name.
  */
 object HotspotProbe {
-  private var callback: ConnectivityManager.NetworkCallback? = null
 
   /** One line per interface that is up: whose it is and how big its IPv4 network is. */
   fun interfaces(context: Context) {
@@ -79,18 +75,4 @@ object HotspotProbe {
     repeat(n) { LocalInterfaces.read(context) }
     ClipBus.log("hotspot-probe: one look takes ${(System.nanoTime() - wall) / n / 1000} us, ${(SystemClock.currentThreadTimeMillis() - cpu) * 1000 / n} us of CPU")
   }.start()
-
-  /** Listens for the phone's own hotspot the documented way (Android 15 and later), the news stage 2b.4 is built on. */
-  fun listen(context: Context) {
-    if (callback != null || Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return
-    val cb = object : ConnectivityManager.NetworkCallback() {
-      override fun onAvailable(network: Network) { ClipBus.log("hotspot-probe: a local network appeared") }
-      override fun onLost(network: Network) { ClipBus.log("hotspot-probe: a local network went") }
-    }
-    val request = NetworkRequest.Builder().clearCapabilities().addCapability(NetworkCapabilities.NET_CAPABILITY_LOCAL_NETWORK)
-      .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
-    context.applicationContext.getSystemService(ConnectivityManager::class.java).registerNetworkCallback(request, cb)
-    callback = cb
-    ClipBus.log("hotspot-probe: listening for local networks")
-  }
 }
