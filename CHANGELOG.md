@@ -10,6 +10,7 @@ Full notes: [`release-notes/v0.14.0-beta.2.md`](release-notes/v0.14.0-beta.2.md)
 ### Android — Fixes
 - Without Wi-Fi the phone never dials the Mac's private address over mobile data. It used to go on trying after Wi-Fi was gone.
 - An address on a network the phone is on right now is tried before the one that joined last.
+- A command that waited for a link was written to the phone's own log with its content, which for a QUIC action includes the session id (random, used once; a shared diagnostics report masks it). The log now says only that a command waited, and the log-privacy guard follows helper functions so that it cannot come back.
 
 ## v0.14.0-beta.1 (2026-12-31)
 

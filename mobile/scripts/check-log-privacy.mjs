@@ -15,6 +15,9 @@
  * inside a call counts — literal text ("no text on the clipboard") never triggers it; Kotlin/TS
  * interpolations (`$x`, `${…}`, including nested strings) do, and so do `+` concatenations.
  *
+ * A Kotlin helper of the same file that a log call uses (`log("queued ${kind(p)}")`) is followed one step: what ITS string templates
+ * put together is checked too. A `cmd`'s action once reached the log that way, with a QUIC session id in it.
+ *
  * Escape hatch: put `log-privacy: ok` in a comment on the call's first or last line, with a reason.
  *
  *   node scripts/check-log-privacy.mjs        # exit 1 and a list when something leaks
@@ -153,6 +156,40 @@ function leaks(frags, lang) {
   return [...found];
 }
 
+/** What a helper's templates may not carry on top of the lists above: a `cmd`'s action is a whole q.* object, session id included. */
+const HELPER_FORBIDDEN_RE = wordsRe([...FORBIDDEN, ...QUIC_FORBIDDEN, 'action']);
+
+/** The body of `fun name(…)` in this file: the braces after the signature, or the rest of the line of a `= …` one. '' when there is none. */
+function helperBody(src, name) {
+  const m = new RegExp(`\\bfun\\s+(?:[\\w.?]+\\.)?${name}\\(`).exec(src);
+  if (!m) return '';
+  const from = readCall(src, m.index + m[0].length, 'kt').end;
+  const eol = src.indexOf('\n', from) === -1 ? src.length : src.indexOf('\n', from);
+  const open = src.indexOf('{', from);
+  if (open === -1 || open > eol) return src.slice(from, eol);
+  return src.slice(from, readBraced(src, open + 1, 'kt').end);
+}
+
+/** The names of user data that the same-file helpers called in `frags` build into a string. */
+function helperLeaks(src, frags) {
+  const found = new Set();
+  for (const call of frags.flatMap((f) => [...f.matchAll(/(?<![\w.])([a-z]\w*)\(/g)])) {
+    const body = helperBody(src, call[1]);
+    for (let j = 0; j < body.length; j++) {
+      if (body.startsWith('//', j)) { const eol = body.indexOf('\n', j); j = eol === -1 ? body.length : eol; continue; }
+      if (body[j] !== '"') continue;
+      const str = readString(body, j, '"', 'kt');
+      for (const f of str.frags) {
+        for (const m of f.matchAll(HELPER_FORBIDDEN_RE)) {
+          if (!SAFE_USE.test(f.slice(m.index + m[0].length))) found.add(`${m[0]} (in ${call[1]})`);
+        }
+      }
+      j = str.end - 1;
+    }
+  }
+  return [...found];
+}
+
 const lineOf = (src, idx) => src.slice(0, idx).split('\n').length;
 
 function inComment(src, idx) {
@@ -178,7 +215,7 @@ export function findViolations(src, lang) {
   for (const m of src.matchAll(CALLS[lang])) {
     if (inComment(src, m.index)) continue;
     const { end, frags } = readCall(src, m.index + m[0].length, lang);
-    const names = leaks(frags, lang);
+    const names = [...leaks(frags, lang), ...(lang === 'kt' ? helperLeaks(src, frags) : [])];
     if (names.length === 0) continue;
     const firstLineStart = src.lastIndexOf('\n', m.index - 1) + 1;
     const lastLineEnd = src.indexOf('\n', end) === -1 ? src.length : src.indexOf('\n', end);

@@ -243,7 +243,7 @@ class ConnectionManager(
   private fun kind(p: Pending): String = when (p) {
     is Pending.Clip -> "clip"
     is Pending.File -> "image"
-    is Pending.Cmd -> "cmd:${p.action}"
+    is Pending.Cmd -> "cmd" // never the action itself: a q.* one carries the QUIC session id
   }
 
   // ---- Wi-Fi gating ---------------------------------------------------------
