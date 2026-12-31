@@ -981,12 +981,19 @@ incelenmeden ve değişen `ConnectionManager` için Wi-Fi regresyonu yeniden ko�
 *(Ara sonuç 3, 2026-12-31: iki uçtan kayıtlı koşu, mobil veri üç kez kapatılarak: adres unutulmuş + internet yok **75/75** (ortanca 0,16 sn, en yavaş 1,33 sn, sınır 15), hepsi mDNS ile. Mac hotspot'tayken yapılan
 bütün internetsiz aramalar: 124/126. İlk koşudaki iki kaçırma yeniden üretilemedi, nedeni bilinmiyor; o koşuda telefon 37 sn sonra kendiliğinden bağlandı. Kalan: normal Wi-Fi regresyonu.)*
 
-### [ ] 2b.5 Dokümantasyon
+*(Sıra değişikliği, kullanıcı onaylı 2026-12-31: normal Wi-Fi regresyonu (`rejoin`, `nomdns`, `cross2phone`, `crossback2phone`) ofis ağına bırakıldı, çünkü şu an uygun bir Wi-Fi yok. 2b.5 ve 2b.6'nın hotspot testleri
+bundan önce yapılabilir. **2b.4 bu regresyon geçmeden kapanmaz ve beta.2 çıkmaz.** Regresyon kod düzeltmesi gerektirirse 2b.6'nın etkilenen testleri tekrarlanır.)*
+
+### [x] 2b.5 Dokümantasyon
 
 **Yapılacaklar.** `TECHNICAL.md` (§5.1 bağlantı seçimi, §5.6), `mobile/CLAUDE.md`, kök `CLAUDE.md`; `release-notes/v0.14.0-beta.2.md` (hotspot sınırı kalkar) ve `CHANGELOG.md`;
 `RoadMap.md`'ye "ortak ağ yokken aktarım" maddesi. `README.md` yayınlanan sürümü anlattığı için kararlı sürüme kadar değişmez.
 
 **Bitti ölçütü.** Dokümanlar koddaki davranışla aynı.
+
+*(Bitti, 2026-12-31. `TECHNICAL.md` §2, §5.1 (yeni "The phone's own Mobile Hotspot" maddesi), §5.6, §10, §11, §13 ve dosya haritası; kök ve `mobile/` `CLAUDE.md`; `CHANGELOG.md`; `release-notes/v0.14.0-beta.2.md`;
+`RoadMap.md` ("ortak ağ yokken aktarım" maddesi zaten vardı, hotspot maddesi güncellendi). Yazılanlar kodla karşılaştırıldı. Mac kodu beta.1'den beri değişmedi. **2b.6'dan sonra tekrar bakılacak:** sürüm
+notundaki ölçüler (bugün 100–300 MB'lık dosyalara dayanıyor), pano / bildirim / SMS'in hotspot'ta doğrudan gittiği cümlesi ve bilinen sınırlar. **Yayın öncesi karar:** beta.2'de yeni bir DMG de çıkacak mı.)*
 
 ### [ ] 2b.6 Faz 2b genel testi
 

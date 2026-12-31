@@ -39,7 +39,7 @@ fourth is a stock-Android system service the Android app talks to through a tric
 | **Battery telemetry** | WebSocket `stat` frames | Yes — *or* LAN-direct (§5.1) | Both ways (Mac↔Phone) |
 | **Notification mirroring** | WebSocket `note` frames | Yes — *or* LAN-direct (§5.1) | Phone → Mac |
 | **Message (SMS) mirroring + replies** | WebSocket `sms` frames | Yes — *or* LAN-direct (§5.1) | Phone → Mac (mirror); Mac → phone (reply request), phone → Mac (ack) |
-| **QUIC data plane** *(files ride on it; screen, audio and camera are planned)* | QUIC (UDP) between the phone and the Mac, set up through `cmd` control actions (§5.6) | No — LAN only | Both ways |
+| **QUIC data plane** *(files ride on it; screen, audio and camera are planned)* | QUIC (UDP) between the phone and the Mac, set up through `cmd` control actions (§5.6) | No — LAN only (the phone's own hotspot counts, §5.1) | Both ways |
 | **App updates** | Sparkle appcast (Mac) / GitHub "latest release" API (Android: the app downloads the APK itself, §3.9) | No — GitHub | GitHub → app |
 | **Media (now playing + controls)** | WebSocket `stat` frames (`media`, `mediaArt` / `mediaCmd`, §5.5) | Yes — *or* LAN-direct (§5.1) | Phone → Mac (state); Mac → phone (controls) |
 | **Proximity auto-lock** | BLE advertisement | **No** (fully local) | Phone advertises → Mac decides |
@@ -786,7 +786,7 @@ get a `bad-message` error and are dropped.
 
 ### 5.1 LAN-direct transport (relay-less)
 
-On the same network the phone can skip the relay entirely and talk **straight to the Mac**. The
+On the same network (a Wi-Fi both are on, or the phone's own Mobile Hotspot with the Mac on it) the phone can skip the relay entirely and talk **straight to the Mac**. The
 roles invert: the **Mac becomes the WebSocket server** (`LanServer.swift`, `Network.framework`
 `NWListener` + `NWProtocolWebSocket` — all system frameworks, no third-party deps) and the phone
 is the client (`LanClient.kt`, OkHttp). Transport is plain `ws://` (no TLS on the LAN), but
@@ -797,19 +797,18 @@ is the client (`LanClient.kt`, OkHttp). Transport is plain `ws://` (no TLS on th
   **53124**) with TXT `rid = base64url(SHA256(room))[:16]` + `name`. The phone recomputes the same
   `rid` from its stored room and connects only to a matching service (`LanDiscovery.kt`,
   `NsdManager`) — so it finds *its* Mac on a multi-Mac LAN and re-finds it after a DHCP change. A
-  manual Mac IP (Settings → Relay server) is the escape hatch when mDNS is blocked. **Discovery is
-  Wi-Fi-gated** (`ConnectivityManager` callback in `ConnectionManager.kt`): it runs only while a
-  Wi-Fi network is present and not already LAN-joined, and stops on join. Off Wi-Fi (e.g. cellular)
-  the Mac can't be on the LAN, so the phone drops discovery — releasing its battery-draining Wi-Fi
-  multicast lock — and leans on the relay.
+  manual Mac IP (Settings → Relay server) is the escape hatch when mDNS is blocked. **Discovery runs only where the Mac
+  can be** (`ConnectionManager.updateSearch`): while a Wi-Fi network is present (`ConnectivityManager` callback) or the phone's own
+  hotspot is on, and there is no LAN link yet; it stops on join. Elsewhere (cellular only) the phone drops discovery — releasing its
+  battery-draining Wi-Fi multicast lock — and leans on the relay.
 - **Finding the Mac without mDNS.** mDNS alone proved fragile: on a campus Wi-Fi the phone's NSD sent six queries and found nothing while
   the Mac advertised normally (`dns-sd` saw it), so the LAN stayed down for good. `ConnectionManager` therefore keeps a `LanHostBook`
   (`LanHostBook.kt`, plain Kotlin) ordered **mDNS result > the Mac's own hint > the manual seed > the last address that joined**, with the
   address that is *currently* joined first; one that fails twice yields to the next, and a new network clears the failures. (1) The
-  **last joined address** is persisted (`SharedPreferences`) and tried the moment Wi-Fi is up, before mDNS answers. (2) The Mac writes
+  **last joined address** is persisted (`SharedPreferences`) and tried the moment Wi-Fi or the hotspot is up, before mDNS answers. (2) The Mac writes
   its private IPv4 addresses into its `stat` as **`"lan":["192.168.1.10:53124", …]`** (`LanAddressHint.swift`: only `en<n>`
-  interfaces that are up and running, RFC 1918 only, at most three, only when LAN-direct is on); the phone, on Wi-Fi without a LAN link,
-  tries them — over the relay this brings the LAN up whatever the network does to multicast. The hint is **untrusted input**: strict
+  interfaces that are up and running, RFC 1918 only, at most three, only when LAN-direct is on); the phone, without a LAN link,
+  tries those it may dial (next point) — over the relay this brings the LAN up whatever the network does to multicast. The hint is **untrusted input**: strict
   canonical parsing (`StatLan`, pinned by `protocol-vectors/stat-lan.json`, run by both sides), a bad item is skipped, a bad field is
   "no information", and the HMAC handshake below authenticates whoever answers. Addresses are never logged (`host`/`addr` are
   forbidden log names); the book and its entries print no address either.
@@ -817,6 +816,23 @@ is the client (`LanClient.kt`, OkHttp). Transport is plain `ws://` (no TLS on th
   link-local one with a zone (`%wlan0`) never enters the book, and of several resolved addresses IPv4 is picked first. One failed attempt
   counts once: the client reports "connecting" again when the retry starts, and only the status that carries an error is a failure. The
   first attempt after Wi-Fi returns often leaves over mobile data and fails, so counting it twice dropped the right address at once.
+- **The phone's own Mobile Hotspot (phase 2b).** There the phone is no Wi-Fi client, so the Wi-Fi callback never comes, and Android tells an
+  app about its own hotspot only when the app targets API 37 (`ENABLE_MATCH_NON_THREAD_LOCAL_NETWORKS`; we target 36, and 37 also brings a
+  runtime permission for the local network). So the phone **looks at its own interfaces every 10 s, only while it has neither a LAN link nor
+  Wi-Fi** (`lookForOwnNetwork`; about 1.5 ms of CPU, no radio, and it stops with the CPU when the phone sleeps). `LocalReach` (pure) decides
+  on the interface list: a network of the phone's own is an interface that is up, is no loopback, point-to-point, cellular or VPN one,
+  belongs to no network the phone has joined for internet access, and has a private IPv4 with a /16 to /30 prefix. USB tethering looks the
+  same and is not kept out, but it is not tested.
+  **Which address may be dialled** (`LanTargets`): on Wi-Fi every address in the book, as always (a campus network may route between
+  ranges); without Wi-Fi **only an address inside a network of the phone's own**. Carriers hand out private addresses too, so anything else
+  would look for the Mac inside the operator's network. An address on a network the phone is on right now goes first, however well another
+  one worked before; a client whose network is gone is stopped instead of dialling on over mobile data. After Wi-Fi goes, its interface can
+  outlive the callback for a moment and look like a hotspot, so the first look comes 2 s later.
+  On the hotspot mDNS runs **without** the multicast lock (it is not needed there). No internet and no relay are needed. Everything above the
+  link is unchanged: QUIC, clipboard, notifications and commands go the way they go on a Wi-Fi. Measured (Galaxy S24 Ultra, Android 17): an
+  unknown Mac found in 0.2–2.2 s with internet and in 0.16 s (median of 75, slowest 1.33 s) without; linked 3.2 s after the Mac had rejoined
+  a hotspot that was switched off and on; 100–300 MB over QUIC both ways with 0–12 KB of the app's own mobile data. One early run without
+  internet did not find the Mac for 37 s; the cause is unknown and it did not happen again.
 - **Auth handshake** (LAN has no relay token/room gate): on connect the Mac sends
   `{ t:"hello", nonce }`; the phone replies `{ t:"auth", proof }` where
   `proof = base64(HMAC-SHA256(key, nonce))`; the Mac verifies in constant time and replies
@@ -1085,8 +1101,9 @@ existing `stat` plaintext, so the relay is untouched. Pinned by `protocol-vector
 
 ### 5.6 QUIC data plane: control, session and files
 
-> **Status.** The control and session layer (Phase 1) and **file transfer in both directions** (Phase 2, stages 2.1–2.9) are built; they are on
-> `feat/quic-foundation` and in no release yet. A file takes QUIC when the phone is on the LAN-direct link and announced `q1`, and the WebSocket path
+> **Status.** The control and session layer (Phase 1) and **file transfer in both directions** (Phase 2) are built and
+> first shipped in the pre-release v0.14.0-beta.1. A file takes QUIC when the phone is on the LAN-direct link (§5.1; since phase 2b also on its own
+> Mobile Hotspot) and announced `q1`, and the WebSocket path
 > (§5.4) otherwise. Screen, audio and camera streams arrive in later phases (plan `docs/plans/2026-11-14-quic-data-plane.md`), and this section is
 > rewritten in full when they do (stage 6.11). What is described here is what the code does today; the per-component detail lives in
 > `mac/CLAUDE.md` (`Quic/`) and `mobile/CLAUDE.md` (`quic/`, `native-src/quic-core`).
@@ -1391,7 +1408,8 @@ also rotates the BLE UUID, so proximity stops matching the old device automatica
   the transport is plain `ws://`, but `clip`/`cmd`/`stat`/`note`/`sms`/`file` remain ChaCha20-Poly1305-encrypted
   and the socket is gated by an HMAC challenge-response over the pairing key — so a stranger on the LAN
   can neither read traffic nor occupy the peer slot. The unencrypted `room`/`rid` it could
-  observe are non-secret routing ids.
+  observe are non-secret routing ids. The same holds on the phone's own hotspot, and without Wi-Fi the phone dials the Mac's private
+  address only inside a network of its own, never into the mobile operator's (§5.1).
 - 🟢 **No secrets baked into the build.** The relay address, password, and TLS setting are
   configured at runtime (Mac **Settings ▸ Relay Server** → `UserDefaults`/Keychain; phone **Settings →
   Relay server** / pairing QR → SecureStore). Only `server/.env` holds the server's
@@ -1424,6 +1442,7 @@ also rotates the BLE UUID, so proximity stops matching the old device automatica
 | Service killed by OS | `START_STICKY` restarts it; it re-reads `SharedPreferences` and reconnects with no JS |
 | Daemon killed by lmkd/One UI (no reboot) | The shell-UID supervisor loop respawns it in ~3 s with the same port + secret — no ADB, no Wi-Fi, no JS (§3.3, issue #31) |
 | Relay WS drops | Both clients reconnect with exponential backoff (cap 30 s) |
+| The phone's hotspot goes off with the Mac on it | The phone stops dialling the Mac's address and goes to the relay at once; within 10 s of the hotspot being on again it looks for the Mac there (§5.1) |
 | Phone reboot | Wireless Debugging usually off → app self-enables it (if it holds `WRITE_SECURE_SETTINGS`), mDNS-reconnects, relaunches the daemon, turns WD back off |
 | adbd forgot the key (Samsung) | `connect` throws `AdbPairingRequiredException` → routed to `need-pair` for a fresh code |
 | Mac sleep/wake | `URLSession` task fails (or the 50 s no-inbound-frame timeout fires on a half-open socket) → generation-guarded reconnect |
@@ -1496,14 +1515,14 @@ v1 links **one phone and one Mac**. Implemented:
   images** (`file`; §5.4 — auto-fitted under the 1 MiB frame cap, applied on the phone as a FileProvider
   content URI, read on the phone by the shell daemon via a system Context).
 - **Files and folders, both ways** (`file`; §5.4) — chunked, windowed, acked, with honest receipts,
-  **resume**, a 1 GiB per-file cap on the WebSocket path (none over QUIC on the same Wi-Fi, §5.6), folders that keep their structure, and cancel. Phone → Mac comes from
+  **resume**, a 1 GiB per-file cap on the WebSocket path (none over QUIC on the direct link, §5.6), folders that keep their structure, and cancel. Phone → Mac comes from
   the system share sheet ("Send to Clipboard" for images, "Send as a File" for anything, several at once),
   from the phone's **Files screen** (send files, send a folder, a persisted history, retry), and lands in
   the folder chosen under the Mac's Settings ▸ Files. Mac → phone comes from dropping files and/or folders
   on the dashboard window or the menu-bar icon (one bar, one summary), and lands in the phone's
   `Downloads/Link to Mac`.
 - **Remote lock**, **proximity auto-lock** (with the live BLE distance on both dashboards).
-- **Relay-less LAN-direct** mode (§5.1) — auto-preferred over the relay on the same Wi-Fi.
+- **Relay-less LAN-direct** mode (§5.1) — auto-preferred over the relay on the same Wi-Fi and on the phone's own Mobile Hotspot.
 - **Bidirectional telemetry** (`stat`: each side's battery, the phone's name, the Mac's BLE reading).
 - **One-way notification mirroring** (`note`, phone → Mac; §5.2) as a native banner and the dashboard's
   Notifications tab.
@@ -1586,6 +1605,8 @@ mobile/modules/selfadb/android/src/main/java/expo/modules/selfadb/
   ClipBridge.kt             localhost NDJSON client to the daemon
   ConnectionManager.kt      LAN-preferred / relay-fallback link arbiter (+ outbound queue)
   RelayClient.kt / LanClient.kt / LanDiscovery.kt   OkHttp WS to the relay / to the Mac; mDNS discovery
+  LanHostBook.kt / LanTargets.kt   the Mac's known addresses in order / which of them may be dialled right now
+  LocalReach.kt / LocalInterfaces.kt   is an address on a network of the phone's own, is its hotspot on (pure / reads the interfaces)
   ClipCodec.kt              E2E encryption (ChaCha20-Poly1305 / javax.crypto; String + ByteArray variants)
   FileFrame.kt              the file-frame codec (mirrors RelayProtocol.swift)
   SendItem.kt               what the pipeline sends + TransferId (deterministic id) + skipFully + ShareRef
