@@ -6,6 +6,9 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
@@ -54,6 +57,28 @@ object HotspotProbe {
     val found = LocalInterfaces.read(context)
     ClipBus.log("hotspot-probe: ${found.size} interface(s), ${found.count { it.carrierOrVpn }} carrier or vpn, the Mac is reachable=${LocalReach.reachable(mac, found)}")
   }
+
+  /** Looks for the Mac by mDNS without the multicast lock, and says how long it took. */
+  fun find(context: Context) {
+    val room = context.getSharedPreferences("linktomac_relay", Context.MODE_PRIVATE).all.entries.firstOrNull { it.key == "room" }?.value as? String
+    if (room == null) { ClipBus.log("hotspot-probe: no pairing"); return }
+    val began = SystemClock.elapsedRealtime()
+    var seen = false
+    val d = LanDiscovery(context.applicationContext, room, multicast = false, log = { ClipBus.log(it) }, onFound = { host, _ ->
+      if (!seen) ClipBus.log("hotspot-probe: found without the lock after ${SystemClock.elapsedRealtime() - began} ms, reachable=${LocalReach.reachable(host, LocalInterfaces.read(context))}") // log-privacy: ok, a yes or no
+      seen = true
+    })
+    d.start()
+    Handler(Looper.getMainLooper()).postDelayed({ d.stop(); if (!seen) ClipBus.log("hotspot-probe: not found without the lock in 20 s") }, 20_000)
+  }
+
+  /** What one look at the phone's own networks costs. */
+  fun cost(context: Context) = Thread {
+    val n = 200
+    val wall = System.nanoTime(); val cpu = SystemClock.currentThreadTimeMillis()
+    repeat(n) { LocalInterfaces.read(context) }
+    ClipBus.log("hotspot-probe: one look takes ${(System.nanoTime() - wall) / n / 1000} us, ${(SystemClock.currentThreadTimeMillis() - cpu) * 1000 / n} us of CPU")
+  }.start()
 
   /** Listens for the phone's own hotspot the documented way (Android 15 and later), the news stage 2b.4 is built on. */
   fun listen(context: Context) {

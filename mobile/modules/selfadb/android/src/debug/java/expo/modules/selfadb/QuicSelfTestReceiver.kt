@@ -27,6 +27,8 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
       when (intent.getStringExtra("what")) {
         "interfaces" -> HotspotProbe.interfaces(context)
         "listen" -> HotspotProbe.listen(context)
+        "find" -> HotspotProbe.find(context)
+        "cost" -> HotspotProbe.cost(context)
         "reach" -> HotspotProbe.reach(context, intent.getStringExtra("mac") ?: "")
       }
       return

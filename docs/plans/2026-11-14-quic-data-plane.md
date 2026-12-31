@@ -967,6 +967,11 @@ Mac tarafı, tel biçimi ve relay değişmez. Sürekli yoklama ve ağ taraması 
 
 **Bitti ölçütü.** İnternetsiz bağlanma çalışıyor ya da sınırı ölçülmüş, belgelenmiş ve kullanıcıya sunulmuş.
 
+*(Ara sonuç, 2026-12-31: **kapı geçmedi, karar 1 geçersiz.** Hotspot'un ağı `WIFI` ve `LOCAL_NETWORK` taşıyor, isteğimiz sistemde doğru kayıtlı, ama haber gelmiyor. Neden: Android, Thread dışındaki yerel ağları
+yalnız **API 37'yi hedefleyen** uygulamalara eşleştiriyor (telefonda `ENABLE_MATCH_NON_THREAD_LOCAL_NETWORKS; enableSinceTargetSdk=37`); biz 36'yı hedefliyoruz. API 37'yi hedeflemek yerel ağ için
+çalışma zamanı izni de getirir. **Geçen ölçümler:** kilitsiz mDNS Mac'i 65 ms'de buldu; arayüzlere bir bakış 1,4–1,6 ms işlemci zamanı (radyo yok). **Yazılan kodun kalanı** (`updateDiscovery`, adres sırası, `mayDial`)
+birim testlerinden (423) ve Wi-Fi regresyonundan (`rejoin` 3/3, `nomdns`, `cross2phone`, `crossback2phone`) geçti. Haberin yerine ne konacağı kullanıcı kararını bekliyor.)*
+
 ### [ ] 2b.5 Dokümantasyon
 
 **Yapılacaklar.** `TECHNICAL.md` (§5.1 bağlantı seçimi, §5.6), `mobile/CLAUDE.md`, kök `CLAUDE.md`; `release-notes/v0.14.0-beta.2.md` (hotspot sınırı kalkar) ve `CHANGELOG.md`;
