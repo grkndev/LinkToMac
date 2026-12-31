@@ -850,7 +850,7 @@ Cihaz: 3 GB transferin ortasında uygulamayı öldür (Android: `kill -9`, ve `a
 
 ---
 
-## [ ] Faz 2b — Hotspot'ta doğrudan bağlantı
+## [x] Faz 2b — Hotspot'ta doğrudan bağlantı
 
 **Durum: plan ve aşağıdaki dört karar kullanıcı onaylı (2026-12-30).**
 
@@ -999,7 +999,7 @@ bundan önce yapılabilir. **2b.4 bu regresyon geçmeden kapanmaz ve beta.2 çı
 `RoadMap.md` ("ortak ağ yokken aktarım" maddesi zaten vardı, hotspot maddesi güncellendi). Yazılanlar kodla karşılaştırıldı. Mac kodu beta.1'den beri değişmedi. **2b.6'dan sonra tekrar bakılacak:** sürüm
 notundaki ölçüler (bugün 100–300 MB'lık dosyalara dayanıyor), pano / bildirim / SMS'in hotspot'ta doğrudan gittiği cümlesi ve bilinen sınırlar. **Yayın öncesi karar:** beta.2'de yeni bir DMG de çıkacak mı.)*
 
-### [ ] 2b.6 Faz 2b genel testi
+### [x] 2b.6 Faz 2b genel testi
 
 Hotspot'u test betiği açıp kapatamayabilir; o adımları kullanıcı yapar. **Beklenen sonuç:**
 1. **3 GB** iki yönde hotspot üzerinden QUIC ile gider, SHA-256 eşit; mobil veri sayacı 3 GB'ta en çok **10 MB** artar (Mac'in kendi internet kullanımı kapalıyken).
@@ -1015,6 +1015,13 @@ bekledi, relay ayaktayken hiçbir şey gelmedi, Wi-Fi dönünce kendiliğinden 1
 0,2 MB mobil veri. **Birim paketleri geçti:** Mac 478, JVM 426 (2 atlanan = elle kanıt), Rust 142 + `clippy`, bun 143, `lint`, `tsc`, relay `typecheck`, log gizliliği 135 dosya. **7. madde geçti:** Mac kodu beta.1'den beri aynı,
 yani yukarıdaki koşular beta.1 Mac'iyle uyumu da gösterir; 0.13.0 Mac (imzalı DMG'den) ile doğrudan bağlantı, iki yönde metin, 20 MB dosya (WebSocket, SHA-256 eşit) ve telefonun "bu Mac QUIC bilmiyor" kararı doğru.
 **Kalan: hotspot isteyen 1–5. maddeler.** Betiği hazır ve özellik kısmı Wi-Fi'da prova edildi; hotspot'u telefonun ayar ekranından kendisi açıp kapatır, kullanıcı yalnız Mac'i hotspot'a bağlar. Kilit için debug alıcısına `LOCK_MAC` eklendi.)*
+
+*(Sonuç, 2026-12-31: **geçti, Faz 2b kapandı.** Hotspot 5 GHz, Galaxy S24 Ultra, Mac Debug. **1.** 3 GB telefon → Mac 72 sn, Mac → telefon 74 sn (≈ 41 MB/s), SHA-256 eşit, uygulamanın mobil verisi 12 KB ve 0 KB. **2.** 1,5 GB: hotspot
+≈ 200 MB'ta kapandı, dosya bekledi, Mac'in interneti varken relay hiç denenmedi, hotspot dönünce kendiliğinden 201 MiB'tan sürdü. 300 MB: hotspot 9 MB'ta kapandı, 31 sn sonra relay'den sürüp tamamlandı; SHA-256'lar eşit. Relay yolu
+base64 taşıdığı için kalan 291 MB **406 MB** mobil veri harcadı. **3.** Wi-Fi → hotspot (2 sn) → hotspot (4 ve 1 sn) → Wi-Fi (2 sn): her seferinde doğrudan. **4.** Mobil veri ve internet yokken iki yönde metin ve resim, bildirim, pil, medya
+oturumu, SMS yansıması; kilit ayrı koşuda, bağlantı doğrudanken. Mac'teki medya kartına gözle bakılmadı, SMS yanıtı (gerçek mesaj gönderir) denenmedi. **5.** Adres unutulmuş + internet yok: 1 sn'de bağlandı.
+**İlk koşu yarıda kesildi, neden test betiğiydi:** `quic-device-test.sh` çıkışta telefonun Wi-Fi'ını açıyor; telefon hem Wi-Fi'da hem hotspot'ta kalınca hotspot'u 5 GHz'ten 2,4 GHz'e taşıdı. Bu hâlde QUIC 3–7 MB/s, düz TCP 4–5 MB/s:
+yavaşlık banttan. **Açık not:** geçiş anında aktarım bir kez 6–8 dk neredeyse durdu, sonra kendiliğinden sürdü; aynı an bir kez daha üretildi, durma olmadı. Mac uyumamıştı (güç kaydı); nedeni bilinmiyor.)*
 
 ---
 

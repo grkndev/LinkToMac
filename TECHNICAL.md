@@ -831,8 +831,10 @@ is the client (`LanClient.kt`, OkHttp). Transport is plain `ws://` (no TLS on th
   On the hotspot mDNS runs **without** the multicast lock (it is not needed there). No internet and no relay are needed. Everything above the
   link is unchanged: QUIC, clipboard, notifications and commands go the way they go on a Wi-Fi. Measured (Galaxy S24 Ultra, Android 17): an
   unknown Mac found in 0.2–2.2 s with internet and in 0.16 s (median of 75, slowest 1.33 s) without; linked 3.2 s after the Mac had rejoined
-  a hotspot that was switched off and on; 100–300 MB over QUIC both ways with 0–12 KB of the app's own mobile data. One early run without
-  internet did not find the Mac for 37 s; the cause is unknown and it did not happen again.
+  a hotspot that was switched off and on; 3 GB over QUIC in 72–74 s each way (about 41 MB/s, 5 GHz) with 0–12 KB of the app's own mobile
+  data. One early run without internet did not find the Mac for 37 s; the cause is unknown and it did not happen again.
+  With the phone's Wi-Fi on **as well**, this phone moved its hotspot from 5 to 2.4 GHz: QUIC to the phone then ran at 3–7 MB/s and plain TCP
+  at 4–5, so the band is the limit. One transfer nearly stopped for 6–8 minutes at that switch and went on by itself; a second try did not.
 - **Auth handshake** (LAN has no relay token/room gate): on connect the Mac sends
   `{ t:"hello", nonce }`; the phone replies `{ t:"auth", proof }` where
   `proof = base64(HMAC-SHA256(key, nonce))`; the Mac verifies in constant time and replies
