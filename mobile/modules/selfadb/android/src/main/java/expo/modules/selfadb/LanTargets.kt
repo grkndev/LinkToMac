@@ -27,11 +27,20 @@ internal class LanTargets(private val book: LanHostBook, private val reachable: 
   /** The phone is a Wi-Fi client of at least one network. */
   var onWifi = false
 
+  /** The phone's own Mobile Hotspot is on (Android tells an app since version 15, stage 2b.4; before that this stays false). */
+  var onHotspot = false
+
+  /** Whether mDNS should look for the Mac: on a network it can be on, and only until there is a link ([linked]). */
+  fun wantsDiscovery(linked: Boolean): Boolean = !linked && (onWifi || onHotspot)
+
   fun mayDial(host: String): Boolean = onWifi || reachable(host)
 
-  /** [current]: the address the client is on, joined or still trying; null when there is no client. */
+  /**
+   * [current]: the address the client is on, joined or still trying; null when there is no client. An address on a network the phone is on right now goes
+   * first, however well another one worked before: back home from the hotspot, the hotspot's address is the one that joined last.
+   */
   fun decide(current: Target?): Decision {
-    val best = book.best(::mayDial)?.let { Target(it.host, it.port) }
+    val best = (book.best(reachable) ?: book.best(::mayDial))?.let { Target(it.host, it.port) }
     return when {
       best != null && best != current -> Decision.Dial(best)
       best == null && current != null && !mayDial(current.host) -> Decision.Stop

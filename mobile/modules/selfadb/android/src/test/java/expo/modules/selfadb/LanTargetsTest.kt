@@ -17,7 +17,9 @@ class LanTargetsTest {
     val book = LanHostBook()
     var hotspot = false
     var client: Target? = null
-    val targets = LanTargets(book) { host -> hotspot && host.startsWith("192.168.43.") }
+    val targets = LanTargets(book) { host -> (hotspot && host.startsWith("192.168.43.")) || (homeWifi && host.startsWith("192.168.1.")) }
+    /** The phone's Wi-Fi interface is on the home network (as opposed to Wi-Fi on some other, perhaps routed one). */
+    var homeWifi = false
 
     fun step(): Decision = targets.decide(client).also { d ->
       when (d) {
@@ -99,6 +101,49 @@ class LanTargetsTest {
     p.hints(hot); p.joined()
     assertEquals(Decision.Keep, p.wifi(false))
     assertEquals("the link stays", hot, p.client)
+  }
+
+  @Test fun backHomeTheHomeAddressGoesFirstAlthoughTheHotspotsJoinedLast() {
+    val p = Phone().apply { targets.onWifi = true; homeWifi = true }
+    p.hints(home); p.joined()
+    p.wifi(false); p.homeWifi = false; p.hotspot = true
+    p.hints(home, hot); p.joined()
+    assertEquals(hot, p.client)
+    p.hotspot = false; p.failed()
+    p.homeWifi = true
+    assertEquals("no detour over the stale hotspot address", Decision.Dial(home), p.wifi(true))
+  }
+
+  @Test fun onARoutedNetworkTheOldOrderHolds() {
+    // Wi-Fi of a campus: neither address is on the phone's own range, so what joined before still goes first.
+    val p = Phone().apply { targets.onWifi = true }
+    val other = Target("10.40.7.9", 53124)
+    p.hints(other); p.joined()
+    p.client = null
+    assertEquals(Decision.Dial(other), p.hints(home, other))
+  }
+
+  @Test fun anAddressOnThePhonesNetworkThatFailsGivesWayToTheOthers() {
+    val p = Phone().apply { targets.onWifi = true; homeWifi = true }
+    val routed = Target("10.40.7.9", 53124)
+    p.hints(home, routed)
+    assertEquals(home, p.client)
+    p.failed()
+    assertEquals(Decision.Dial(routed), p.failed())
+  }
+
+  @Test fun discoveryRunsWhereTheMacCanBeAndOnlyUntilThereIsALink() {
+    val t = Phone().targets
+    assertFalse("mobile data alone", t.wantsDiscovery(linked = false))
+    for ((wifi, hotspot) in listOf(true to false, false to true, true to true)) {
+      t.onWifi = wifi; t.onHotspot = hotspot
+      assertTrue("wifi=$wifi hotspot=$hotspot", t.wantsDiscovery(linked = false))
+      assertFalse("linked, wifi=$wifi hotspot=$hotspot", t.wantsDiscovery(linked = true))
+    }
+    t.onWifi = false
+    assertTrue("Wi-Fi went, the hotspot stays", t.wantsDiscovery(linked = false))
+    t.onHotspot = false
+    assertFalse("both gone", t.wantsDiscovery(linked = false))
   }
 
   @Test fun fromHomeWiFiToTheHotspotAndBack() {

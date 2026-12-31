@@ -24,6 +24,8 @@ import java.util.ArrayDeque
 class LanDiscovery(
   context: Context,
   room: String,
+  /** Whether to hold the Wi-Fi multicast lock. A Wi-Fi client needs it to hear mDNS; on the phone's own hotspot the packets arrive without it. */
+  private val multicast: Boolean,
   private val onFound: (host: String, port: Int) -> Unit,
   private val log: (String) -> Unit,
 ) {
@@ -46,7 +48,7 @@ class LanDiscovery(
     if (running) return
     running = true
     try {
-      multicastLock.acquire()
+      if (multicast) multicastLock.acquire()
       nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
     } catch (e: Exception) {
       log("mdns start failed: ${e.message}")

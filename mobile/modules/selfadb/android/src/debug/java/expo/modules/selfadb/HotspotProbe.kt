@@ -1,13 +1,11 @@
 package expo.modules.selfadb
 
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
-import android.os.SystemClock
-import androidx.core.content.ContextCompat
+import android.net.NetworkRequest
+import android.os.Build
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
@@ -16,8 +14,7 @@ import java.net.NetworkInterface
  * an interface name.
  */
 object HotspotProbe {
-  private var receiver: BroadcastReceiver? = null
-  @Volatile private var watching = false
+  private var callback: ConnectivityManager.NetworkCallback? = null
 
   /** One line per interface that is up: whose it is and how big its IPv4 network is. */
   fun interfaces(context: Context) {
@@ -58,40 +55,17 @@ object HotspotProbe {
     ClipBus.log("hotspot-probe: ${found.size} interface(s), ${found.count { it.carrierOrVpn }} carrier or vpn, the Mac is reachable=${LocalReach.reachable(mac, found)}")
   }
 
-  /** Listens for the undocumented access point broadcast; a sticky one arrives at once. */
+  /** Listens for the phone's own hotspot the documented way (Android 15 and later), the news stage 2b.4 is built on. */
   fun listen(context: Context) {
-    if (receiver != null) return
-    val r = object : BroadcastReceiver() {
-      override fun onReceive(c: Context, intent: Intent) {
-        ClipBus.log("hotspot-probe: ap state ${intent.getIntExtra("wifi_state", -1)}, sticky=$isInitialStickyBroadcast")
-      }
+    if (callback != null || Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return
+    val cb = object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) { ClipBus.log("hotspot-probe: a local network appeared") }
+      override fun onLost(network: Network) { ClipBus.log("hotspot-probe: a local network went") }
     }
-    receiver = r
-    val sticky = ContextCompat.registerReceiver(
-      context.applicationContext, r, IntentFilter("android.net.wifi.WIFI_AP_STATE_CHANGED"), ContextCompat.RECEIVER_EXPORTED,
-    )
-    ClipBus.log("hotspot-probe: listening, sticky intent=${sticky != null}")
-  }
-
-  /** Logs every change of "there is a private, non-cellular interface", twice a second for [seconds]. */
-  fun watch(seconds: Int) {
-    if (watching) return
-    watching = true
-    Thread {
-      var last: Int? = null
-      val end = SystemClock.elapsedRealtime() + seconds * 1000L
-      while (SystemClock.elapsedRealtime() < end) {
-        val n = try {
-          NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().count { nif ->
-            nif.isUp && !nif.isLoopback && !nif.isPointToPoint &&
-              nif.interfaceAddresses.any { it.address is Inet4Address && it.address.isSiteLocalAddress && it.networkPrefixLength in 16..28 }
-          }
-        } catch (e: Exception) { -1 }
-        if (n != last) { ClipBus.log("hotspot-probe: local interfaces now $n"); last = n }
-        Thread.sleep(500)
-      }
-      watching = false
-      ClipBus.log("hotspot-probe: watch ended")
-    }.start()
+    val request = NetworkRequest.Builder().clearCapabilities().addCapability(NetworkCapabilities.NET_CAPABILITY_LOCAL_NETWORK)
+      .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+    context.applicationContext.getSystemService(ConnectivityManager::class.java).registerNetworkCallback(request, cb)
+    callback = cb
+    ClipBus.log("hotspot-probe: listening for local networks")
   }
 }

@@ -940,15 +940,30 @@ bağlı Mac'e ≤ 10 sn'de doğrudan bağlanır, relay bırakılır; hotspot kap
 
 ### [ ] 2b.4 İnternetsiz bulma
 
-**Amaç.** Mobil veri kapalıyken ya da relay hiç ayarlanmamışken hotspot'taki Mac'i bulmak.
+**Amaç.** Mobil veri kapalıyken ya da relay hiç ayarlanmamışken hotspot'taki Mac'i bulmak; internet varken de ilk tanışmayı hızlandırmak (2b.3: 7–14 sn).
+*(Yeniden yazıldı, kullanıcı onaylı 2026-12-31: hotspot'un açıldığını öğrenmenin resmî yolu bulundu.)*
+
+**Kararlar.**
+1. **Hotspot haberi resmî yoldan alınır.** API 35'ten beri hotspot `NET_CAPABILITY_LOCAL_NETWORK` taşıyan bir ağdır ve onu isteğinde açıkça belirten uygulamaya bildirilir
+   (SDK belgesi). 2b.1'de hiç gelmeyen gizli yayından farklıdır. **Android 15 altı kapsam dışı:** orada hotspot 2b.3'teki gibi çalışır (hatırlanan adres ya da relay), internetsiz
+   ilk tanışma olmaz; belgelenir.
+2. **mDNS, hotspot açık ve Mac bağlı değilken sürer** (Wi-Fi'daki kuralın aynısı), bağlanınca ya da hotspot kapanınca durur. Süre sınırı yok: Mac dakikalar sonra da katılabilir.
+   Çoklu yayın kilidi hotspot'ta alınmaz; onsuz çalışmazsa alınır ve buraya yazılır.
+3. **Adres sırası:** önce telefonun şu anki ağında olan adres, hiçbiri değilse bugünkü sıra. Hotspot'tan eve dönünce bayat hotspot adresiyle vakit kaybedilmez.
 
 **Yapılacaklar.**
-1. Son çalışan adres, erişilebilirse servis başlarken ve hotspot açılınca denenir.
-2. 2b.1/6 olumluysa mDNS hotspot'ta da açılır (2b.3/6'daki sınırla).
-3. İkisi de yetmiyorsa iş burada durur: seçenekler (Mac'in, ağ geçidi olan telefona imzalı bir "buradayım" göndermesi gibi) ayrıca onaya sunulur. Ağ taraması yapılmaz.
+1. **Kapı:** debug yoklaması resmî geri çağrıyı dinler (`clearCapabilities` + `LOCAL_NETWORK` + `TRANSPORT_WIFI`): kayıt anında ve kapat-aç yapınca haber geliyor mu? Gelmezse iş durur ve
+   seçenekler onaya sunulur. İşe yaramayan `listen` ve `watch` parçaları silinir.
+2. `LanTargets`: `onHotspot`, `wantsDiscovery(linked)`, `decide()` içinde erişilebilir adrese öncelik.
+3. `ConnectionManager`: ikinci ağ geri çağrısı (yalnız API ≥ 35); dağınık arama başlatma/durdurma çağrıları tek `updateDiscovery()`'ye iner; mDNS'in bulduğu adres deftere eklenir ve
+   yalnız denenebilir ise (`mayDial`) denenir.
+4. `LanDiscovery`: çoklu yayın kilidi parametre olur (Wi-Fi'da evet, hotspot'ta hayır).
 
-**Testler (beklenen sonuç).** Cihaz: relay kapalı ve mobil veri kapalıyken, daha önce hotspot'ta bağlanmış Mac'e ≤ 15 sn'de bağlanır; ağ aralığı değiştikten sonra da bulunup
-bulunmadığı ölçülüp yazılır.
+Mac tarafı, tel biçimi ve relay değişmez. Sürekli yoklama ve ağ taraması yapılmaz.
+
+**Testler (beklenen sonuç).** Birim: `LanTargets` sıraları (hotspot, Wi-Fi, ikisi birden, eve dönüş, yönlendirmeli ağ, bağlıyken arama yok). Cihaz, normal Wi-Fi: `rejoin`, `nomdns`,
+`cross2phone`, `crossback2phone`. Cihaz, hotspot: adres unutturulmuş ve internet varken ≤ 5 sn; **adres unutturulmuş ve mobil veri kapalıyken ≤ 15 sn**; hatırlanan adres ve mobil veri kapalıyken
+≤ 15 sn; kapat-aç sonrası Mac ağa girdikten ≤ 10 sn sonra; hotspot kapalıyken arama yok. Ağ aralığı değişirse yine bulunup bulunmadığı ölçülüp yazılır.
 
 **Bitti ölçütü.** İnternetsiz bağlanma çalışıyor ya da sınırı ölçülmüş, belgelenmiş ve kullanıcıya sunulmuş.
 
