@@ -62,7 +62,7 @@ olayları görür; medya ve dosya baytları Kotlin ↔ Rust arasında kalır.
 | Relay (yalnız dokunulursa) | `cd server && npm run typecheck`, `npm run dev` açıkken `npm run smoke` |
 | Cihaz | S24 dev client: `cd mobile && bun run android`; Mac: Xcode Run |
 
-**Faz sırası.** 0 Spike'lar (S–M) → 1 QUIC iskeleti ve iki yönlü `cmd` (M) → 2 LAN'da sınırsız dosya (M) → 3 Ekran
+**Faz sırası.** 0 Spike'lar (S–M) → 1 QUIC iskeleti ve iki yönlü `cmd` (M) → 2 LAN'da sınırsız dosya (M) → 2b Hotspot'ta doğrudan bağlantı (S–M) → 3 Ekran
 yansıtma (L) → 4 Android sesi (M) → 5 Sanal kamera 5a + mikrofon 5b (L + L) → 6 Sağlamlaştırma (S–M) → 7 Mac'ten arama
 kontrolü (S–M). Faz 1, QUIC kullanan tüm fazlardan (2–5) ve `cmd` kullanan Faz 7'den önce gelir. Faz 4, Faz 3'ün
 MediaProjection oturumunu kullanır. 5a Faz 3'e, 5b Faz 4'e dayanır. Faz 7 yalnız Faz 1'e bağlıdır.
@@ -847,6 +847,181 @@ Cihaz: 3 GB transferin ortasında uygulamayı öldür (Android: `kill -9`, ve `a
 - **Döngü sınırı.** Doğrulama gelirse karşı taraf ayaktadır ama QUIC olmuyordur: dosya yine bekler (hemen yeniden denenir), fakat art arda 3. kez en az 1 MiB ilerleme olmadan aynı yere gelirse eski hata cümlesiyle başarısız olur. Karşı tarafın cevap vermediği turlar sayılmaz ve sayacı sıfırlar; uzun bir uyku dosyayı düşürmez.
 - **Değişmeyen.** 1 GiB ve altı: davranış aynı (hata, elle yeniden gönderince kaldığı yerden sürer). Tel biçimi ve relay değişmez.
 - **Test.** Birim: `LanDoubt` kuralı (iki dilde), Mac göndericisinin bekleme / vazgeçme / iptal yolları. Cihaz: `wait2mac`, `wait2phone`, `crossback2phone`, `rejoin` bozulmamalı; `sleep2mac` pilde baştan koşulur. *(2026-12-30: Mac 478, JVM 395, lint/`tsc` temiz. Uykunun kısa benzetimi `freeze2mac` ve `freeze2phone` (alıcı uygulama SIGSTOP ile donar, 1,5 GB): dosya 71 sn'de beklemeye geçti, çözülünce kendiliğinden 97 ve 100 MiB'tan sürdü, SHA-256 eşit. `rejoin` 3/3, `crossback2phone`, `cross2phone`, `wait2mac`, `wait2phone` (1,5 GB) geçti. **Gerçek uyku (`sleep2mac`, pilde, 3 GB) geçti:** Mac toplam 34 dk uyudu (iki kısa uyanışla), dosya her seferinde bekledi, uyandırıldıktan 14 sn sonra 1377 MiB'tan kendiliğinden sürdü, SHA-256 eşit, relay hiç denenmedi, geçmişte tek bitmiş satır.)*
+
+---
+
+## [x] Faz 2b — Hotspot'ta doğrudan bağlantı
+
+**Durum: plan ve aşağıdaki dört karar kullanıcı onaylı (2026-12-30).**
+
+Telefon kendi mobil hotspot'unu yayınlıyor ve Mac ona bağlıyken ikisi aynı yerel ağdadır, ama uygulama bunu kullanmaz: her şey relay'den gider, mobil veri
+harcanır ve 1 GiB sınırı geçerlidir. Bu fazda hotspot da LAN-direct sayılır; dosya (QUIC), pano, bildirim ve komutlar doğrudan gider. Büyüklük: **S–M**.
+Bağımlılık: Faz 2. Faz 3'ten önce yapılır, çünkü ekran yansıtma da yalnız LAN-direct'te çalışır.
+
+**Neden bugün olmuyor.** `ConnectionManager` LAN'ı yalnız `TRANSPORT_WIFI` geri çağrısıyla açar. Hotspot'ta telefon Wi-Fi *istemcisi* değildir; geri çağrı gelmez,
+`wifiNets` boş kalır, `tryBest` ve mDNS hiç çalışmaz, `offerLanHints` Mac'in bildirdiği adresi deftere yazar ama denemez.
+
+**Ön ölçüm (2026-12-30, Galaxy S24 Ultra, SDK 37, Mac hotspot'ta).** Telefon → Mac ping %0 kayıp, ≈ 7 ms. Düz TCP: telefon → Mac 26 MB/s, Mac → telefon 66 MB/s;
+aynı indirme uygulamanın kendi kullanıcısıyla (`run-as`) 7,5 MB/s ile geçti, tek ölçüm. 70 MB aktarılırken bütün mobil arayüzlerin toplamı 134 KB arttı. Hotspot
+`swlan0` arayüzü, /24. **Ölçülmeyen:** QUIC, uygulama servisinin içinden bağlantı, arayüzün uygulamadan görünmesi, hotspot kapanınca soketlerin davranışı, mDNS.
+
+**Kapsam dışı.** Ortak ağ yokken geçici ağ kurup aktarma (AirDrop / Quick Share benzeri): `RoadMap.md`'ye yazılır, kendi spike'ı ve onayı gerekir. Relay'in QUIC'e
+geçmesi: yapılmaz (veri yine internetten geçer; 1 GiB sınırı WebSocket'in değil bizim kararımız). USB ve Bluetooth paylaşımı hedef değildir; kural onları da
+kapsarsa engellenmez ama test edilmez.
+
+**Onaylanan kararlar.**
+1. **Sıra:** Faz 2b, Faz 3'ten önce; `v0.14.0-beta.2`'ye girer. `beta.1` değişmez.
+2. **Kapsam:** Hotspot'ta yalnız dosya değil, bütün trafik doğrudan gider (telefon zaten tek bağlantı tutar). Ayar düğmesi yok.
+3. **Kural:** "Hotspot açık mı" diye gizli bir API'ye bakılmaz; "Mac'in adresi, telefonun kendi yerel arayüzlerinden birinin ağında mı" diye bakılır (2b.2).
+4. **İnternetsiz bulma:** Yalnız mevcut yollarla (son çalışan adres, mDNS) yapılır. İkisi de yetmezse yeni bir bulma yöntemi eklenmez, sonuç ve seçenekler
+   ayrıca onaya sunulur.
+
+### [x] 2b.1 Ölçüm ve kapı
+
+**Amaç.** Kodu yazmadan önce, tasarımın dayandığı ama henüz ölçülmemiş davranışları cihazda görmek.
+
+**Yapılacaklar.** Debug derlemede, mevcut debug alıcısına eklenen bir eylemle (yayınlık sürüme girmez):
+1. `NetworkInterface` uygulamadan `swlan0`'ı, IPv4'ünü ve önek uzunluğunu veriyor mu; hangi arayüzler `ConnectivityManager` ağlarına ait (mobil, VPN)?
+2. `WIFI_AP_STATE_CHANGED` yayını uygulamaya geliyor mu, kayıt olunca son durumu hemen veriyor mu? Belgelenmemiş bir yayındır; gelmezse 2b.3'teki yedek yol kullanılır.
+3. Uygulama servisinden Mac'e `LanClient` doğrulaması ve bir QUIC dosyası (100 MB, iki yönde), ağa özel soket bağlama olmadan.
+4. Hotspot kapatılınca açık LAN soketi ve QUIC oturumu kaç saniyede düşüyor?
+5. Mac hotspot'tan çıkıp girince aynı IP'yi alıyor mu; telefon hotspot'u kapatıp açınca ağ aralığı değişiyor mu?
+6. `NsdManager`, hotspot'taki Mac'i buluyor mu; Mac telefonu varsayılan ağ geçidi olarak görüyor mu?
+
+**Testler (beklenen sonuç).** Her satır için ölçülen değer yazılır. **Kapı:** (1) ve (3) geçmezse faz durur ve kullanıcıya sunulur. (2), (4), (5), (6) yalnız 2b.3 ve
+2b.4'ün yolunu seçer.
+
+**Bitti ölçütü.** Altı sorunun cevabı burada; seçilen yollar 2b.3 ve 2b.4'e işlenmiş.
+
+*(Ara sonuç, 2026-12-30, Galaxy S24 Ultra (SDK 37), Mac Debug: **kapı geçti.** (1) `NetworkInterface` hotspot arayüzünü veriyor (/24, özel adres); `ConnectivityManager` onu da `TRANSPORT_WIFI` taşıyan bir ağ olarak listeliyor, ama bugünkü geri çağrı onun için gelmiyor. İki hücresel arayüz de **özel IPv4** taşıyor (/29, /30) ve noktadan noktaya görünmüyor: eleme ancak ağ türünden yapılabilir. (2) `WIFI_AP_STATE_CHANGED` kayıt anında son durumu vermiyor. (3) Servis Mac'e 63 ms'de doğrulandı; QUIC echo geçti; 100 MB iki yönde QUIC ile gitti, SHA-256 eşit, ağa özel soket bağlama gerekmedi. Mobil veri: 100 MB'ta uygulamanın kendi sayacı 12 KB (arayüz sayacı yanıltıcı, başka uygulamalar da sayılıyor; 2b.6'da **uygulama bazında** sayılır). (6) `NsdManager` Mac'i 0,2 sn'de buldu: 2b.4 mDNS ile yapılabilir. (2) Yayın hotspot kapanıp açılırken de **hiç gelmedi**: kullanılmaz. (4) Hotspot kapanınca LAN soketi **anında** hata verdi, relay'e dönüş aynı saniyede başladı, arayüz 0,2 sn içinde kayboldu; ayrıca izlemeye gerek yok. QUIC oturumu o sırada kapalıydı, aktarım ortasında kapanma 2b.6'da denenir. (5) Mac 1 dk 44 sn sonra aynı IP'yi, aynı ağ aralığında aldı (tek deneme); telefon, Mac adres aldıktan 23 sn sonra `LanClient`'ın kendi geri çekilmesiyle bağlandı, 2b.3'ün ≤ 10 sn hedefi için bu yetmez. **Yan bulgu:** hotspot kapalıyken `LanClient` Mac'in özel adresini mobil veri üzerinden denemeyi sürdürdü; 2b.3 erişilemeyen adresi denemeyi bırakmalı.)*
+
+### [x] 2b.2 Erişilebilirlik kuralı
+
+**Amaç.** Bir Mac adresinin şu an doğrudan denenmeye değer olup olmadığını tek ve saf bir kuralla söylemek.
+
+**Yapılacaklar.**
+1. `LocalReach` (Kotlin, saf): girdi arayüz listesi (`ad, açık mı, loopback mı, noktadan noktaya mı, IPv4/önek, hücresel ya da VPN mi`) ve bir adres; çıktı "erişilebilir"
+   ya da değil. Kural: arayüz açık, loopback ve noktadan noktaya değil, hücresel ya da VPN ağına ait değil, adresi özel IPv4, öneki /16–/30 ve Mac'in adresi aynı ağda;
+   telefonun kendi adresi, ağ ve yayın adresleri değil.
+2. **Hücresel ağ neden elenir:** operatörler de `10.x` dağıtır. Elenmezse Mac'in özel adresi operatörün ağında aranır; hem boşa deneme hem de ağa sızıntı olur.
+3. Android bağdaştırıcısı arayüzleri okur; hata ya da boş liste "erişilemez" demektir. Hiçbir adres ya da arayüz adı loglanmaz, yalnız sayı ve durum.
+
+**Dosyalar.** Yeni `LocalReach.kt` ve testi. Mac tarafı ve tel biçimi değişmez: Mac hotspot'taki `en0` adresini `stat.lan` ile zaten bildirir.
+
+**Testler (beklenen sonuç).** Birim: /24, /28, /16 ve sınırları (bir adres içeride/dışarıda), kendi adresi, yayın adresi, hücresel `10.x`, VPN, kapalı arayüz, iki arayüzün
+çakışması, IPv6, boş liste. Log gizliliği denetimi temiz.
+
+**Bitti ölçütü.** Kural her dalıyla testli; cihazda hotspot'taki Mac için "erişilebilir", mobil veride "değil" diyor. *(Sonuç, 2026-12-30: **geçti.** `LocalReach` (saf) ve `LocalInterfaces` (okuyan yarı); JVM 408, log gizliliği temiz. Bir yerel arayüz ile hücresel ağ aynı aralığı kullanırsa yerel olan geçerlidir. Cihazda hotspot açıkken: Mac "erişilebilir"; operatör ağındaki komşu adres, başka bir ev ağı adresi ve telefonun kendisi "değil". Kural henüz hiçbir yerde kullanılmıyor: 2b.3.)*
+
+### [x] 2b.3 Bağlantı yöneticisi
+
+**Amaç.** `ConnectionManager`'ın LAN'ı Wi-Fi istemcisiyken de hotspot yayınlarken de kullanması.
+
+**Yapılacaklar.**
+1. "LAN mümkün" = Wi-Fi ağı var **ya da** defterdeki bir adres `LocalReach`'e göre erişilebilir. `wifiNets.isNotEmpty()` kullanan her yer bu tek soruya geçer.
+2. **Ne zaman denenir:** Mac adresini bildirince (`offerLanHints`), hotspot açılınca (2b.1'e göre yayın; yoksa yalnız Mac'in bildirimi ve relay'e her bağlanış) ve servis
+   başlarken son çalışan adres için. Sürekli yoklama yapılmaz.
+3. Hotspot yolunda yalnız erişilebilir adresler denenir; Wi-Fi istemcisiyken bugünkü davranış aynen kalır (yönlendirilmiş ağlar bozulmasın).
+4. **Kopma:** hotspot kapanınca bağlantı bugünkü kayıp yoluyla biter (`onLanLost`, relay'e dönüş, QUIC oturumu kapanır). Soketler kendiliğinden hızlı düşmüyorsa
+   (2b.1/4) hotspot yayını ya da arayüzün kaybolması bağlantıyı düşürür.
+5. **İkisi birden** (telefon hem Wi-Fi'da hem hotspot açık): Wi-Fi'ın gitmesi hotspot üzerinden kurulu bağlantıyı düşürmez. Tek bağlantı kuralı korunur.
+6. mDNS'in çoklu yayın kilidi hotspot'ta yalnız 2b.4 gerektiriyorsa ve yalnız LAN bağlı değilken tutulur (pil).
+
+**Dosyalar.** `ConnectionManager.kt`, `ClipForegroundService.kt` (varsa yayın kaydı); karar mantığı test edilebilsin diye saf bir sınıfa ayrılır.
+
+**Testler (beklenen sonuç).** Birim: Wi-Fi/hotspot açılma, kapanma ve sıra birleşimleri; erişilemeyen bildirim denenmez; Wi-Fi gidince hotspot bağlantısı kalır. Cihaz: hotspot'a
+bağlı Mac'e ≤ 10 sn'de doğrudan bağlanır, relay bırakılır; hotspot kapanınca ≤ 15 sn'de relay'e döner; 1 dakikada bağlantı sayısı 1 (gidip gelme yok).
+
+**Bitti ölçütü.** Hotspot'ta bağlantı "LAN", dosyalar QUIC ile gidiyor; Wi-Fi davranışı değişmedi (`rejoin`, `nomdns`, `crossback2phone`, `cross2phone`).
+
+*(Ara sonuç, 2026-12-30: **aşama açık, yalnız Wi-Fi regresyonu kaldı.** Kod: karar saf `LanTargets` sınıfında (`Dial` / `Keep` / `Stop`), `ConnectionManager.tryBest()` uyguluyor; JVM 419, log gizliliği temiz. **Cihaz (hotspot):** daha önce bağlanmış Mac'e üç açılışta da < 0,1 sn'de doğrudan, relay'e hiç gitmeden; adres unutturulunca 6,7 ve 13,9 sn (önce relay'e bağlanıp Mac'in bildirimini bekliyor: ≤ 10 sn hedefi ilk tanışmada her zaman tutmuyor, 2b.4'ün mDNS'i kısaltmalı); 300 MB iki yönde QUIC, SHA-256 eşit, uygulamanın mobil verisi 0 KB. Hotspot kapanınca 0,2 sn'de relay'e dönüş başladı, 8 sn sonra erişilemeyen adres bırakıldı; açılınca Mac adres aldıktan 6,7 sn sonra doğrudan bağlantı, tek doğrulama. **Yan bulgu (bu aşamanın kodu değil):** yayınlık Mac uygulaması normal yoldan kapatılınca telefon LAN soketinin kapandığını duymuyor (3/3; Debug derlemede ve `kill` ile duyuyor); ping zaman aşımına kadar bağlantı ölü kalıyor ve o arada gönderilen 1 GiB altı dosya "Your Mac stopped responding" ile düşüyor. **`beta.1` dalında düzeltildi** (`LanServer.sayGoodbye`; imzalı derlemede 3/3 anında duyuldu, kapanış 0,1 sn).)*
+
+*(Sonuç, 2026-12-31: **geçti.** Normal Wi-Fi'da regresyon yok: `rejoin` 3/3 (3,9–4,3 sn, gidip gelme yok), `nomdns` (bildirim ve hatırlanan adres yolları, 4,0 sn), `cross2phone` ve `crossback2phone` (SHA-256 eşit, 19 MiB'tan sürdü). İlk tanışmada ≤ 10 sn hedefi 2b.4'e kalıyor.)*
+
+### [x] 2b.4 İnternetsiz bulma
+
+**Amaç.** Mobil veri kapalıyken ya da relay hiç ayarlanmamışken hotspot'taki Mac'i bulmak; internet varken de ilk tanışmayı hızlandırmak (2b.3: 7–14 sn).
+*(Yeniden yazıldı, kullanıcı onaylı 2026-12-31: hotspot'un açıldığını öğrenmenin resmî yolu bulundu.)*
+
+**Kararlar.**
+1. **Telefon kendi arayüzlerine 10 sn'de bir bakar** *(değişti, kullanıcı onaylı 2026-12-31; resmî haber API 37'yi hedeflemek istiyor, aşağıdaki ara sonuca bak)*. Yalnız Mac'e doğrudan bağlı
+   değilken **ve** Wi-Fi istemcisi değilken. Radyo ve internet kullanmaz; işlemci uyurken zamanlayıcı da durur. Bu, "sürekli yoklama yapılmaz" kararının tek istisnasıdır. Kazanç: Android 11 ve üstünün
+   hepsinde çalışır, Android 15 sınırı kalkar.
+2. **mDNS, hotspot açık ve Mac bağlı değilken sürer** (Wi-Fi'daki kuralın aynısı), bağlanınca ya da hotspot kapanınca durur. Süre sınırı yok: Mac dakikalar sonra da katılabilir.
+   Çoklu yayın kilidi hotspot'ta alınmaz; onsuz çalışmazsa alınır ve buraya yazılır.
+3. **Adres sırası:** önce telefonun şu anki ağında olan adres, hiçbiri değilse bugünkü sıra. Hotspot'tan eve dönünce bayat hotspot adresiyle vakit kaybedilmez.
+
+**Yapılacaklar.**
+1. `LocalReach.ownNetwork`: açık, loopback / noktadan noktaya / hücresel / VPN olmayan, internet veren bir ağa ait olmayan (yani telefonun katılmadığı, kendi kurduğu) ve özel IPv4 taşıyan bir arayüz
+   var mı? `LocalInterfaces` bu "katılınmış ağ" bilgisini de okur.
+2. `LanTargets`: `onHotspot`, `wantsDiscovery(linked)`, `decide()` içinde erişilebilir adrese öncelik.
+3. `ConnectionManager`: yalnız gerektiğinde çalışan 10 sn'lik bakış; dağınık arama başlatma/durdurma çağrıları tek `updateDiscovery()`'ye iner; mDNS'in bulduğu adres deftere eklenir ve
+   yalnız denenebilir ise (`mayDial`) denenir.
+4. `LanDiscovery`: çoklu yayın kilidi parametre olur (Wi-Fi'da evet, hotspot'ta hayır).
+
+Mac tarafı, tel biçimi ve relay değişmez. Ağ taraması yapılmaz; karar 1 dışında yoklama yoktur.
+
+**Testler (beklenen sonuç).** Birim: `ownNetwork`, `LanTargets` sıraları (hotspot, Wi-Fi, ikisi birden, eve dönüş, yönlendirmeli ağ, bağlıyken arama yok). Cihaz, normal Wi-Fi: `rejoin`, `nomdns`,
+`cross2phone`, `crossback2phone`. Cihaz, hotspot: adres unutturulmuş ve internet varken ≤ 5 sn; **adres unutturulmuş ve mobil veri kapalıyken ≤ 15 sn**; hatırlanan adres ve mobil veri kapalıyken
+≤ 15 sn; kapat-aç sonrası Mac ağa girdikten ≤ 10 sn sonra; hotspot kapalıyken arama yok. Ağ aralığı değişirse yine bulunup bulunmadığı ölçülüp yazılır.
+
+**Bitti ölçütü.** İnternetsiz bağlanma çalışıyor ya da sınırı ölçülmüş, belgelenmiş ve kullanıcıya sunulmuş.
+
+*(Ara sonuç, 2026-12-31: **kapı geçmedi, karar 1 geçersiz.** Hotspot'un ağı `WIFI` ve `LOCAL_NETWORK` taşıyor, isteğimiz sistemde doğru kayıtlı, ama haber gelmiyor. Neden: Android, Thread dışındaki yerel ağları
+yalnız **API 37'yi hedefleyen** uygulamalara eşleştiriyor (telefonda `ENABLE_MATCH_NON_THREAD_LOCAL_NETWORKS; enableSinceTargetSdk=37`); biz 36'yı hedefliyoruz. API 37'yi hedeflemek yerel ağ için
+çalışma zamanı izni de getirir. **Geçen ölçümler:** kilitsiz mDNS Mac'i 65 ms'de buldu; arayüzlere bir bakış 1,4–1,6 ms işlemci zamanı (radyo yok). **Yazılan kodun kalanı** (`updateDiscovery`, adres sırası, `mayDial`)
+birim testlerinden (423) ve Wi-Fi regresyonundan (`rejoin` 3/3, `nomdns`, `cross2phone`, `crossback2phone`) geçti. Haberin yerine ne konacağı kullanıcı kararını bekliyor.)*
+
+*(Ara sonuç 2, 2026-12-31, 10 sn'lik bakışla: JVM 426 test. **Geçti:** hotspot kendiliğinden görüldü; adres unutulmuş + internet var 3/3 (0,2 / 2,2 / 0,2 sn); adres hatırlanıyor + internet yok 2/2 (≤ 0,1 sn);
+internetsiz bağlantı 20 sn boyunca sabit; hotspot kapanınca arama ve adres denemesi durdu, açılınca hotspot göründükten 0,1 sn sonra bağlandı (adres ve aralık aynı kaldı).
+**Geçmedi:** adres unutulmuş + internet yok ilk koşuda 1/3. Mac o sırada hotspot'taydı ve telefondan 37 sn boyunca hiç bağlantı denemesi almadı, yani telefon onu mDNS'te görmedi; telefon kaydı silindiği için
+**neden bilinmiyor**. Sonraki ayrıntılı koşuda aynı arama üst üste 48/48 (≤ 1 sn) çalıştı, ardından Mac Wi-Fi menüsünden başka ağa geçtiği için kalanlar sayılmadı. Aşama, kaçan arama iki uçtan kayıtla
+incelenmeden ve değişen `ConnectionManager` için Wi-Fi regresyonu yeniden koşulmadan kapanmaz.)*
+
+*(Ara sonuç 3, 2026-12-31: iki uçtan kayıtlı koşu, mobil veri üç kez kapatılarak: adres unutulmuş + internet yok **75/75** (ortanca 0,16 sn, en yavaş 1,33 sn, sınır 15), hepsi mDNS ile. Mac hotspot'tayken yapılan
+bütün internetsiz aramalar: 124/126. İlk koşudaki iki kaçırma yeniden üretilemedi, nedeni bilinmiyor; o koşuda telefon 37 sn sonra kendiliğinden bağlandı. Kalan: normal Wi-Fi regresyonu.)*
+
+*(Sıra değişikliği, kullanıcı onaylı 2026-12-31: normal Wi-Fi regresyonu (`rejoin`, `nomdns`, `cross2phone`, `crossback2phone`) ofis ağına bırakıldı, çünkü şu an uygun bir Wi-Fi yok. 2b.5 ve 2b.6'nın hotspot testleri
+bundan önce yapılabilir. **2b.4 bu regresyon geçmeden kapanmaz ve beta.2 çıkmaz.** Regresyon kod düzeltmesi gerektirirse 2b.6'nın etkilenen testleri tekrarlanır.)*
+
+*(Sonuç, 2026-12-31: **normal Wi-Fi regresyonu bugünkü kodla geçti**, <campus Wi-Fi> üzerinde: `rejoin` 3/3 (Wi-Fi geri geldikten 4,1–4,6 sn sonra, gidip gelme yok), `nomdns` (hatırlanan adresle 4,0 sn, sınır 8),
+`cross2phone` ve `crossback2phone` (QUIC 19 MiB'tan sürdü), SHA-256'lar eşit; test uygulamasının mobil verisi 161 MB. Kod düzeltmesi gerekmedi. **Bilinen açık not, kullanıcı onaylı:** internetsiz 126 aramanın
+2'sinde telefon Mac'i 15 sn içinde bulamadı (37 sn sonra kendiliğinden bağlandı); nedeni bilinmiyor, sonraki 123 aramada tekrarlamadı. Yeniden görülürse iki uçtan kayıtla incelenir.)*
+
+### [x] 2b.5 Dokümantasyon
+
+**Yapılacaklar.** `TECHNICAL.md` (§5.1 bağlantı seçimi, §5.6), `mobile/CLAUDE.md`, kök `CLAUDE.md`; `release-notes/v0.14.0-beta.2.md` (hotspot sınırı kalkar) ve `CHANGELOG.md`;
+`RoadMap.md`'ye "ortak ağ yokken aktarım" maddesi. `README.md` yayınlanan sürümü anlattığı için kararlı sürüme kadar değişmez.
+
+**Bitti ölçütü.** Dokümanlar koddaki davranışla aynı.
+
+*(Bitti, 2026-12-31. `TECHNICAL.md` §2, §5.1 (yeni "The phone's own Mobile Hotspot" maddesi), §5.6, §10, §11, §13 ve dosya haritası; kök ve `mobile/` `CLAUDE.md`; `CHANGELOG.md`; `release-notes/v0.14.0-beta.2.md`;
+`RoadMap.md` ("ortak ağ yokken aktarım" maddesi zaten vardı, hotspot maddesi güncellendi). Yazılanlar kodla karşılaştırıldı. Mac kodu beta.1'den beri değişmedi. **2b.6'dan sonra tekrar bakılacak:** sürüm
+notundaki ölçüler (bugün 100–300 MB'lık dosyalara dayanıyor), pano / bildirim / SMS'in hotspot'ta doğrudan gittiği cümlesi ve bilinen sınırlar. **Yayın öncesi karar:** beta.2'de yeni bir DMG de çıkacak mı.)*
+
+### [x] 2b.6 Faz 2b genel testi
+
+Hotspot'u test betiği açıp kapatamayabilir; o adımları kullanıcı yapar. **Beklenen sonuç:**
+1. **3 GB** iki yönde hotspot üzerinden QUIC ile gider, SHA-256 eşit; mobil veri sayacı 3 GB'ta en çok **10 MB** artar (Mac'in kendi internet kullanımı kapalıyken).
+2. Aktarımın ortasında hotspot kapanınca 1 GiB üstü dosya bekler, açılınca kendiliğinden kaldığı yerden sürer; 1 GiB altı relay'den devam eder.
+3. Normal Wi-Fi → hotspot → normal Wi-Fi geçişinde bağlantı her seferinde doğrudan yola döner.
+4. Pano (metin, resim), bildirim, SMS, medya ve kilit hotspot'ta doğrudan çalışır. Otomatik pano okuma Kablosuz hata ayıklama istediği için hotspot'ta bugünkü sınırında kalır.
+5. İnternetsiz senaryo (2b.4) geçer.
+6. Regresyon: `rejoin`, `nomdns`, `cross2phone`, `crossback2phone`, `wait2mac`, `wait2phone`, `freeze2mac`; bütün birim paketleri.
+7. Eski (0.13.0 ve beta.1) Mac ile bağlantı bozulmaz.
+
+*(Ara sonuç, 2026-12-31, <campus Wi-Fi>: **6. maddenin cihaz testleri geçti.** `rejoin`, `nomdns`, `cross2phone`, `crossback2phone` (2b.4'ün sonucunda). `wait2mac` ve `wait2phone`, 3 GB: Wi-Fi ≈ 200 MB'ta kesildi, dosya
+bekledi, relay ayaktayken hiçbir şey gelmedi, Wi-Fi dönünce kendiliğinden 192 MiB'tan sürdü. `freeze2mac`, 1,5 GB: donmadan 70 sn sonra bekledi, çözülünce 1 sn'de 97 MiB'tan sürdü. Üçünde de SHA-256 eşit; üçü birlikte
+0,2 MB mobil veri. **Birim paketleri geçti:** Mac 478, JVM 426 (2 atlanan = elle kanıt), Rust 142 + `clippy`, bun 143, `lint`, `tsc`, relay `typecheck`, log gizliliği 135 dosya. **7. madde geçti:** Mac kodu beta.1'den beri aynı,
+yani yukarıdaki koşular beta.1 Mac'iyle uyumu da gösterir; 0.13.0 Mac (imzalı DMG'den) ile doğrudan bağlantı, iki yönde metin, 20 MB dosya (WebSocket, SHA-256 eşit) ve telefonun "bu Mac QUIC bilmiyor" kararı doğru.
+**Kalan: hotspot isteyen 1–5. maddeler.** Betiği hazır ve özellik kısmı Wi-Fi'da prova edildi; hotspot'u telefonun ayar ekranından kendisi açıp kapatır, kullanıcı yalnız Mac'i hotspot'a bağlar. Kilit için debug alıcısına `LOCK_MAC` eklendi.)*
+
+*(Sonuç, 2026-12-31: **geçti, Faz 2b kapandı.** Hotspot 5 GHz, Galaxy S24 Ultra, Mac Debug. **1.** 3 GB telefon → Mac 72 sn, Mac → telefon 74 sn (≈ 41 MB/s), SHA-256 eşit, uygulamanın mobil verisi 12 KB ve 0 KB. **2.** 1,5 GB: hotspot
+≈ 200 MB'ta kapandı, dosya bekledi, Mac'in interneti varken relay hiç denenmedi, hotspot dönünce kendiliğinden 201 MiB'tan sürdü. 300 MB: hotspot 9 MB'ta kapandı, 31 sn sonra relay'den sürüp tamamlandı; SHA-256'lar eşit. Relay yolu
+base64 taşıdığı için kalan 291 MB **406 MB** mobil veri harcadı. **3.** Wi-Fi → hotspot (2 sn) → hotspot (4 ve 1 sn) → Wi-Fi (2 sn): her seferinde doğrudan. **4.** Mobil veri ve internet yokken iki yönde metin ve resim, bildirim, pil, medya
+oturumu, SMS yansıması; kilit ayrı koşuda, bağlantı doğrudanken. Mac'teki medya kartına gözle bakılmadı, SMS yanıtı (gerçek mesaj gönderir) denenmedi. **5.** Adres unutulmuş + internet yok: 1 sn'de bağlandı.
+**İlk koşu yarıda kesildi, neden test betiğiydi:** `quic-device-test.sh` çıkışta telefonun Wi-Fi'ını açıyor; telefon hem Wi-Fi'da hem hotspot'ta kalınca hotspot'u 5 GHz'ten 2,4 GHz'e taşıdı. Bu hâlde QUIC 3–7 MB/s, düz TCP 4–5 MB/s:
+yavaşlık banttan. **Açık not:** geçiş anında aktarım bir kez 6–8 dk neredeyse durdu, sonra kendiliğinden sürdü; aynı an bir kez daha üretildi, durma olmadı. Mac uyumamıştı (güç kaydı); nedeni bilinmiyor.)*
 
 ---
 

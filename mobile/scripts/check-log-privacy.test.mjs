@@ -24,6 +24,15 @@ describe('catches the real leaks this guard exists for (the lines as they were b
     expect(names(kt(code))).toContain(name);
   });
 
+  test('kotlin: a helper of the same file that builds the text (a queued cmd carried the QUIC session id)', () => {
+    const call = 'log("no link joined -> queued outbound ${kind(p)} (${pending.size} pending)")\n';
+    const helper = (cmd) => `private fun kind(p: Pending): String = when (p) {\n  is Pending.Clip -> "clip"\n  is Pending.Cmd -> ${cmd}\n}\n`;
+    expect(names(kt(call + helper('"cmd:${p.action}"')))).toEqual(['action (in kind)']);
+    expect(kt(call + helper('"cmd" // never the action itself, not even as "${p.action}"'))).toEqual([]);
+    expect(names(kt('log("at ${where()}")\nfun where() = "$host"\n'))).toEqual(['host (in where)']);
+    expect(kt('log("got ${size(p)}")\nfun size(p: P) = "${p.text.length} chars"\n')).toEqual([]);
+  });
+
   test('java: concatenation in the daemon', () => {
     expect(names(java('log("image skipped: source " + srcPkg + " lacks read access to " + uri.getAuthority());'))).toEqual(
       expect.arrayContaining(['srcPkg', 'uri', 'getAuthority']),

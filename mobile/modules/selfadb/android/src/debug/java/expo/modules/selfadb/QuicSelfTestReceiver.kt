@@ -23,6 +23,20 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
       ClipForegroundService.instance?.debugSetDiscovery(intent.getBooleanExtra("on", true))
       return
     }
+    if (intent.action == "expo.modules.selfadb.HOTSPOT_PROBE") {
+      when (intent.getStringExtra("what")) {
+        "interfaces" -> HotspotProbe.interfaces(context)
+        "find" -> HotspotProbe.find(context)
+        "cost" -> HotspotProbe.cost(context)
+        "reach" -> HotspotProbe.reach(context, intent.getStringExtra("mac") ?: "")
+      }
+      return
+    }
+    // Stage 2b.6: the app's Lock button without its screen (the dev build's screen needs Metro).
+    if (intent.action == "expo.modules.selfadb.LOCK_MAC") {
+      ClipForegroundService.instance?.sendCmd("lock")
+      return
+    }
     if (intent.action == "expo.modules.selfadb.MEDIA_FAKE") {
       FakeMedia.start(context, intent.getLongExtra("delay", 3_000L))
       return

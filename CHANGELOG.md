@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.14.0-beta.2 (2026-12-31)
+
+Full notes: [`release-notes/v0.14.0-beta.2.md`](release-notes/v0.14.0-beta.2.md). **Android** 0.14.0-beta.1 → 0.14.0-beta.2; the Mac app's code did not change.
+
+### Android — Features
+- **LAN-direct on the phone's own Mobile Hotspot** — with the Mac on the hotspot, files (QUIC, no size limit), clipboard, notifications, messages and commands go directly instead of through the relay and mobile data. No relay and no internet are needed: mDNS runs on the hotspot too. The phone notices its hotspot by reading its own interfaces every 10 s, only without a direct link and without Wi-Fi, because Android has no callback for it below target SDK 37.
+
+### Android — Fixes
+- Without Wi-Fi the phone never dials the Mac's private address over mobile data. It used to go on trying after Wi-Fi was gone.
+- An address on a network the phone is on right now is tried before the one that joined last.
+- A command that waited for a link was written to the phone's own log with its content, which for a QUIC action includes the session id (random, used once; a shared diagnostics report masks it). The log now says only that a command waited, and the log-privacy guard follows helper functions so that it cannot come back.
+
 ## v0.14.0-beta.1 (2026-12-31)
 
 Full notes: [`release-notes/v0.14.0-beta.1.md`](release-notes/v0.14.0-beta.1.md). **Both apps:** Android 0.13.0 → 0.14.0-beta.1, Mac 0.13.0 → 0.14.0-beta.1. Published as a GitHub pre-release, so existing installs are not offered it.
