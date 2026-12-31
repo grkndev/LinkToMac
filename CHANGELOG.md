@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.14.0-beta.2 (unreleased)
+## v0.14.0-beta.2 (2026-12-31)
 
 Full notes: [`release-notes/v0.14.0-beta.2.md`](release-notes/v0.14.0-beta.2.md). **Android** 0.14.0-beta.1 → 0.14.0-beta.2; the Mac app's code did not change.
 
