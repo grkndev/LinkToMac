@@ -938,7 +938,7 @@ bağlı Mac'e ≤ 10 sn'de doğrudan bağlanır, relay bırakılır; hotspot kap
 
 *(Sonuç, 2026-12-31: **geçti.** Normal Wi-Fi'da regresyon yok: `rejoin` 3/3 (3,9–4,3 sn, gidip gelme yok), `nomdns` (bildirim ve hatırlanan adres yolları, 4,0 sn), `cross2phone` ve `crossback2phone` (SHA-256 eşit, 19 MiB'tan sürdü). İlk tanışmada ≤ 10 sn hedefi 2b.4'e kalıyor.)*
 
-### [ ] 2b.4 İnternetsiz bulma
+### [x] 2b.4 İnternetsiz bulma
 
 **Amaç.** Mobil veri kapalıyken ya da relay hiç ayarlanmamışken hotspot'taki Mac'i bulmak; internet varken de ilk tanışmayı hızlandırmak (2b.3: 7–14 sn).
 *(Yeniden yazıldı, kullanıcı onaylı 2026-12-31: hotspot'un açıldığını öğrenmenin resmî yolu bulundu.)*
@@ -983,6 +983,10 @@ bütün internetsiz aramalar: 124/126. İlk koşudaki iki kaçırma yeniden üre
 
 *(Sıra değişikliği, kullanıcı onaylı 2026-12-31: normal Wi-Fi regresyonu (`rejoin`, `nomdns`, `cross2phone`, `crossback2phone`) ofis ağına bırakıldı, çünkü şu an uygun bir Wi-Fi yok. 2b.5 ve 2b.6'nın hotspot testleri
 bundan önce yapılabilir. **2b.4 bu regresyon geçmeden kapanmaz ve beta.2 çıkmaz.** Regresyon kod düzeltmesi gerektirirse 2b.6'nın etkilenen testleri tekrarlanır.)*
+
+*(Sonuç, 2026-12-31: **normal Wi-Fi regresyonu bugünkü kodla geçti**, <campus Wi-Fi> üzerinde: `rejoin` 3/3 (Wi-Fi geri geldikten 4,1–4,6 sn sonra, gidip gelme yok), `nomdns` (hatırlanan adresle 4,0 sn, sınır 8),
+`cross2phone` ve `crossback2phone` (QUIC 19 MiB'tan sürdü), SHA-256'lar eşit; test uygulamasının mobil verisi 161 MB. Kod düzeltmesi gerekmedi. **Bilinen açık not, kullanıcı onaylı:** internetsiz 126 aramanın
+2'sinde telefon Mac'i 15 sn içinde bulamadı (37 sn sonra kendiliğinden bağlandı); nedeni bilinmiyor, sonraki 123 aramada tekrarlamadı. Yeniden görülürse iki uçtan kayıtla incelenir.)*
 
 ### [x] 2b.5 Dokümantasyon
 
