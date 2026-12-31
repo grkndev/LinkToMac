@@ -978,6 +978,9 @@ internetsiz bağlantı 20 sn boyunca sabit; hotspot kapanınca arama ve adres de
 **neden bilinmiyor**. Sonraki ayrıntılı koşuda aynı arama üst üste 48/48 (≤ 1 sn) çalıştı, ardından Mac Wi-Fi menüsünden başka ağa geçtiği için kalanlar sayılmadı. Aşama, kaçan arama iki uçtan kayıtla
 incelenmeden ve değişen `ConnectionManager` için Wi-Fi regresyonu yeniden koşulmadan kapanmaz.)*
 
+*(Ara sonuç 3, 2026-12-31: iki uçtan kayıtlı koşu, mobil veri üç kez kapatılarak: adres unutulmuş + internet yok **75/75** (ortanca 0,16 sn, en yavaş 1,33 sn, sınır 15), hepsi mDNS ile. Mac hotspot'tayken yapılan
+bütün internetsiz aramalar: 124/126. İlk koşudaki iki kaçırma yeniden üretilemedi, nedeni bilinmiyor; o koşuda telefon 37 sn sonra kendiliğinden bağlandı. Kalan: normal Wi-Fi regresyonu.)*
+
 ### [ ] 2b.5 Dokümantasyon
 
 **Yapılacaklar.** `TECHNICAL.md` (§5.1 bağlantı seçimi, §5.6), `mobile/CLAUDE.md`, kök `CLAUDE.md`; `release-notes/v0.14.0-beta.2.md` (hotspot sınırı kalkar) ve `CHANGELOG.md`;
