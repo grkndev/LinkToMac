@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.14.0-beta.1 (unreleased)
+## v0.14.0-beta.1 (2026-12-31)
 
 Full notes: [`release-notes/v0.14.0-beta.1.md`](release-notes/v0.14.0-beta.1.md). **Both apps:** Android 0.13.0 → 0.14.0-beta.1, Mac 0.13.0 → 0.14.0-beta.1. Published as a GitHub pre-release, so existing installs are not offered it.
 
