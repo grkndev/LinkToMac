@@ -14,6 +14,15 @@
       android:taskAffinity=""
       android:excludeFromRecents="true"
       android:exported="true" />
+    <!-- Something moving for the encoder (stage 3.3). It handles the turn itself, so the pattern goes on. -->
+    <activity
+      android:name="expo.modules.selfadb.MotionActivity"
+      android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode"
+      android:launchMode="singleTop"
+      android:taskAffinity=""
+      android:excludeFromRecents="true"
+      android:exported="true" />
     <!-- The Mac's request is answered from a notification; the device script opens the same screen with `am start` (stage 3.2). -->
     <activity
       android:name="expo.modules.selfadb.quic.CastConsentActivity"

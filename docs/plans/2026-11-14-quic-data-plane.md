@@ -1101,23 +1101,41 @@ ekranı dışarıya kapalı, debug parçası yok.
 **Yapılırken eklenenler:** telefondan durdurunca bağlantı `q.end`'den 300 ms sonra kapanıyor (hemen kapanınca Mac "bağlantı koptu" sanıyordu); `q.end` LAN dışından gelirse Mac bunu kopma sayıyor. Yedekleme işareti testi
 (`theFlagIsSetAgain…`) yük altında kalıyordu: macOS işareti çağrıdan ~10 ms sonra yazıyor, test artık kısa süre bekliyor; uygulama değişmedi. Mac'teki Cast kutusunun görünümüne gözle bakılmadı.)*
 
-### [ ] 3.3 Encoder (Android)
+### [x] 3.3 Encoder (Android)
 
-**Amaç.** Düşük gecikmeli H.264 üretmek.
+**Amaç.** Düşük gecikmeli H.264 üretmek. Kareler bu aşamada telefonda üretilir ve ölçülür, Mac'e gitmez (3.4).
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-01.)*
+
+**Kararlar.**
+1. Mac'in isteği `q.req`'e girer: `codecs`, `fps`, `max_res` (kısa kenar, px). Üçü de isteğe bağlı; eksik ya da bozuk alan varsayılanla geçer (h264, 60, 1080), istek bu yüzden reddedilmez. Son söz telefonun.
+2. Mac h264, 1080, 60 ister. HEVC çalışır durumda ama istenmez; çözme gecikmesi 3.6'da ölçülünce karar verilir.
+3. Yayın sürerken telefonun ekranı kendiliğinden kapanmaz, kararır (`WAKE_LOCK`, normal izin).
+4. Ekranın güç tuşuyla kapanması yayını her Android sürümünde bitirir.
+5. Kodlayıcı hatası yayını temiz bitirir; kendiliğinden yeniden deneme 3.7'de.
 
 **Yapılacaklar.**
-0. *(3.2'den taşındı, 2027-01-01)* Mac'in istediği en büyük çözünürlük, kare hızı ve kodlayıcı listesinin telefona nasıl söyleneceği burada kararlaştırılır (`q.req` alanları `max_res`, `fps`, `codecs[]` ya da oturum stream'i), vektörleriyle birlikte.
-1. MediaCodec H.264 High, Surface girişi. `KEY_LOW_LATENCY=1`, `KEY_PRIORITY=0`, `KEY_PREPEND_HEADER_TO_SYNC_FRAMES=1`. *(0.12, 0.8 bulgu 72: bu kodlayıcılarda `FEATURE_LowLatency` desteklenmiyor, `KEY_LOW_LATENCY`/`KEY_PRIORITY` ölçülebilir etki yaratmıyor; zararsız.)* Kare hızı sınırı `max-fps-to-encoder` **`setFloat`** ile verilir: ekran 120 Hz üretir, `setInteger` yok sayılır ve kodlayıcıya 120,1 fps girer (medyan 25,7 vs 21,5 ms; bulgu 69).
-2. Uzun I-frame aralığı (10 sn); gerektiğinde `PARAMETER_KEY_REQUEST_SYNC_FRAME` ile anında keyframe.
-3. Statik ekran: `KEY_REPEAT_PREVIOUS_FRAME_AFTER=100 ms` tekrar kareleri yalnız **~1,2 sn (10 tekrar) boyunca** üretir, sonra akış durur (0.8 bulgu 71). Alıcı son kareyi tutar, oturum canlılığını QUIC keep-alive (5 sn) sağlar; ekran değişince akış kendiliğinden sürer (S2 ölçümü: boştan uyanma medyan 22,0 ms, en büyük 27,7). Tam statik ekrandan ani harekete geçiş Faz 3 cihaz testinde doğrulanır.
-4. Ekran döndüğünde ya da boyut değiştiğinde VirtualDisplay ve encoder yeniden kurulur; Mac'e `ConfigChange` gider (yeni çözünürlük/oran).
-5. HEVC opsiyonu **açık** (`codecs[]` ile pazarlık): Faz 0'da kodlama gecikmesi H.264 ile aynı (medyan 21,7 vs 22,2 ms, p99 42,5 vs 42,9; bulgu 73). HEVC **çözme** gecikmesi ölçülmedi (3.6'da ölçülür).
+1. MediaCodec H.264 High / HEVC Main, Surface girişi. `KEY_LOW_LATENCY=1`, `KEY_PRIORITY=0`, `KEY_PREPEND_HEADER_TO_SYNC_FRAMES=1` (0.8 bulgu 72: ilk ikisi ölçülebilir etki yapmıyor, zararsız). Kare hızı sınırı `max-fps-to-encoder`
+   **`setFloat`** ile (bulgu 69), isteğin 2 üstünde (60 için 62). `KEY_OPERATING_RATE=32767`; reddeden kodlayıcı bu anahtar olmadan bir kez daha açılır. I-frame aralığı 10 sn.
+2. `EncoderConfig` (saf): ekran + istek + kodlayıcı sınırları → boyut ve anahtarlar; oran korunur, büyütme yok.
+3. `ScreenEncoder`: sanal ekran + kodlayıcı, kare ve ayar alıcısı (`FrameSink`). Boyut değişince sanal ekran korunur (`resize` + `setSurface`), kodlayıcı yenilenir; API 34+ `onCapturedContentResize`, altında `DisplayListener`.
+4. `requestKeyFrame()` duran ekranda da sonuç verir: tekrar kareler ~1,2 sn sonra durur (bulgu 71), kare gelmezse sanal ekran yeniden çizdirilir.
+5. Kodlayıcı oturum açıldıktan sonra başlar. Saat `System.nanoTime()` (bulgu 68).
 
-**Dosyalar.** `quic/ScreenEncoder.kt`, `src/test/.../ScreenEncoderConfigTest.kt` (yalnız konfigürasyon üretimi saf Kotlin).
+**Dosyalar.** `protocol-vectors/quic-control.json`, `quic/QuicControl.kt`, `Quic/QuicControl.swift`, `quic/EncoderConfig.kt`, `quic/ScreenEncoder.kt`, `quic/EncodeStats.kt`, `quic/CaptureService.kt`, `quic/CastPrompt.kt`, `src/debug/`,
+`mobile/scripts/quic-device-test.sh castenc`.
 
-**Testler (beklenen sonuç).** Birim: verilen `max_res/fps/codecs` için üretilen `MediaFormat` anahtarları doğru; yeniden kurulum durum makinesi. Cihaz: 1080p60'ta 3 dk encode, medyan encode süresi 0.8'deki ölçümle uyumlu (medyan ≈ 22 ms, p99 ≈ 43 ms; kapı: medyan ≤ 30 ms), frame düşmesi yok; döndürme sonrası yeni `ConfigChange` üretilir.
+**Testler (beklenen sonuç).** Birim: vektörler iki dilde; `EncoderConfig` boyut ve anahtarları; yenileme kararı; `EncodeStats` (0.8'den). Cihaz: 3 dk 1080p60 medyan ≤ 30 ms (0.8: 22), 60 fps, düşen kare yok; duran ekranda tam kare
+≤ 200 ms; durandan harekete ilk kare ≤ 50 ms; 4 döndürmede birer yenileme, doğru boyut, akış ≤ 1 sn'de sürer; ekran zaman aşımından uzun bekleme; güç tuşu; HEVC 720p; sonunda ekran süresi eski hâlinde.
 
-**Bitti ölçütü.** Encoder kararlı, anahtar kare isteğine anında cevap veriyor.
+**Bitti ölçütü.** Encoder kararlı, anahtar kare isteğine duran ekranda da anında cevap veriyor.
+
+*(Sonuç, 2027-01-01, Galaxy S24 Ultra (Android 17) ve Mac Debug, <campus Wi-Fi>: **geçti.** Birim: JVM 473 (2 atlanan = elle kanıt), Mac 490, bun 152, Rust vektörleri 14, `lint`, `tsc`, log gizliliği 143 dosya. Cihaz (`quic-device-test.sh castenc`):
+3 dk 1080p60 medyan 14,5 ms, p99 35,2, 62 fps, düşen kare 0; duran ekranda tam kare 10/10, 75–103 ms; durandan harekete 15 deneme, medyan 21,7, en yavaş 30,6 ms; 4 döndürmede birer yenileme, 74–107 ms; 15 sn'lik ekran
+süresinde 40 sn sonra ekran açık, süre geri kondu; güç tuşunda Mac "Stopped on your phone.", kodlayıcı, sanal ekran ve wake lock gitti; HEVC 720p medyan 11,4 ms. Son parça (HEVC) ayrı koşuda: ilk koşuda onay verilmedi. `cast` senaryosunun
+otomatik yarısı da yeniden geçti.
+**Yapılırken öğrenilenler:** (a) duran ekranda yüzeyi aynı anda alıp vermek bazen hiçbir şey çizdirmiyor (5 istekten 1'i cevapsız kaldı); araya 20 ms kondu, tam kare gelene kadar yineleniyor. (b) Kare sınırı tam 60 iken 60 Hz'de çalışan
+ekranda karelerin %1–2'si atılıyordu; 62 ile binde 4–5'e indi, sıfırlanmadı (120 Hz'de 0). (c) `KEY_OPERATING_RATE=32767` üç turda, 120 ve 60 Hz'de her seferinde kazandı: durandan ilk kare ~35 yerine ~18 ms; 120 değerinin ölçülebilir etkisi yok.
+**Denenmeyenler:** anahtarı reddeden bir kodlayıcı (S24 reddetmiyor), pil tüketimi (3 dk'da sıcaklık artışı iki ayarda da 0,9 °C), başka bir telefon.)*
 
 ### [ ] 3.4 Framing ve akış kontrolü
 

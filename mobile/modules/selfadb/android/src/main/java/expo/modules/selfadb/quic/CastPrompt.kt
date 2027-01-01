@@ -18,7 +18,7 @@ import expo.modules.selfadb.R
  * QUIC session together so that neither outlives the other.
  *
  *   the Mac asks → [ask]: a notification → the user taps it → [CastConsentActivity] → Android's own consent → [consentResult]
- *     → [CaptureService] starts → the Mac's request is accepted → the session opens
+ *     → [CaptureService] starts → the Mac's request is accepted → the session opens → [ScreenEncoder] draws from the capture
  *
  * A notification and not the consent screen itself, because Android does not let an app that is not in front open an activity. The request
  * is accepted only once the capture really runs, so the Mac never opens a session for a screen that does not come.
@@ -31,12 +31,15 @@ class CastPrompt(
   private val answer: (yes: Boolean, tooLate: () -> Unit) -> Unit,
   /** Ends the session: the phone's user stopped sharing. */
   private val endSession: () -> Unit,
+  /** Where the encoded screen goes. */
+  private val picture: FrameSink,
 ) : CaptureService.Watcher {
   private enum class Phase { Idle, Asking, Starting, Sharing }
 
   private val main = Handler(Looper.getMainLooper())
   private var phase = Phase.Idle
   private var screen: CastConsentActivity? = null
+  private var encoder: ScreenEncoder? = null
 
   val isAsking: Boolean get() = phase == Phase.Asking
 
@@ -62,8 +65,38 @@ class CastPrompt(
     main.post {
       if (phase != Phase.Sharing) return@post
       phase = Phase.Idle
+      stopPicture()
       CaptureService.stop()
     }
+  }
+
+  /** Only now the encoder: before the session is open there is nowhere for a picture to go. */
+  fun sessionOpened(wish: VideoWish) {
+    main.post {
+      val projection = CaptureService.current
+      if (phase != Phase.Sharing || projection == null || encoder != null) return@post
+      // The encoder failing ends the sharing the way the user's stop does; trying again by itself comes with stage 3.7.
+      val fresh = ScreenEncoder(projection, context.resources.displayMetrics.densityDpi, wish, picture) { main.post { CaptureService.stop() } }
+      encoder = fresh
+      CaptureService.onScreenSize = fresh::screenIs
+      CaptureService.screenSize(context).let { fresh.screenIs(it.x, it.y) }
+    }
+  }
+
+  /** Whoever shows the picture needs a whole frame: it just began to watch, or it lost one. */
+  fun requestKeyFrame() {
+    main.post { encoder?.requestKeyFrame() }
+  }
+
+  /** Debug: see `ScreenEncoder.wishIs`. */
+  internal fun wishIs(wish: VideoWish) {
+    main.post { encoder?.wishIs(wish) }
+  }
+
+  private fun stopPicture() {
+    CaptureService.onScreenSize = null
+    encoder?.stop()
+    encoder = null
   }
 
   // ---- from the user ----
@@ -111,6 +144,7 @@ class CastPrompt(
       Phase.Starting -> refuse()
       Phase.Sharing -> {
         phase = Phase.Idle
+        stopPicture()
         endSession()
       }
       else -> {}

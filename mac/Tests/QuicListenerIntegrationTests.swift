@@ -415,7 +415,7 @@ struct QuicProductionClientIntegrationTests {
         h.server.request(.echo, onLan: true)
         var asked: String?
         #expect(waitFor(5) {
-            for case let .request(sid, kind) in h.actions.all where kind == .echo { asked = sid }
+            for case let .request(sid, kind, _) in h.actions.all where kind == .echo { asked = sid }
             return asked != nil
         })
         let sid = try #require(asked)
@@ -771,7 +771,7 @@ private final class PhoneSim: @unchecked Sendable {
     private func play() {
         var sid: String?
         _ = waitFor(10) {
-            for case let .request(requested, kind) in harness.actions.all where kind == .file { sid = requested }
+            for case let .request(requested, kind, _) in harness.actions.all where kind == .file { sid = requested }
             return sid != nil
         }
         guard let sid else { return end((false, "the Mac never asked for a file session")) }

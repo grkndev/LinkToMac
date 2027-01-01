@@ -76,6 +76,8 @@ hold no case tables of their own — so a rule changes by changing the file, and
   `a` is missing or not one of the five: ignored quietly so a newer peer can't break an older one) or `invalid` (+ the short `code`: `too-large`,
   `bad-json`, `sid`, `kind`, `reason`, `port`, `fp`, `tok`). `encode`: an action object and the exact string it must encode to — which must
   also parse back to the same action. The golden strings here are what makes the two encoders byte-identical.
+  The `video_wish_*` cases (stage 3.3): a `q.req` for `cast` / `cam` may say what picture is wanted (`codecs`, `fps`, `max_res` = the short side);
+  a missing or unusable field takes its default and never spoils the request.
 - **`channels`** — the first varint of every data stream names its channel: 1 file (bidi), 2 screen (uni), 3 camera (uni). `header`: the bytes a
   sender writes (the shortest varint) and the stream direction. `parse`: the first varint of `hex` as a receiver reads it — `channel` + `consumed`
   bytes, `unknown` (+ `value`: a well-formed varint naming no known channel) or `needMoreBytes`. All four QUIC varint lengths are read, a
@@ -106,7 +108,7 @@ The control plane of the QUIC data plane (stages 1.3–1.8) and of the file stre
 | Section | Pins | Cases (`kind`) | Run by |
 |---|---|---|---|
 | `constants` | `alpn` (`ltm/1`), `max_action_bytes` (4096), `accept_timeout_ms` (60000), `ws_file_limit_bytes` (1 GiB: Swift `FileFrame.maxTransferBytes` and Kotlin `FileFrame.MAX_TRANSFER_BYTES` must both equal it, which both suites now check), and the QUIC file stream's `file_header_max_bytes` (4096), `file_name_max_bytes` (200), `file_mime_max_bytes` (255), `file_first_byte_timeout_ms` (2000) and `file_size_max` (2^53 − 1), which all three suites check; `ws_chunk_bytes` (640 KiB) and `quic_block_bytes` (1 MiB), the two resume units | — (`values`) | Swift, Kotlin; the Rust core checks `alpn` |
-| `actions` | the five `q.*` actions inside a `cmd`: what parses, what is `invalid` (with a short `code`), what is `unknown` (ignored quietly), and the canonical encoding | `parse` (95), `encode` (15) | Swift, Kotlin |
+| `actions` | the five `q.*` actions inside a `cmd`: what parses, what is `invalid` (with a short `code`), what is `unknown` (ignored quietly), and the canonical encoding | `parse` (122), `encode` (16) | Swift, Kotlin |
 | `channels` | the first varint of a data stream (1 file / 2 screen / 3 camera): the bytes a sender writes and how a receiver reads any of the four varint lengths, an unknown value, or too few bytes | `header` (3), `parse` (16) | Swift, Kotlin, Rust (`tests/vectors.rs`) |
 | `stat` | the optional `caps` field of a `stat`: absent keeps what is known, an array sets it, offline clears it; `quicAvailable`; what a side advertises | `parse`, `sequence`, `available`, `advertise` | Swift, Kotlin |
 | `handshake` | who may send what, when (per side and per asker), including timeouts | `scenario` (29): `initial` phase, `steps` of `send` / `receive` / `tick` with `expect` and `then` | Swift, Kotlin |

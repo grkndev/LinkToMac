@@ -115,6 +115,9 @@ class QuicSession(val config: Config = Config()) {
   /** The kind of the session the MAC asked for and we accepted, else null (a session we asked for). */
   var requestedByMac: QuicKind? = null
     private set
+  /** The picture the Mac would like, when it asked for one and said so. */
+  var requestedVideo: VideoWish? = null
+    private set
   private var handshake: QuicHandshake? = null
   private var offerDeadlineMs = 0L
   private var connectDeadlineMs = 0L
@@ -162,6 +165,7 @@ class QuicSession(val config: Config = Config()) {
       val asked = QuicHandshake(QuicSide.PHONE, iRequested = false, sid = sid, nowMs = nowMs)
       handshake = asked
       requestedByMac = action.kind
+      requestedVideo = action.video
       if (needsUser) {
         state = State.AwaitingUser
         return out + Effect.AskUser(action.kind)

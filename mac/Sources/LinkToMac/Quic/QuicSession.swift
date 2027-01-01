@@ -116,7 +116,7 @@ final class QuicSession {
     /// session needs the same network).
     func receive(_ action: QuicAction, onLan: Bool, nowMs: Int64) -> [QuicEffect] {
         let out = tick(nowMs: nowMs)
-        if case let .request(requestSid, kind) = action {
+        if case let .request(requestSid, kind, _) = action {
             if isActive, requestSid.lowercased() == sid { return out }   // the same request delivered twice
             if let reason = QuicGate.refusal(active: isActive, onLan: onLan, kindSupported: config.supportedKinds.contains(kind)) {
                 return out + [.sendAction(.reject(sid: requestSid, reason: reason))]
@@ -158,7 +158,7 @@ final class QuicSession {
 
     /// The Mac asks for `kind` although a session of another kind may still be open: after a file the session stays for `idleMs`, and somebody
     /// who presses Cast in that time must not be told "busy". An idle one is ended first, one that carries a file (`transferring`) never.
-    func ask(_ kind: QuicKind, sid requestSid: String, transferring: Bool, onLan: Bool, nowMs: Int64) -> Ask {
+    func ask(_ kind: QuicKind, sid requestSid: String, video: VideoWish? = nil, transferring: Bool, onLan: Bool, nowMs: Int64) -> Ask {
         var effects = tick(nowMs: nowMs)
         guard onLan else { return .refused(.relay) }
         if isActive, self.kind != kind {
@@ -166,15 +166,15 @@ final class QuicSession {
             effects += finish(.localEnded)
         }
         if let reason = localRequestRefusal(kind, onLan: onLan) { return .refused(reason) }
-        return .asked(effects + request(kind, sid: requestSid, onLan: onLan, nowMs: nowMs))
+        return .asked(effects + request(kind, sid: requestSid, video: video, onLan: onLan, nowMs: nowMs))
     }
 
     /// The Mac asks the phone for a session (a later stage uses it). Nothing happens when it cannot be made (`localRequestRefusal`).
-    func request(_ kind: QuicKind, sid requestSid: String, onLan: Bool, nowMs: Int64) -> [QuicEffect] {
+    func request(_ kind: QuicKind, sid requestSid: String, video: VideoWish? = nil, onLan: Bool, nowMs: Int64) -> [QuicEffect] {
         guard localRequestRefusal(kind, onLan: onLan) == nil else { return [] }
         begin(kind, sid: requestSid, asker: true, nowMs: nowMs)
         state = .requested
-        return [.sendAction(.request(sid: sid, kind: kind))]
+        return [.sendAction(.request(sid: sid, kind: kind, video: video))]
     }
 
     private func begin(_ kind: QuicKind, sid requestSid: String, asker: Bool, nowMs: Int64) {

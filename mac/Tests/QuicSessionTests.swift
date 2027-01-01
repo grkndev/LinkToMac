@@ -437,7 +437,8 @@ import Testing
     @Test func theMacAsksForTheScreenButNeverServesOne() {
         let s = castReady()
         #expect(s.receive(request(.cast), onLan: true, nowMs: 0) == [.sendAction(.reject(sid: sid, reason: .unsupported))])
-        #expect(s.ask(.cast, sid: sid, transferring: false, onLan: true, nowMs: 0) == .asked([.sendAction(.request(sid: sid, kind: .cast))]))
+        let wish = VideoWish(codecs: [.hevc], fps: 30, maxRes: 720)
+        #expect(s.ask(.cast, sid: sid, video: wish, transferring: false, onLan: true, nowMs: 0) == .asked([.sendAction(.request(sid: sid, kind: .cast, video: wish))]))
         #expect(s.kind == .cast)
     }
 

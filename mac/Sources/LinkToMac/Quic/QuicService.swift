@@ -68,7 +68,7 @@ final class QuicService {
         guard let client else { return }
         guard let server = ensureServer() else {
             // No identity, no session: say so instead of leaving the phone waiting for an offer.
-            if case let .request(sid, _) = action { client.sendCommand(QuicControl.encode(.reject(sid: sid, reason: .busy))) }
+            if case let .request(sid, _, _) = action { client.sendCommand(QuicControl.encode(.reject(sid: sid, reason: .busy))) }
             return
         }
         // A `q.end` is judged by the link the phone is really on: its dead LAN socket still counts as connected for a while (stage 3.2).
@@ -83,7 +83,7 @@ final class QuicService {
         guard client.lanIsActive else { return cast.notStarted(.notReachable) }
         guard client.peerCaps.caps.contains(QuicCaps.q1) else { return cast.notStarted(.tooOld) }
         guard let server = ensureServer() else { return cast.notStarted(.ended("Could not connect to your phone.")) }
-        server.requestCast(onLan: true) { [weak self] answer in
+        server.requestCast(cast.wish, onLan: true) { [weak self] answer in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     switch answer {

@@ -834,9 +834,9 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
     enum CastAnswer: Equatable, Sendable { case asked, refused(QuicRejectReason), occupied }
 
     /// The Mac asks to see the phone's screen (stage 3.2). An idle file session makes room, a running transfer is left alone.
-    func requestCast(onLan: Bool, answer: @escaping @Sendable (CastAnswer) -> Void) {
+    func requestCast(_ wish: VideoWish, onLan: Bool, answer: @escaping @Sendable (CastAnswer) -> Void) {
         queue.async { [self] in
-            switch session.ask(.cast, sid: UUID().uuidString.lowercased(), transferring: listener.hasActiveFileTransfers || !activeSenders.isEmpty,
+            switch session.ask(.cast, sid: UUID().uuidString.lowercased(), video: wish, transferring: listener.hasActiveFileTransfers || !activeSenders.isEmpty,
                                onLan: onLan, nowMs: now()) {
             case let .asked(effects):
                 answer(.asked)

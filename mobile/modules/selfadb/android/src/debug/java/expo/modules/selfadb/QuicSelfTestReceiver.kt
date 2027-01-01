@@ -5,10 +5,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
 import androidx.core.content.ContextCompat
 import expo.modules.selfadb.quic.CaptureService
+import expo.modules.selfadb.quic.VideoCodec
+import expo.modules.selfadb.quic.VideoWish
 
 /**
  * Debug builds only (the `src/debug` source set): lets `mobile/scripts/quic-device-test.sh` start the on-device QUIC self-test with
@@ -50,10 +50,24 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
       ClipBus.log("capture-probe: capturing=${CaptureService.isCapturing}")
       return
     }
-    // A virtual display that draws nowhere: only a projection that has one is ended by the lock screen.
-    if (intent.action == "expo.modules.selfadb.CAPTURE_DISPLAY") {
-      probeDisplay = CaptureService.current?.createVirtualDisplay("ltm-probe", 320, 640, 160, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, null)
-      ClipBus.log("capture-probe: display=${probeDisplay != null}")
+    // Stage 3.3, the encoder: ask for a key frame, start measuring afresh, print what was measured (`--ez steady true`: a gap is a dropped frame).
+    if (intent.action == "expo.modules.selfadb.ENC_KEY") {
+      ClipForegroundService.instance?.encodeMeter?.keyAsked()
+      ClipForegroundService.instance?.castPrompt?.requestKeyFrame()
+      return
+    }
+    // `--es codec hevc --ei max_res 720 --ei fps 60`: another picture within the same consent, to compare settings.
+    if (intent.action == "expo.modules.selfadb.ENC_WISH") {
+      val codec = VideoCodec.values().firstOrNull { it.wire == intent.getStringExtra("codec") } ?: VideoCodec.H264
+      ClipForegroundService.instance?.castPrompt?.wishIs(VideoWish(listOf(codec), intent.getIntExtra("fps", 60), intent.getIntExtra("max_res", 1080)))
+      return
+    }
+    if (intent.action == "expo.modules.selfadb.ENC_MARK") {
+      ClipForegroundService.instance?.encodeMeter?.restart()
+      return
+    }
+    if (intent.action == "expo.modules.selfadb.ENC_STATS") {
+      ClipForegroundService.instance?.encodeMeter?.report(intent.getBooleanExtra("steady", false))
       return
     }
     // Presses a button of one of our own notifications, exactly as a tap does: `--ei id 1007 --es title Decline`.
@@ -126,10 +140,5 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
           .putExtra(ClipForegroundService.EXTRA_TAMPER, tamper),
       )
     }
-  }
-
-  private companion object {
-    /** Kept, or it would be released with the garbage. */
-    var probeDisplay: VirtualDisplay? = null
   }
 }

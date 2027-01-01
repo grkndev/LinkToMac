@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castenc|castenc2|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -78,6 +78,12 @@
 #             (no LAN, Decline, the Mac giving up, nobody answering for 60 s, a file under way), then what needs A PERSON AT THE PHONE: a
 #             notification on the Mac says each time what to tap (yes four times, no once, Android's own stop button once, unlock once).
 #             CAST_PART=auto or =user runs one half. About 6 minutes. Uses little mobile data (a few KB over the relay).
+#   castenc   (stage 3.3) the encoder, measured on the phone: ENC_SECONDS (default 180) of a moving 1080p60 pattern, key frames asked for on a still
+#             screen, still -> moving, four turns, a wait longer than the screen's timeout, the power key; then HEVC at 720. Two yeses on the phone
+#             and one unlock; nobody touches the phone in between. The screen timeout is set to 15 s for a moment and put back.
+#             ENC_PART=hevc runs the last part alone (one yes, half a minute).
+#   castenc2  (stage 3.3) within ONE yes: the moving screen, the key frames, the wake-ups and a panel at 60 Hz; with ENC_ROUNDS=2 also rounds of
+#             20 s each of h264 and hevc at 1080 and 720, with the panel's refresh rate beside them.
 #   castold   (stage 3.2) the same request to the RELEASED app on the phone (PKG_OLD, default com.grkndev.linktomac): the Mac says to update it.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
@@ -122,7 +128,11 @@ mac_locked() {
 let d = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
 print((d["CGSSessionScreenIsLocked"] as? Bool) == true ? "locked" : "unlocked")' 2>/dev/null | tail -1
 }
-phone_log() { "${ADB[@]}" logcat -d -s LinkToMac:I; }
+# The phone's own log buffer forgets within minutes on a busy phone: a long scenario streams our lines into a file instead (`stream_log`).
+STREAM=""; STREAM_FROM=1; STREAM_PID=""
+phone_log() { if [[ -n "$STREAM" ]]; then tail -n +"$STREAM_FROM" "$STREAM"; else "${ADB[@]}" logcat -d -s LinkToMac:I; fi; }
+stream_log() { STREAM="$(mktemp)"; "${ADB[@]}" logcat -c; "${ADB[@]}" logcat -s LinkToMac:I >"$STREAM" 2>/dev/null </dev/null & STREAM_PID=$!; }
+forget_log() { if [[ -n "$STREAM" ]]; then STREAM_FROM=$(( $(wc -l <"$STREAM") + 1 )); else "${ADB[@]}" logcat -c; fi; }
 keep_log() { phone_log >>"$LOG"; }
 wifi() { "${ADB[@]}" shell svc wifi "$1" >/dev/null 2>&1; }
 mobile_data() { "${ADB[@]}" shell svc data "$1" >/dev/null 2>&1; }
@@ -131,7 +141,9 @@ thaw() {
   [[ -n "$FROZEN_MAC" ]] && kill -CONT "$FROZEN_MAC" 2>/dev/null; FROZEN_MAC=""
   [[ -n "$FROZEN_PHONE" ]] && "${ADB[@]}" shell "run-as $PKG kill -CONT $FROZEN_PHONE" >/dev/null 2>&1; FROZEN_PHONE=""
 }
-restore_wifi() { thaw; wifi enable; mobile_data enable; }
+SCREEN_TIMEOUT=""
+screen_timeout_back() { [[ -n "$SCREEN_TIMEOUT" ]] && "${ADB[@]}" shell settings put system screen_off_timeout "$SCREEN_TIMEOUT" >/dev/null 2>&1; SCREEN_TIMEOUT=""; }
+restore_wifi() { thaw; [[ -n "$STREAM_PID" ]] && kill "$STREAM_PID" 2>/dev/null; screen_timeout_back; wifi enable; mobile_data enable; }
 trap restore_wifi EXIT
 wait_for_lan() { # up to 60 s
   for _ in $(seq 1 120); do phone_log | grep -q 'lan authenticated' && return 0; sleep 0.5; done
@@ -1299,7 +1311,7 @@ cast_line() { tail -n +"$CAST_FROM" "$MAC_LOG" | grep -o '\[CastTest\] .*' | tai
 cast_says() { # text, seconds: until the Mac says it (only what was said since cast_from counts)
   for _ in $(seq 1 $(($2 * 4))); do tail -n +"$CAST_FROM" "$MAC_LOG" | grep -qF "[CastTest] $1" && return 0; sleep 0.25; done; return 1
 }
-cast_ask() { "${ADB[@]}" logcat -c; cast_from; mac_url cast; }
+cast_ask() { forget_log; cast_from; mac_url "cast${CAST_QUERY:-}"; }
 phone_says() { for _ in $(seq 1 $(($2 * 4))); do phone_log | grep -qF "$1" && return 0; sleep 0.25; done; return 1; }
 notif_up() { "${ADB[@]}" shell cmd notification list | grep -qF "|$PKG|$1|"; }   # the ones that are up; dumpsys also lists those that are gone
 capture_up() { [[ -n "$("${ADB[@]}" shell dumpsys activity services "$PKG" | grep 'ServiceRecord.*CaptureService')" ]]; }
@@ -1379,6 +1391,115 @@ scenario_cast() {
   [[ "${CAST_PART:-}" == user ]] || cast_auto
   [[ "${CAST_PART:-}" == auto ]] || cast_user
   keep_log; "${ADB[@]}" shell svc power stayon false
+}
+
+# ---- stage 3.3: the encoder ----
+
+motion() { "${ADB[@]}" shell am start -n "$PKG/expo.modules.selfadb.MotionActivity" "$@" >/dev/null 2>&1; }
+enc() { debug_broadcast "expo.modules.selfadb.ENC_$1" "${@:2}"; }
+enc_configs() { phone_log | grep -c 'encoder: now '; }
+enc_config() { phone_log | grep -o 'encoder: now .*' | tail -1 | cut -c14-; }
+enc_stats() { # [--ez steady true]: what was measured since ENC_MARK
+  local n; n="$(phone_log | grep -c 'encoder: STATS')"; enc STATS "$@"
+  for _ in $(seq 1 20); do sleep 0.25; [[ "$(phone_log | grep -c 'encoder: STATS')" -gt "$n" ]] && break; done
+  phone_log | grep -o 'encoder: STATS .*' | tail -1
+}
+val() { sed -n "s/.* $2=\([0-9.-]*\).*/\1/p" <<<" $1 "; }
+num() { python3 -c "import sys; sys.exit(0 if $1 else 1)" 2>/dev/null; }
+
+enc_moving() { # seconds, label, frames in a hundred that may be lost (default 0): a steadily moving screen
+  local st; motion --es mode motion --es turn portrait; sleep 5; enc MARK; sleep "$1"; st="$(enc_stats --ez steady true)"; echo "   $2: $st"
+  num "$(val "$st" median) <= 30" && ok "$2: median $(val "$st" median) ms (limit 30)" || bad "$2: median '$(val "$st" median)' ms"
+  num "$(val "$st" fps) >= 59" && ok "$2: $(val "$st" fps) frames a second" || bad "$2: '$(val "$st" fps)' frames a second"
+  num "$(val "$st" dropped) <= ${3:-0} * $(val "$st" frames) / 100" && ok "$2: $(val "$st" dropped) frames dropped (limit ${3:-0} in a hundred, panel $(hz_now) Hz)" || bad "$2: $(val "$st" dropped) frames dropped (panel $(hz_now) Hz)"
+}
+
+enc_still() { # key frames asked for on a still screen, and the first frame after one
+  local i n ms before st
+  echo "-- a key frame asked for on a still screen"; motion --es mode still; sleep 4; n=0
+  for i in 1 2 3 4 5 6 7 8 9 10; do before="$(phone_log | grep -c 'encoder: key frame after')"; enc KEY; sleep $((2 + i % 3))
+    [[ "$(phone_log | grep -c 'encoder: key frame after')" -gt "$before" ]] || { bad "try $i: no key frame"; continue; }
+    ms="$(phone_log | grep -o 'encoder: key frame after [0-9]*' | tail -1 | grep -o '[0-9]*$')"; echo "   try $i: $ms ms"; [[ "$ms" -le 200 ]] && n=$((n + 1)) || bad "try $i: $ms ms (limit 200)"; done
+  [[ "$n" == 10 ]] && ok "10 of 10 key frames within 200 ms on a still screen"
+
+  echo "-- from still to moving"; motion --es mode still; sleep 3; enc MARK
+  for i in $(seq 1 15); do sleep 2.6; motion --es mode motion; sleep 0.6; motion --es mode still; done; sleep 1; st="$(enc_stats)"; echo "   woke $(val "$st" woke) times, median $(val "$st" wake_median) ms"
+  num "$(val "$st" woke) >= 15" || bad "only $(val "$st" woke) wake-ups were seen"; num "$(val "$st" slowest_wake) <= 50" && ok "the first frame after a still screen: slowest $(val "$st" slowest_wake) ms (limit 50)" || bad "the slowest first frame took $(val "$st" slowest_wake) ms"
+}
+
+enc_60hz() { # Android loses a few frames there whatever the encoder is told (stage 3.3)
+  local hz st
+  echo "-- a panel that runs at 60 Hz"; motion --es mode motion --ei hz 60; sleep 4; "${ADB[@]}" shell dumpsys gfxinfo "$PKG" reset >/dev/null; enc MARK; sleep 30; hz="$(hz_now)"; st="$(enc_stats --ez steady true)"
+  echo "   panel $hz Hz: fps $(val "$st" fps), median $(val "$st" median) ms, dropped $(val "$st" dropped) of $(val "$st" frames), the pattern itself was late $(late_draws) times"
+  num "$(val "$st" dropped) <= 0.01 * $(val "$st" frames)" && ok "less than one frame in a hundred is lost on a 60 Hz panel" || bad "$(val "$st" dropped) frames lost on a 60 Hz panel"
+}
+
+enc_hevc() { # what to ask the user: the Mac wishes for HEVC at 720
+  echo "-- HEVC at 720"; motion --es mode motion --es turn portrait; sleep 1
+  CAST_QUERY="?codecs=hevc,h264&max_res=720" cast_yes "$1" || return
+  phone_says 'encoder: now ' 10; [[ "$(enc_config)" == "hevc 720x1560 at 60 fps" ]] && ok "the Mac's wish is met: $(enc_config)" || bad "the encoder says '$(enc_config)'"
+  enc_moving 20 "HEVC 720" 1; mac_url cast-stop; within 5 capture_up >/dev/null && ok "stopped on the Mac" || bad "the capture goes on"; phone_says 'encoder: stopped' 5 && ok "the encoder is gone" || bad "the encoder still runs"
+  "${ADB[@]}" shell input keyevent HOME; keep_log
+}
+
+scenario_castenc() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon false
+  local st i n ms turn want before t0
+  stream_log
+  [[ "${ENC_PART:-all}" == hevc ]] && { enc_hevc "Tek onay: Şimdi başlat'a dokun"; return; }
+  motion --es mode motion --es turn portrait; sleep 1
+  cast_yes "1/2: Şimdi başlat'a dokun, sonra telefona dokunma" || return
+  phone_says 'encoder: now ' 10; [[ "$(enc_config)" == "h264 1080x2340 at 60 fps" ]] && ok "the encoder runs: $(enc_config)" || bad "the encoder says '$(enc_config)' (expected h264 1080x2340 at 60 fps on a 1440x3120 screen)"
+
+  t0="$(temperature)"; echo "-- a moving screen, ${ENC_SECONDS:-180} s"; enc_moving "${ENC_SECONDS:-180}" "1080p60"; echo "   the battery went from $t0 to $(temperature) degrees"
+
+  enc_still
+  enc_60hz
+
+  echo "-- four turns"; motion --es mode motion --ei hz 0; sleep 1
+  for turn in landscape portrait reverse portrait; do before="$(enc_configs)"; motion --es turn "$turn"; sleep 4
+    [[ "$turn" == portrait ]] && want="h264 1080x2340 at 60 fps" || want="h264 2340x1080 at 60 fps"
+    ms="$(phone_log | grep -o 'encoder: first frame [0-9]* ms' | tail -1 | grep -oE '[0-9]+')"
+    if [[ "$(enc_configs)" == $((before + 1)) && "$(enc_config)" == "$want" && "${ms:-9999}" -le 1000 ]]; then ok "$turn: one new encoder, $(enc_config), going on after $ms ms"; else bad "$turn: $(( $(enc_configs) - before )) new encoder(s), '$(enc_config)', after '${ms:-?}' ms"; fi; done
+
+  echo "-- longer than the screen's timeout"; motion --es mode still; SCREEN_TIMEOUT="$("${ADB[@]}" shell settings get system screen_off_timeout | tr -d '\r')"; "${ADB[@]}" shell settings put system screen_off_timeout 15000; sleep 40
+  "${ADB[@]}" shell dumpsys power | grep -q 'mWakefulness=Awake' && ok "the screen is still on after 40 s with a timeout of 15 s" || bad "the screen went off"
+  [[ "$(cast_line)" == Connected* ]] && ok "and the share goes on" || bad "the Mac says '$(cast_line)'"; want="$SCREEN_TIMEOUT"; screen_timeout_back
+  [[ "$("${ADB[@]}" shell settings get system screen_off_timeout | tr -d '\r')" == "$want" ]] && ok "the timeout is back at $want ms" || bad "the screen timeout was not put back"
+
+  echo "-- the power key"; "${ADB[@]}" shell input keyevent SLEEP; cast_over 'Stopped on your phone.' "screen off"; phone_says 'encoder: stopped' 5 && ok "the encoder is gone" || bad "the encoder still runs"
+  "${ADB[@]}" shell dumpsys display | grep -q 'link-to-mac' && bad "the virtual display is still there" || ok "the virtual display is gone"
+  "${ADB[@]}" shell dumpsys power | grep -q 'LinkToMac:screen-sharing.*ACQ\|SCREEN_DIM_WAKE_LOCK.*LinkToMac' && bad "the phone is still kept awake" || ok "the phone may sleep again"
+  keep_log; "${ADB[@]}" shell input keyevent WAKEUP; tell "Telefonun kilidini aç"; for _ in $(seq 1 120); do "${ADB[@]}" shell dumpsys window | grep -q 'isKeyguardShowing=false' && break; sleep 1; done; sleep 2; wait_for_lan_up 60
+
+  enc_hevc "2/2: Son kez Şimdi başlat'a dokun"
+}
+
+hz_now() { "${ADB[@]}" shell dumpsys display | grep -oE 'renderFrameRate [0-9.]+' | head -1 | cut -d' ' -f2 | cut -d. -f1; }
+late_draws() { "${ADB[@]}" shell dumpsys gfxinfo "$PKG" | grep -m1 'Number Missed Vsync' | grep -oE '[0-9]+'; }   # frames the pattern itself was late with
+temperature() { "${ADB[@]}" shell dumpsys battery | awk '/^ *temperature:/{printf "%.1f", $2/10; exit}'; }
+
+scenario_castenc2() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon usb
+  local round codec res st hz t0
+  stream_log; motion --es mode motion --es turn portrait --ei hz 0; sleep 1
+  cast_yes "Tek onay: Şimdi başlat'a dokun, sonra telefona dokunma" || return
+  phone_says 'encoder: now ' 10; t0="$(temperature)"
+  echo "-- a moving screen, ${ENC_SECONDS:-180} s"; enc_moving "${ENC_SECONDS:-180}" "1080p60"; echo "   the battery went from $t0 to $(temperature) degrees"
+  enc_still
+  enc_60hz
+  if [[ "${ENC_ROUNDS:-0}" -gt 0 ]]; then
+    echo "-- the settings side by side, 20 s each"; motion --es mode motion --ei hz 0; sleep 1
+    for round in $(seq 1 "$ENC_ROUNDS"); do for codec in h264 hevc; do for res in 1080 720; do
+      enc WISH --es codec "$codec" --ei max_res "$res" --ei fps 60; sleep 4; enc MARK; sleep 19; hz="$(hz_now)"; st="$(enc_stats --ez steady true)"
+      echo "   round $round, $codec $res, panel $hz Hz: fps $(val "$st" fps), median $(val "$st" median), p99 $(val "$st" p99), dropped $(val "$st" dropped), longest gap $(val "$st" gap) ms, $(val "$st" kbps) kbit/s"
+    done; done; done
+  fi
+  mac_url cast-stop; within 5 capture_up >/dev/null && ok "stopped on the Mac" || bad "the capture goes on"; "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false; keep_log
 }
 
 scenario_castold() {
@@ -1493,6 +1614,8 @@ case "$SCENARIO" in
   relaylimit) scenario_relaylimit ;;
   regress) scenario_regress ;;
   cast) scenario_cast ;;
+  castenc) scenario_castenc ;;
+  castenc2) scenario_castenc2 ;;
   castold) scenario_castold ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;

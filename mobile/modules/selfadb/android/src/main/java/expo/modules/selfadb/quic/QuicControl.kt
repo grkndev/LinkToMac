@@ -17,13 +17,33 @@ enum class QuicRejectReason(val wire: String) {
   RELAY("relay"), BUSY("busy"), DENIED("denied"), UNSUPPORTED("unsupported"), TIMEOUT("timeout"),
 }
 
+enum class VideoCodec(val wire: String) { H264("h264"), HEVC("hevc") }
+
+/**
+ * What the side that wants to see a picture asks for (stage 3.3), inside the `q.req` of a video kind. A wish, not a demand: the phone has the last
+ * word. Every field is optional on the wire and an unusable one takes its default, so a wish never spoils a request.
+ */
+data class VideoWish(
+  /** Best first, never empty. */
+  val codecs: List<VideoCodec> = listOf(VideoCodec.H264),
+  val fps: Int = 60,
+  /** The SHORT side in pixels: 1080 is "1080p" whichever way the phone is held. */
+  val maxRes: Int = 1080,
+) {
+  companion object {
+    val FPS = 1L..120L
+    val MAX_RES = 240L..4320L
+    val KINDS = setOf(QuicKind.CAST, QuicKind.CAM)
+  }
+}
+
 /** The Mac's answer to a request: where to connect (`port`), which certificate to pin (`fp`) and the one-time session token (`tok`). */
 data class QuicOffer(val sid: String, val port: Int, val fp: String, val tok: String)
 
 sealed class QuicAction {
   abstract val sid: String
 
-  data class Request(override val sid: String, val kind: QuicKind) : QuicAction()
+  data class Request(override val sid: String, val kind: QuicKind, val video: VideoWish? = null) : QuicAction()
   data class Accept(override val sid: String) : QuicAction()
   data class Offer(val offer: QuicOffer) : QuicAction() {
     override val sid: String get() = offer.sid
@@ -67,7 +87,7 @@ object QuicControl {
       "q.req" -> {
         val sid = sid(o) ?: return QuicParse.Invalid("sid")
         val kind = kind(o, allowEcho) ?: return QuicParse.Invalid("kind")
-        QuicParse.Action(QuicAction.Request(sid, kind))
+        QuicParse.Action(QuicAction.Request(sid, kind, videoWish(o, kind)))
       }
       "q.accept" -> QuicParse.Action(QuicAction.Accept(sid(o) ?: return QuicParse.Invalid("sid")))
       "q.end" -> QuicParse.Action(QuicAction.End(sid(o) ?: return QuicParse.Invalid("sid")))
@@ -94,7 +114,16 @@ object QuicControl {
    * validated values.
    */
   fun encode(action: QuicAction): String = when (action) {
-    is QuicAction.Request -> """{"a":"q.req","kind":"${action.kind.wire}","sid":"${action.sid.lowercase()}"}"""
+    is QuicAction.Request -> {
+      val sid = action.sid.lowercase()
+      when (val v = action.video) {
+        null -> """{"a":"q.req","kind":"${action.kind.wire}","sid":"$sid"}"""
+        else -> {
+          val codecs = v.codecs.joinToString(",") { "\"${it.wire}\"" }
+          """{"a":"q.req","codecs":[$codecs],"fps":${v.fps},"kind":"${action.kind.wire}","max_res":${v.maxRes},"sid":"$sid"}"""
+        }
+      }
+    }
     is QuicAction.Accept -> """{"a":"q.accept","sid":"${action.sid.lowercase()}"}"""
     is QuicAction.Offer -> {
       val o = action.offer
@@ -126,13 +155,28 @@ object QuicControl {
   }
 
   /** A JSON integer literal 1024..65535. Not a boolean, not a float (`53125.0` and `5.3125e4` are floats), not a string. */
-  private fun port(o: JSONObject): Int? {
-    val n = when (val v = o.opt("port")) {
+  private fun port(o: JSONObject): Int? = integer(o, "port", 1024L..65535L)
+
+  private fun integer(o: JSONObject, key: String, range: LongRange): Int? {
+    val n = when (val v = o.opt(key)) {
       is Int -> v.toLong()
       is Long -> v
       else -> return null
     }
-    return if (n in 1024L..65535L) n.toInt() else null
+    return if (n in range) n.toInt() else null
+  }
+
+  /** Null for a kind without a picture, and when none of the three fields is there: the defaults are then the receiver's to take. */
+  private fun videoWish(o: JSONObject, kind: QuicKind): VideoWish? {
+    if (kind !in VideoWish.KINDS || !(o.has("codecs") || o.has("fps") || o.has("max_res"))) return null
+    val default = VideoWish()
+    val asked = o.optJSONArray("codecs")
+    val codecs = (0 until (asked?.length() ?: 0)).mapNotNull { i -> VideoCodec.values().firstOrNull { it.wire == asked?.opt(i) as? String } }.distinct()
+    return VideoWish(
+      codecs = codecs.ifEmpty { default.codecs },
+      fps = integer(o, "fps", VideoWish.FPS) ?: default.fps,
+      maxRes = integer(o, "max_res", VideoWish.MAX_RES) ?: default.maxRes,
+    )
   }
 
   /** Exactly 64 lower-case hex characters (the SHA-256 of the Mac's certificate). */

@@ -10,13 +10,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.Point
 import android.graphics.drawable.Icon
+import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.view.Display
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import expo.modules.selfadb.ClipBus
@@ -44,11 +48,34 @@ class CaptureService : Service() {
      * virtual display: one that nobody draws from yet stays alive behind the lock screen.
      */
     override fun onStop() = end("stopped by the system")
+
+    /** Android 14+: the captured picture has this size now; also told once right after the capture begins. */
+    override fun onCapturedContentResize(width: Int, height: Int) {
+      onScreenSize?.invoke(width, height)
+    }
+  }
+
+  /** The same news before Android 14. */
+  private val rotation = object : DisplayManager.DisplayListener {
+    override fun onDisplayAdded(displayId: Int) {}
+    override fun onDisplayRemoved(displayId: Int) {}
+    override fun onDisplayChanged(displayId: Int) {
+      if (displayId == Display.DEFAULT_DISPLAY) screenSize(this@CaptureService).let { onScreenSize?.invoke(it.x, it.y) }
+    }
   }
 
   /**
-   * No picture is drawn from the projection yet, and then Android keeps it alive behind the lock screen (see [projectionCallback]): a phone
-   * put away right after the consent would stay ready to show its screen. So the screen going off ends it here.
+   * Somebody who watches from the Mac does not touch the phone, and its screen would go off by itself. It may dim. Only while sharing: switching the
+   * screen off by hand still ends it ([screenOff]).
+   */
+  @Suppress("DEPRECATION") // the window flag that replaces it needs a window, and a service has none
+  private val stayAwake by lazy {
+    getSystemService(PowerManager::class.java).newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "LinkToMac:screen-sharing").apply { setReferenceCounted(false) }
+  }
+
+  /**
+   * The phone was put away: sharing is over, on every Android version and whether or not a picture is drawn yet. Android itself does this only from
+   * version 15 on, only with a lock, and only for a projection with a virtual display (see [projectionCallback]).
    */
   private val screenOff = object : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) = end("the screen went off")
@@ -94,6 +121,8 @@ class CaptureService : Service() {
     }
     projection = granted
     ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
+    if (Build.VERSION.SDK_INT < 34) getSystemService(DisplayManager::class.java).registerDisplayListener(rotation, Handler(Looper.getMainLooper()))
+    stayAwake.acquire()
     ClipBus.log("capture: started")
     watcher?.onCaptureStarted()
   }
@@ -106,6 +135,8 @@ class CaptureService : Service() {
       ending.unregisterCallback(projectionCallback) // our own stop() must not come back as "stopped by the system"
       ending.stop()
       unregisterReceiver(screenOff)
+      getSystemService(DisplayManager::class.java).unregisterDisplayListener(rotation)
+      stayAwake.release()
     }
     ClipBus.log("capture: ended, $reason")
     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -147,6 +178,17 @@ class CaptureService : Service() {
   companion object {
     /** Who shares what is captured (`CastPrompt`). */
     var watcher: Watcher? = null
+
+    /** Who draws from the capture wants to know when the screen turns. Main thread. */
+    var onScreenSize: ((width: Int, height: Int) -> Unit)? = null
+
+    /** The whole screen in pixels, the way the phone is held now. */
+    fun screenSize(context: Context): Point {
+      val size = Point()
+      @Suppress("DEPRECATION")
+      context.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY).getRealSize(size)
+      return size
+    }
 
     private const val ACTION_START = "expo.modules.selfadb.CAPTURE_START"
     private const val ACTION_STOP = "expo.modules.selfadb.CAPTURE_STOP"

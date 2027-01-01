@@ -15,6 +15,8 @@ import expo.modules.selfadb.quic.QuicFileStream
 import expo.modules.selfadb.quic.QuicSession
 import expo.modules.selfadb.quic.SendStart
 import expo.modules.selfadb.quic.QuicTransport
+import expo.modules.selfadb.quic.VideoCodec
+import expo.modules.selfadb.quic.VideoWish
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -671,6 +673,7 @@ class QuicManagerTest {
       it.onAskUser = { kind -> told += "ask:${kind.wire}" }
       it.onStopAsking = { told += "stop" }
       it.onCastEnded = { told += "ended" }
+      it.onCastConnected = { wish -> told += "picture:${wish.codecs.joinToString { c -> c.wire }}@${wish.fps}/${wish.maxRes}" }
     }
   }
 
@@ -687,8 +690,20 @@ class QuicManagerTest {
     assertFalse(late)
     rig.manager.handle(offerFor(castSid))
     rig.transport.events!!.onConnected()
+    assertEquals(listOf("ask:cast", "stop", "picture:h264@60/1080"), rig.told)
     assertEquals(QuicSession.State.Connected, rig.manager.state)
     assertTrue("a file travels on the open share", rig.manager.ensureFileSession(0))
+  }
+
+  @Test fun theMacsWishReachesTheEncoderAndOnlyOnce() {
+    val rig = CastRig()
+    rig.manager.handle(QuicAction.Request(castSid, QuicKind.CAST, VideoWish(listOf(VideoCodec.HEVC), fps = 30, maxRes = 720)))
+    rig.manager.userAnswered(true)
+    rig.manager.handle(offerFor(castSid))
+    assertFalse("nothing to draw for before the session is open", rig.told.any { it.startsWith("picture") })
+    rig.transport.events!!.onConnected()
+    rig.transport.events!!.onConnected()
+    assertEquals(listOf("picture:hevc@30/720"), rig.told.filter { it.startsWith("picture") })
   }
 
   @Test fun aYesForARequestThatIsGoneIsReportedAsTooLate() {

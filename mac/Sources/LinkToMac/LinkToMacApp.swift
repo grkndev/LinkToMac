@@ -135,6 +135,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for url in urls where url.scheme == "linktomac" {
             switch url.host {
             case "cast", "cast-stop":   // stage 3.2: the Cast button, and the same button while it runs
+                // `linktomac://cast?codecs=hevc,h264&max_res=720&fps=30`: another wish for this one request (stage 3.3).
+                let asked = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                func value(_ key: String) -> String? { asked.first { $0.name == key }?.value }
+                var wish = VideoWish()
+                if let codecs = value("codecs")?.split(separator: ",").compactMap({ VideoCodec(rawValue: String($0)) }), !codecs.isEmpty { wish.codecs = codecs }
+                if let fps = value("fps").flatMap(Int.init) { wish.fps = fps }
+                if let maxRes = value("max_res").flatMap(Int.init) { wish.maxRes = maxRes }
+                client.cast?.wish = wish
                 if let cast = client.cast, cast.status.isRunning == (url.host == "cast-stop") { cast.toggle() }
             case "cancel-send": client.cancelOutgoing()
             case "cancel-receive": client.cancelIncoming()

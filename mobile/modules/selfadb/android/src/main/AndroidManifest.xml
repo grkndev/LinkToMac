@@ -43,6 +43,8 @@
     Android's own screen-capture dialog, once per session. CaptureService cannot run without it.
   -->
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+  <!-- The phone's screen stays on (dimmed) while it is shown on the Mac: nobody touches the phone then. Normal permission. -->
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
 
   <!-- mDNS discovery of _adb-tls-pairing / _adb-tls-connect via NsdManager -->
   <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />

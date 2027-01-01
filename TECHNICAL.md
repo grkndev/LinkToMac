@@ -1125,7 +1125,7 @@ the frame, not that the phone received it. The relay learns nothing: a `cmd` is 
 
 | `a` | Fields | Meaning |
 |---|---|---|
-| `q.req` | `sid`, `kind` | "open a session of this kind" (`cast`, `file`, `audio`, `cam`; `echo` only in a debug build) |
+| `q.req` | `sid`, `kind`, and for `cast` / `cam` optionally `codecs`, `fps`, `max_res` | "open a session of this kind" (`cast`, `file`, `audio`, `cam`; `echo` only in a debug build). The optional three are a wish (`max_res` = the picture's short side in pixels): a missing or bad one means the default (`h264`, 60, 1080) and never a refusal, and the phone has the last word |
 | `q.accept` | `sid` | the asked side agrees |
 | `q.offer` | `sid`, `port`, `fp`, `tok` | **always the Mac's**: where to connect (`port` 1024–65535), the SHA-256 fingerprint to pin (`fp`, 64 lower-case hex), the single-use session token (`tok`, unpadded base64url of 32 bytes) |
 | `q.reject` | `sid`, `reason` | `busy`, `relay`, `unsupported`, … |

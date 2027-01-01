@@ -47,6 +47,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import expo.modules.selfadb.quic.CastPrompt
+import expo.modules.selfadb.quic.EncodeMeter
 import expo.modules.selfadb.quic.FileTransportChoice
 import expo.modules.selfadb.quic.LanDoubt
 import expo.modules.selfadb.quic.LanWait
@@ -1769,8 +1770,11 @@ class ClipForegroundService : Service() {
 
   /** The Mac's request to see this screen: the question to the user, and the capture that follows a yes (stage 3.2). */
   val castPrompt: CastPrompt by lazy {
-    CastPrompt(this, answer = { yes, tooLate -> quicManager?.userAnswered(yes, tooLate) ?: tooLate() }, endSession = { quicManager?.end() })
+    CastPrompt(this, answer = { yes, tooLate -> quicManager?.userAnswered(yes, tooLate) ?: tooLate() }, endSession = { quicManager?.end() }, picture = encodeMeter)
   }
+
+  /** What the screen's encoder delivers is measured, not sent: the stream comes with stage 3.4, and until then only debug builds share a screen. */
+  internal val encodeMeter by lazy { EncodeMeter({ ClipBus.log(it) }) }
 
   private fun quic(): QuicManager = quicManager ?: synchronized(this) {
     quicManager ?: QuicManager.create(
@@ -1789,6 +1793,7 @@ class ClipForegroundService : Service() {
       manager.onMacRequestAccepted = { kind -> if (debuggable && kind == QuicKind.ECHO) QuicSelfTest(manager, ClipBus::log).attach() }
       manager.onAskUser = { castPrompt.ask() }
       manager.onStopAsking = { castPrompt.stopAsking() }
+      manager.onCastConnected = { wish -> castPrompt.sessionOpened(wish) }
       manager.onCastEnded = { castPrompt.sessionEnded() }
       // The files the Mac pushes over QUIC: the receiver decides, the manager answers the core.
       manager.files = QuicFileInbound(quicFileReceiver, manager, quicFileExecutor, quicFileListener) { ClipBus.log(it) }.also { quicInbound = it }

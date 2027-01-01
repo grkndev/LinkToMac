@@ -86,6 +86,9 @@ class QuicManager(
   @Volatile var onAskUser: ((QuicKind) -> Unit)? = null
   @Volatile var onStopAsking: (() -> Unit)? = null
 
+  /** The session the Mac asked the screen for is open: the picture may start, as the Mac would like it (stage 3.3). On the manager's thread. */
+  @Volatile var onCastConnected: ((VideoWish) -> Unit)? = null
+
   /** A session the Mac asked the screen for is over (stage 3.2). Apart from [onEnded], which the debug self-test takes for itself. */
   @Volatile var onCastEnded: (() -> Unit)? = null
 
@@ -298,8 +301,10 @@ class QuicManager(
         QuicSession.Effect.StopAsking -> onStopAsking?.invoke()
       }
     }
+    val opened = session.state == QuicSession.State.Connected && state != QuicSession.State.Connected
     state = session.state
     requestedByMac = session.requestedByMac
+    if (opened && requestedByMac == QuicKind.CAST) onCastConnected?.invoke(session.requestedVideo ?: VideoWish())
     if (state != QuicSession.State.Connected) stats = null
     describe(state)?.let { lastOutcome = it }
     // A caller waiting for a session hears the end of the wait: open (true) or over before it opened (false).

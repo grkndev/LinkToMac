@@ -18,6 +18,9 @@ final class CastController {
         didSet { if status != oldValue { statusChanged() } }
     }
 
+    /// What is asked for. HEVC waits for stage 3.6, which measures how fast the Mac decodes it.
+    @ObservationIgnored var wish = VideoWish()
+
     @ObservationIgnored var onStart: (() -> Void)?
     @ObservationIgnored var onStop: (() -> Void)?
     @ObservationIgnored private var timer: Task<Void, Never>?
