@@ -1064,29 +1064,49 @@ bizim Stop'umuz, Android'in kendi durdurma düğmesi ve ekran kilidi (1 sn) yaka
 (2) Android bildirim panelinde kendi durdurma düğmesini de gösteriyor, bizim Stop'umuz onun yanında ikinci düğme oluyor: gerekli mi, 3.2'de karar verilir. Bizim Stop'umuz debug komutuyla, bildirimin kendi eylemi
 tetiklenerek denendi.)*
 
-### [ ] 3.2 Oturum ve izin akışı
+### [x] 3.2 Oturum ve izin akışı
 
-**Amaç.** Mac'in ekran yansıtma isteği → telefonda bildirim → kullanıcı onayı → oturum.
+**Amaç.** Mac'in ekran yansıtma isteği → telefonda bildirim → kullanıcı onayı → oturum. Görüntü yok (3.3–3.6).
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-01.)*
+
+**Kararlar.**
+1. Cast, faz bitene kadar **yalnız debug derlemelerde**: release'de Mac düğmesi "Soon" kalır, telefon isteği `unsupported` ile reddeder.
+2. Boşta duran `file` oturumunu Mac kapatıp `cast` ister; gerçekten bir dosya gidiyorsa aktarım bozulmaz, istek açık mesajla yapılmaz. Yayın açıkken dosyalar aynı oturumdan gider.
+3. Onay penceresi yalnız tüm ekranı sunar; "tek uygulama" 3.7'de.
+4. `max_res`, `fps`, `codecs` bu aşamada `q.req`'e **girmez**, onları kullanan kodla birlikte 3.3'te tasarlanır. Tel biçimi değişmez.
+5. Bizim bildirimimizdeki Stop yalnız API 36 altında: üstünde Android kendi düğmesini gösterir.
+6. Görüntü başlamadan ekran kapanırsa yakalama biter (3.1 bulgusu: kilit, sanal ekranı olmayan yakalamayı durdurmuyor).
 
 **Yapılacaklar.**
-1. Mac `cmd` ile `q.req {kind:"cast", max_res, fps, codecs[]}` gönderir. Aktif link LAN-direct değilse telefon `q.reject {reason:"relay"}` döner; Mac "aynı Wi-Fi gerekli" der.
-2. Telefon bir bildirim gösterir; dokununca `createScreenCaptureIntent()` onay penceresi (şeffaf activity) açılır. Onaydan sonra telefon isteği kabul eder (`q.accept`), Mac `q.offer` gönderir, QUIC oturumu açılır. Arka plandan activity açma kısıtı nedeniyle bildirim dokunuşu zorunlu.
-3. Onaydan sonra `mediaProjection` tipli servis başlatılır; `createVirtualDisplay`'den **önce** `MediaProjection.Callback` kaydedilir; kullanıcı durum çubuğundan durdurursa `onStop` → `q.end`.
-4. Onay penceresinde "tek uygulama" seçilirse çözünürlük/oran değişir; pipeline buna dayanıklı olmalı (3.7).
-5. Mac, telefon 5 sn içinde cevap vermezse "Telefonda Link To Mac'i aç" ipucunu gösterir; toplam bekleme 60 sn sonra `timeout` ile bırakılır.
-6. **Sonlandırma yönü (0.3 bulgu 5):** Mac yayını kapattığında (pencere, düğme, Unpair) bağlantıyı kendisi kapatmaya güvenmez; `q.end` `cmd` + oturum stream'inde `END\n` ile telefona söyler ve **telefon** bağlantıyı kapatıp yakalamayı durdurur. Telefon yönündeki sonlandırma (durum çubuğu, `onStop`) zaten telefonun kendi kapatmasıdır. Yayın stream'leri hep telefon tarafından başlatıldığı için 0.3'teki fazladan sunucu stream'inden etkilenmez.
+1. Telefon: `QuicSession`'a `AwaitingUser`, `consentKinds`, `AskUser` / `StopAsking`, `userAnswered`. Ret `denied`, cevapsızlık 60 sn'de `timeout`; `q.end` soruyu kapatır. `CastPrompt`: yüksek önemli bildirim (1007, **Decline**),
+   yakalama ile oturumu birbirine bağlar. `CastConsentActivity`: bildirim dokunuşuyla açılır (arka plandan activity açma kısıtı), istek düşerse kapanır.
+2. Sıra: onay → `CaptureService.start` → yakalama başladı → `q.accept`. Başlamazsa `denied`; onay geç kalırsa yakalama hemen bırakılır.
+3. Mac: oturum türünü bilir, `cast` için 30 sn boşta kuralı yok (duran ekran veri üretmez; kopmayı QUIC keep-alive yakalar). `QuicServer.requestCast`, `CastStatus` (saf cümleler), `CastController` (istek, durdurma, 5 sn sonra
+   ipucu), Overview'daki "Cast Screen" kutusu.
+4. **Sonlandırma yönü (0.3 bulgu 5):** Mac kapattığında `q.end` `cmd` + oturum stream'inde `END\n`; bağlantıyı **telefon** kapatır ve yakalamayı durdurur. Telefon yönündeki sonlandırma telefonun kendi kapatmasıdır.
 
-**Dosyalar.** `quic/CastConsentActivity.kt`, `quic/CaptureService.kt`, `quic/QuicManager.kt`, Mac `Quic/CastController.swift`, Mac "Cast screen" düğmesi (dashboard).
+**Dosyalar.** `quic/QuicSession.kt`, `quic/QuicManager.kt`, `quic/CastPrompt.kt`, `quic/CastConsentActivity.kt`, `quic/CaptureService.kt`; Mac `Quic/QuicSession.swift`, `Quic/QuicListener.swift`, `Quic/CastStatus.swift`,
+`Quic/CastController.swift`, `OverviewPage.swift`; `mobile/scripts/quic-device-test.sh cast`.
 
-**Testler (beklenen sonuç).** Durum makinesi birim testi (Kotlin ve Swift): `idle → requested → consent → accepted → offered → streaming → ended`, `reject relay`, 5 sn ipucu, 60 sn zaman aşımı, onay verilmeden `q.end`. Cihaz: bildirim → onay → bağlantı kurulur; durum çubuğundan durdurma Mac'te "yayın durdu" gösterir; onay verilmezse Mac zaman aşımı mesajı gösterir; Mac penceresi kapatılınca telefon ≤ 2 sn içinde yakalamayı durdurur ve QUIC bağlantısını kapatır.
+**Testler (beklenen sonuç).** Birim: Kotlin sorma / evet / hayır / 60 sn sınırı / Mac'in vazgeçmesi / yinelenen istek / bağlantı kopması / geç onay / beklerken dosya isteği; Swift `cast` 30 sn'de kapanmaz `file` kapanır, boşta dosya oturumunun
+yerini alma, her bitişin cümlesi. Cihaz: onayla oturum açılır; 40 sn boşta açık kalır; yayında iki yönde dosya; Mac'ten durdurma ≤ 2 sn; telefondan durdurma Mac'te görünür; Decline ve iptal; 60 sn cevapsız; Mac'in vazgeçmesi ≤ 2 sn'de
+soruyu kaldırır; onaydan sonra ekran kapanınca biter; Wi-Fi kapanınca iki uç da biter, Wi-Fi yokken istek telefona gitmez; dosyadan hemen sonra istek çalışır, dosya giderken açıkça reddedilir; beta.2 telefonda "güncelle" mesajı.
 
 **Bitti ölçütü.** İstek → onay → QUIC oturumu zinciri çalışıyor; durdurma iki yönde temiz.
+
+*(Sonuç, 2027-01-01, Galaxy S24 Ultra (Android 17) ve Mac Debug, <campus Wi-Fi>: **geçti.** Birim: JVM 447 (2 atlanan = elle kanıt), Mac 490, bun 148, `lint`, `tsc`, log gizliliği 139 dosya. Cihaz (`quic-device-test.sh cast`, `castold`): dosyadan
+hemen sonra istek boşta oturumun yerini aldı; 42 sn boşta açık kaldı; yayında iki yönde 50 MB, SHA-256 eşit; Mac'ten durdurma 0,5 sn; telefondan durdurma, iptal, Decline, ekran kapanması ve Wi-Fi kopması Mac'te doğru cümleyle
+göründü; Mac vazgeçince Android'in onay penceresi 0,1–0,4 sn'de kapandı; 60 sn cevapsızda iki taraf da bıraktı; dosya giderken istek geri çevrildi, 300 MB sağlam; beta.2 telefonda "güncelle" mesajı. Release manifest'te onay
+ekranı dışarıya kapalı, debug parçası yok.
+**Yapılırken eklenenler:** telefondan durdurunca bağlantı `q.end`'den 300 ms sonra kapanıyor (hemen kapanınca Mac "bağlantı koptu" sanıyordu); `q.end` LAN dışından gelirse Mac bunu kopma sayıyor. Yedekleme işareti testi
+(`theFlagIsSetAgain…`) yük altında kalıyordu: macOS işareti çağrıdan ~10 ms sonra yazıyor, test artık kısa süre bekliyor; uygulama değişmedi. Mac'teki Cast kutusunun görünümüne gözle bakılmadı.)*
 
 ### [ ] 3.3 Encoder (Android)
 
 **Amaç.** Düşük gecikmeli H.264 üretmek.
 
 **Yapılacaklar.**
+0. *(3.2'den taşındı, 2027-01-01)* Mac'in istediği en büyük çözünürlük, kare hızı ve kodlayıcı listesinin telefona nasıl söyleneceği burada kararlaştırılır (`q.req` alanları `max_res`, `fps`, `codecs[]` ya da oturum stream'i), vektörleriyle birlikte.
 1. MediaCodec H.264 High, Surface girişi. `KEY_LOW_LATENCY=1`, `KEY_PRIORITY=0`, `KEY_PREPEND_HEADER_TO_SYNC_FRAMES=1`. *(0.12, 0.8 bulgu 72: bu kodlayıcılarda `FEATURE_LowLatency` desteklenmiyor, `KEY_LOW_LATENCY`/`KEY_PRIORITY` ölçülebilir etki yaratmıyor; zararsız.)* Kare hızı sınırı `max-fps-to-encoder` **`setFloat`** ile verilir: ekran 120 Hz üretir, `setInteger` yok sayılır ve kodlayıcıya 120,1 fps girer (medyan 25,7 vs 21,5 ms; bulgu 69).
 2. Uzun I-frame aralığı (10 sn); gerektiğinde `PARAMETER_KEY_REQUEST_SYNC_FRAME` ile anında keyframe.
 3. Statik ekran: `KEY_REPEAT_PREVIOUS_FRAME_AFTER=100 ms` tekrar kareleri yalnız **~1,2 sn (10 tekrar) boyunca** üretir, sonra akış durur (0.8 bulgu 71). Alıcı son kareyi tutar, oturum canlılığını QUIC keep-alive (5 sn) sağlar; ekran değişince akış kendiliğinden sürer (S2 ölçümü: boştan uyanma medyan 22,0 ms, en büyük 27,7). Tam statik ekrandan ani harekete geçiş Faz 3 cihaz testinde doğrulanır.

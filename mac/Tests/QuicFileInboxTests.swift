@@ -107,7 +107,14 @@ import Testing
         values.isExcludedFromBackup = false
         try url.setResourceValues(values)
         _ = await offer(r, header(id: "22222222", size: 10))
-        #expect(try r.qpartDir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+        // Looked for on the disk, and for a moment: under load macOS writes the mark shortly AFTER `setResourceValues` has returned, and
+        // `resourceValues` goes on answering with the `false` from above.
+        var marked = false
+        for _ in 0 ..< 200 where !marked {
+            marked = getxattr(r.qpartDir.path, "com.apple.metadata:com_apple_backup_excludeItem", nil, 0, 0, 0) > 0
+            if !marked { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        #expect(marked)
     }
 
     @Test func theDefaultFolderIsUnderApplicationSupportNotTemporary() {

@@ -5,15 +5,19 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import expo.modules.selfadb.ClipBus
 import expo.modules.selfadb.R
@@ -42,6 +46,14 @@ class CaptureService : Service() {
     override fun onStop() = end("stopped by the system")
   }
 
+  /**
+   * No picture is drawn from the projection yet, and then Android keeps it alive behind the lock screen (see [projectionCallback]): a phone
+   * put away right after the consent would stay ready to show its screen. So the screen going off ends it here.
+   */
+  private val screenOff = object : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) = end("the screen went off")
+  }
+
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onCreate() {
@@ -65,6 +77,7 @@ class CaptureService : Service() {
       // SecurityException without consent, ForegroundServiceStartNotAllowedException from the background.
       ClipBus.log("capture: Android refused the service (${e.javaClass.simpleName})")
       stopSelf()
+      watcher?.onCaptureEnded()
       return
     }
     val granted = try {
@@ -80,7 +93,9 @@ class CaptureService : Service() {
       return
     }
     projection = granted
+    ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
     ClipBus.log("capture: started")
+    watcher?.onCaptureStarted()
   }
 
   /** The one way out. Safe to call twice. */
@@ -90,10 +105,12 @@ class CaptureService : Service() {
     if (ending != null) {
       ending.unregisterCallback(projectionCallback) // our own stop() must not come back as "stopped by the system"
       ending.stop()
+      unregisterReceiver(screenOff)
     }
     ClipBus.log("capture: ended, $reason")
     stopForeground(STOP_FOREGROUND_REMOVE)
     stopSelf()
+    watcher?.onCaptureEnded()
   }
 
   override fun onDestroy() {
@@ -105,20 +122,32 @@ class CaptureService : Service() {
   private fun buildNotification(): Notification {
     getSystemService(NotificationManager::class.java)
       .createNotificationChannel(NotificationChannel(CHANNEL, "Screen sharing", NotificationManager.IMPORTANCE_LOW))
-    val stop = PendingIntent.getService(
-      this, 0, Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
-    return Notification.Builder(this, CHANNEL)
+    val builder = Notification.Builder(this, CHANNEL)
       .setContentTitle("Sharing your screen")
       .setContentText("Your Mac can see what is on this phone")
       .setSmallIcon(R.drawable.ic_stat_link)
       .setOngoing(true)
-      .addAction(Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_stat_link), "Stop", stop).build())
-      .build()
+    // From Android 16 on the system shows a stop button of its own, in the status bar and right next to this notification.
+    if (Build.VERSION.SDK_INT < 36) {
+      val stop = PendingIntent.getService(
+        this, 0, Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+      builder.addAction(Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_stat_link), "Stop", stop).build())
+    }
+    return builder.build()
+  }
+
+  /** Told on the main thread. An end also follows a start that failed, and may come twice. */
+  interface Watcher {
+    fun onCaptureStarted()
+    fun onCaptureEnded()
   }
 
   companion object {
+    /** Who shares what is captured (`CastPrompt`). */
+    var watcher: Watcher? = null
+
     private const val ACTION_START = "expo.modules.selfadb.CAPTURE_START"
     private const val ACTION_STOP = "expo.modules.selfadb.CAPTURE_STOP"
     private const val EXTRA_RESULT = "result"
@@ -158,6 +187,7 @@ class CaptureService : Service() {
         )
       } catch (e: Exception) {
         ClipBus.log("capture: could not start the service (${e.javaClass.simpleName})")
+        watcher?.onCaptureEnded()
       }
     }
 

@@ -653,4 +653,85 @@ class QuicManagerTest {
     val log = rig.logs.joinToString("\n")
     for (secret in listOf("payroll", "Secret", "0a1b2c3d", "xlsx")) assertFalse("the log must not hold $secret", log.contains(secret))
   }
+
+  // ---- the Mac asks for the screen (stage 3.2) ----
+
+  private class CastRig {
+    var clock = 0L
+    val sent = mutableListOf<QuicAction>()
+    val logs = mutableListOf<String>()
+    val told = mutableListOf<String>()
+    val waiting = mutableListOf<Pair<Long, Runnable>>()
+    val transport = FakeTransport()
+    val manager = QuicManager(
+      transport = transport, sendAction = { sent += it }, lanHost = { "192.168.1.10" }, onLan = { true },
+      supportedKinds = setOf(QuicKind.FILE), autoAcceptKinds = setOf(QuicKind.FILE), consentKinds = setOf(QuicKind.CAST),
+      log = { logs += it }, post = { it.run() }, ticker = ManualTicker(), now = { clock }, later = { ms, task -> waiting += ms to task },
+    ).also {
+      it.onAskUser = { kind -> told += "ask:${kind.wire}" }
+      it.onStopAsking = { told += "stop" }
+      it.onCastEnded = { told += "ended" }
+    }
+  }
+
+  private val castSid = "00000000-0000-4000-8000-0000000000ca"
+
+  @Test fun theUserIsAskedOnceAndTheYesOpensTheSession() {
+    val rig = CastRig()
+    rig.manager.handle(QuicAction.Request(castSid, QuicKind.CAST))
+    assertEquals(listOf("ask:cast"), rig.told)
+    assertTrue(rig.sent.isEmpty())
+    var late = false
+    rig.manager.userAnswered(true) { late = true }
+    assertEquals(listOf<QuicAction>(QuicAction.Accept(castSid)), rig.sent)
+    assertFalse(late)
+    rig.manager.handle(offerFor(castSid))
+    rig.transport.events!!.onConnected()
+    assertEquals(QuicSession.State.Connected, rig.manager.state)
+    assertTrue("a file travels on the open share", rig.manager.ensureFileSession(0))
+  }
+
+  @Test fun aYesForARequestThatIsGoneIsReportedAsTooLate() {
+    val rig = CastRig()
+    rig.manager.handle(QuicAction.Request(castSid, QuicKind.CAST))
+    rig.manager.handle(QuicAction.End(castSid))
+    var late = false
+    rig.manager.userAnswered(true) { late = true }
+    assertTrue(late)
+    assertEquals(listOf("ask:cast", "stop", "ended"), rig.told)
+    assertTrue(rig.sent.isEmpty())
+  }
+
+  @Test fun aFileWhileTheUserIsAskedDoesNotWaitForTheAnswer() {
+    val rig = CastRig()
+    rig.manager.handle(QuicAction.Request(castSid, QuicKind.CAST))
+    assertFalse(rig.manager.ensureFileSession(5_000))
+    assertEquals(QuicSession.State.AwaitingUser, rig.manager.state)
+  }
+
+  @Test fun stoppingHereTellsTheMacFirstAndClosesAMomentLater() {
+    val rig = CastRig()
+    rig.manager.handle(QuicAction.Request(castSid, QuicKind.CAST))
+    rig.manager.userAnswered(true)
+    rig.manager.handle(offerFor(castSid))
+    rig.transport.events!!.onConnected()
+    rig.manager.end()
+    assertEquals(QuicAction.End(castSid), rig.sent.last())
+    assertFalse("closed at once", rig.transport.calls.any { it.startsWith("close") })
+    val (delay, task) = rig.waiting.single()
+    assertEquals(300L, delay)
+    task.run()
+    assertEquals("close:7:0", rig.transport.calls.last())
+    assertEquals("ended", rig.told.last())
+  }
+
+  @Test fun nothingTheShareLogsNamesTheSessionOrTheMac() {
+    val rig = CastRig()
+    rig.manager.handle(QuicAction.Request(castSid, QuicKind.CAST))
+    rig.manager.userAnswered(true)
+    rig.manager.handle(offerFor(castSid))
+    rig.transport.events!!.onConnected()
+    rig.manager.end()
+    for (secret in listOf(castSid, host, fp, tok, port.toString())) assertFalse(rig.logs.any { secret in it })
+  }
 }

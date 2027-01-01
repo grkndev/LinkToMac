@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -74,6 +74,11 @@
 #   regress   (stage 2.11) what QUIC must not have broken: clipboard text both ways, a clipboard image, a mirrored notification, the battery.
 #             It overwrites both clipboards.
 #   MEM=1 with send2mac / send2phone samples both apps' memory every 5 s and fails when it grows; STAGE_DIR=<dir> stages big files on another disk.
+#   cast      (stage 3.2) seeing the phone's screen: the request, the user's consent and every way to end it; no picture yet. First what needs nobody
+#             (no LAN, Decline, the Mac giving up, nobody answering for 60 s, a file under way), then what needs A PERSON AT THE PHONE: a
+#             notification on the Mac says each time what to tap (yes four times, no once, Android's own stop button once, unlock once).
+#             CAST_PART=auto or =user runs one half. About 6 minutes. Uses little mobile data (a few KB over the relay).
+#   castold   (stage 3.2) the same request to the RELEASED app on the phone (PKG_OLD, default com.grkndev.linktomac): the Mac says to update it.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
 #
@@ -1287,6 +1292,102 @@ scenario_folder2phone() {
   "${ADB[@]}" shell "rm -f '$DOWNLOADS/$dir'/file-*.bin; rmdir '$DOWNLOADS/$dir'" >/dev/null 2>&1
 }
 
+# ---- stage 3.2: the phone's screen ----
+
+cast_from() { CAST_FROM=$(( $(MAC_LOG_LINES) + 1 )); }
+cast_line() { tail -n +"$CAST_FROM" "$MAC_LOG" | grep -o '\[CastTest\] .*' | tail -1 | cut -c12-; }
+cast_says() { # text, seconds: until the Mac says it (only what was said since cast_from counts)
+  for _ in $(seq 1 $(($2 * 4))); do tail -n +"$CAST_FROM" "$MAC_LOG" | grep -qF "[CastTest] $1" && return 0; sleep 0.25; done; return 1
+}
+cast_ask() { "${ADB[@]}" logcat -c; cast_from; mac_url cast; }
+phone_says() { for _ in $(seq 1 $(($2 * 4))); do phone_log | grep -qF "$1" && return 0; sleep 0.25; done; return 1; }
+notif_up() { "${ADB[@]}" shell cmd notification list | grep -qF "|$PKG|$1|"; }   # the ones that are up; dumpsys also lists those that are gone
+capture_up() { [[ -n "$("${ADB[@]}" shell dumpsys activity services "$PKG" | grep 'ServiceRecord.*CaptureService')" ]]; }
+consent_up() { "${ADB[@]}" shell dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | grep -qE 'MediaProjection|CastConsent'; }
+within() { # seconds, command...: until the command FAILS; prints how long it took
+  local n="$1" t0; shift; t0="$(python3 -c 'import time; print(time.time())')"
+  for _ in $(seq 1 $((n * 5))); do "$@" || { python3 -c "import time; print(round(time.time()-$t0,1))"; return 0; }; sleep 0.1; done; return 1
+}
+tell() { echo "   >> $1"; osascript -e "display notification \"$1\" with title \"Link to Mac testi\" sound name \"Glass\"" >/dev/null 2>&1; }
+open_consent() { "${ADB[@]}" shell am start -n "$PKG/expo.modules.selfadb.quic.CastConsentActivity" >/dev/null 2>&1; }
+cast_yes() { # what the person should do: asks, gets a yes, checks that it is open
+  cast_ask; phone_says 'quic: asking the user' 10 || { bad "the phone never asked"; return 1; }
+  [[ "${2:-}" == tap ]] || open_consent
+  tell "$1"
+  cast_says 'Connected. Your phone is sharing its screen.' 60 && ok "yes: the session is open" || { bad "the Mac says '$(cast_line)'"; return 1; }
+  capture_up && phone_log | grep -q 'cast: sharing' && ok "the capture runs" || bad "no capture on the phone"
+}
+cast_over() { # what the Mac must say, what ended it
+  cast_says "$1" 15 && ok "$2: the Mac says '$1'" || bad "$2: the Mac says '$(cast_line)'"
+  phone_says 'capture: ended' 5; capture_up && bad "$2: the capture still runs" || ok "$2: the capture is over ($(phone_log | grep -o 'capture: ended.*' | tail -1))"
+  phone_says 'quic: session closed' 5 && ok "$2: the session is closed on the phone" || bad "$2: the phone still holds the session"
+}
+
+cast_auto() {
+  local name size from v t
+  echo "-- no LAN"; wifi disable; relay_settle; cast_ask
+  cast_says 'Needs your phone on the same Wi-Fi.' 5 && ok "off the LAN the Mac says so at once" || bad "the Mac says '$(cast_line)'"
+  phone_log | grep -q 'quic request received' && bad "the phone was asked anyway" || ok "the phone hears nothing"
+  wifi enable; wait_for_lan_up 60 || { bad "the LAN link did not come back"; return; }; sleep 2
+
+  echo "-- Decline"; cast_ask; phone_says 'quic: asking the user' 10; sleep 1; notif_up 1007 && ok "the phone shows the request" || bad "no request notification"
+  debug_broadcast expo.modules.selfadb.NOTIF_ACTION --ei id 1007 --es title Decline
+  cast_says 'Declined on your phone.' 5 && ok "Decline reaches the Mac" || bad "the Mac says '$(cast_line)'"
+  sleep 1; notif_up 1007 && bad "the request is still shown" || ok "the request is gone"; capture_up && bad "something captures" || ok "nothing captures"
+
+  echo "-- the Mac gives up"; cast_ask; phone_says 'quic: asking the user' 10; open_consent; sleep 2.5; consent_up && ok "Android's consent screen is open" || bad "the consent screen did not open"
+  mac_url cast-stop; t="$(within 5 consent_up)" && ok "the consent screen closed by itself after ${t} s" || bad "the consent screen stayed"
+  notif_up 1007 && bad "the request is still shown" || ok "the request is gone"; cast_says 'Idle' 3 && ok "the Mac is idle again" || bad "the Mac says '$(cast_line)'"; capture_up && bad "something captures" || ok "nothing captures"
+
+  echo "-- nobody answers (60 s)"; cast_ask; cast_says 'Tap the notification on your phone. No notification?' 9 && ok "after 5 s the Mac says what to do" || bad "no hint"
+  cast_says 'Nobody answered on your phone.' 62 && ok "after 60 s the Mac gives up" || bad "the Mac says '$(cast_line)'"
+  sleep 1.5; notif_up 1007 && bad "the request is still shown" || ok "the request is gone"
+
+  echo "-- a file is under way"; name="ltm-cast-${RUN}.bin"; size=300000000; from=$(( $(MAC_LOG_LINES) + 1 )); "${ADB[@]}" logcat -c; mac_send_test "$name" "$size"
+  wait_size "phone_pending_size $name" 5000000 60 >/dev/null; cast_from; mac_url cast
+  cast_says 'A file is being transferred. Try again when it is done.' 5 && ok "a running transfer is not interrupted" || bad "the Mac says '$(cast_line)'"
+  v="$(wait_mac_done "$from" 300)"; [[ "$v" == *"1 sent, 0 failed"* ]] && ok "the file arrived" || bad "the Mac's sender says '$v'"
+  check_phone_named "$name" "$size" "the file beside the request"; "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name'" >/dev/null 2>&1
+}
+
+cast_user() {
+  local name size from v t
+  echo "-- yes, right after a file (its idle session makes room)"; name="ltm-cast-${RUN}w.bin"; from=$(( $(MAC_LOG_LINES) + 1 )); mac_send_test "$name" 1000000; wait_mac_done "$from" 60 >/dev/null
+  cast_yes "1/5: Telefondaki 'Your Mac wants to see this screen' bildirimine dokun, sonra Şimdi başlat" tap || return
+  sleep 42; [[ "$(cast_line)" == Connected* ]] && capture_up && ok "still open after 42 s of nothing" || bad "it did not last: the Mac says '$(cast_line)'"
+  size=50000000; name="ltm-cast-${RUN}d.bin"; from=$(( $(MAC_LOG_LINES) + 1 )); mac_send_test "$name" "$size"; v="$(wait_mac_done "$from" 120)"; [[ "$v" == *"1 sent, 0 failed"* ]] || bad "Mac -> phone during the share: '$v'"
+  check_phone_named "$name" "$size" "Mac -> phone during the share"; "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name' '$DOWNLOADS/ltm-cast-${RUN}w.bin'" >/dev/null 2>&1
+  name="ltm-cast-${RUN}u.bin"; stage_phone_file "$name" "$size" && { phone_send_staged "$name"; wait_send_line 120 >/dev/null; check_mac_named "$name" "$size" "phone -> Mac during the share"; rm -f "$(mac_save)/$name"; "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null; }
+  [[ "$(cast_line)" == Connected* ]] && ok "the share went on through both files" || bad "the Mac says '$(cast_line)'"
+  mac_url cast-stop; t="$(within 5 capture_up)" && ok "stopped on the Mac: the capture ended after ${t} s (limit 2)" || bad "stopped on the Mac: the capture goes on"
+  python3 -c "import sys; sys.exit(0 if ${t:-9} <= 2.3 else 1)" || bad "that took too long"; phone_says 'quic: session closed' 3 && ok "the phone closed the session" || bad "the phone still holds the session"; cast_says 'Idle' 3 && ok "the Mac is idle again" || bad "the Mac says '$(cast_line)'"
+
+  echo "-- no, on Android's own screen"; cast_ask; phone_says 'quic: asking the user' 10; open_consent; tell "2/5: İptal'e dokun"
+  cast_says 'Declined on your phone.' 58 && ok "a no reaches the Mac" || bad "the Mac says '$(cast_line)'"; capture_up && bad "something captures" || ok "nothing captures"; notif_up 1007 && bad "the request is still shown" || ok "the request is gone"
+
+  echo "-- stopped on the phone"; cast_yes "3/5: Şimdi başlat'a dokun" && { sleep 1; tell "3/5: Şimdi telefondan durdur: durum çubuğundaki paylaşım simgesi ya da bildirim panelindeki Durdur"; for _ in $(seq 1 90); do phone_log | grep -q 'capture: ended' && break; sleep 1; done; cast_over 'Stopped on your phone.' "stopped on the phone"; }
+
+  echo "-- the screen goes off"; cast_yes "4/5: Şimdi başlat'a dokun" && { sleep 1; "${ADB[@]}" shell input keyevent SLEEP; cast_over 'Stopped on your phone.' "screen off"; "${ADB[@]}" shell input keyevent WAKEUP; tell "Telefonun kilidini aç"; for _ in $(seq 1 120); do "${ADB[@]}" shell dumpsys window | grep -q 'isKeyguardShowing=false' && break; sleep 1; done; sleep 2; wait_for_lan_up 60; }
+
+  echo "-- the Wi-Fi goes"; cast_yes "5/5: Son kez Şimdi başlat'a dokun" && { sleep 1; wifi disable; cast_over 'The connection to your phone was lost.' "Wi-Fi off"; wifi enable; wait_for_lan_up 60 && ok "linked directly again" || bad "the LAN link did not come back"; }
+}
+
+scenario_cast() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon usb
+  [[ "${CAST_PART:-}" == user ]] || cast_auto
+  [[ "${CAST_PART:-}" == auto ]] || cast_user
+  keep_log; "${ADB[@]}" shell svc power stayon false
+}
+
+scenario_castold() {
+  need_debug_mac
+  local old="${PKG_OLD:-com.grkndev.linktomac}"; "${ADB[@]}" shell am force-stop "$PKG"; "${ADB[@]}" shell am start -n "$old/.MainActivity" >/dev/null 2>&1; sleep 12
+  cast_from; mac_url cast
+  cast_says 'Update Link to Mac on your phone to see its screen here.' 10 && ok "the released app ($("${ADB[@]}" shell dumpsys package "$old" | grep -m1 -o 'versionName=.*' | tr -d '\r')) is told to update" || bad "the Mac says '$(cast_line)'"
+}
+
 scenario_oldmac() {
   [[ -z "$(mac_debug_pid)" ]] || { echo "quit the Mac Debug app first: this scenario needs the installed (old) app instead"; exit 2; }
   pgrep -f "/Applications/LinkToMac.app/Contents/MacOS" >/dev/null || { echo "the installed Link to Mac app is not running"; exit 2; }
@@ -1391,6 +1492,8 @@ case "$SCENARIO" in
   folder2phone) scenario_folder2phone ;;
   relaylimit) scenario_relaylimit ;;
   regress) scenario_regress ;;
+  cast) scenario_cast ;;
+  castold) scenario_castold ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;
   *) echo "unknown scenario '$SCENARIO'"; exit 2 ;;

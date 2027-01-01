@@ -109,6 +109,13 @@
       android:name=".quic.CaptureService"
       android:exported="false"
       android:foregroundServiceType="mediaProjection" />
+    <!-- Android's consent screen for the Mac's request; only our own notification opens it. No noHistory: it waits for the answer. -->
+    <activity
+      android:name=".quic.CastConsentActivity"
+      android:theme="@style/Theme.LinkToMac.Invisible"
+      android:taskAffinity=""
+      android:excludeFromRecents="true"
+      android:exported="false" />
 
     <!--
       File transfer (Mac → phone clipboard image): received images are written to

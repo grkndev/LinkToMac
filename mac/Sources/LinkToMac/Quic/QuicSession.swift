@@ -35,6 +35,11 @@ final class QuicSession {
     struct Config: Equatable, Sendable {
         /// Kinds this Mac serves. Anything else is refused with `unsupported`. Stage 1.6: only the debug `echo`.
         var supportedKinds: Set<QuicKind> = []
+        /// Kinds this Mac asks the phone for but never serves itself (stage 3.2: the phone's screen).
+        var askedKinds: Set<QuicKind> = []
+        /// Kinds without the idle limit: a screen that does not change sends nothing for as long as it likes. A phone that vanished is noticed
+        /// by QUIC itself (its client keeps the connection alive every 5 s).
+        var quietKinds: Set<QuicKind> = [.cast]
         /// From a connection's arrival to its session stream carrying the token.
         var tokenWindowMs: Int64 = 5_000
         /// How long an offer stays valid while nobody has authenticated.
@@ -75,6 +80,8 @@ final class QuicSession {
     }
 
     private(set) var state: State = .idle
+    /// What the session that is running, or the last one, is for.
+    private(set) var kind: QuicKind?
     let config: Config
     private let fingerprint: String
     private let makeToken: () -> [UInt8]?
@@ -114,7 +121,7 @@ final class QuicSession {
             if let reason = QuicGate.refusal(active: isActive, onLan: onLan, kindSupported: config.supportedKinds.contains(kind)) {
                 return out + [.sendAction(.reject(sid: requestSid, reason: reason))]
             }
-            begin(sid: requestSid, asker: false, nowMs: nowMs)
+            begin(kind, sid: requestSid, asker: false, nowMs: nowMs)
             state = .accepted
             listenerWanted = true
             return out + [.openListener]
@@ -124,7 +131,8 @@ final class QuicSession {
         handshake = hs
         guard case let .applied(phase) = verdict else { return out }
         switch phase {
-        case .closed(.ended): return out + finish(.peerEnded)
+        // An end that comes while the phone is off the LAN is the link's doing, not somebody pressing Stop: the phone says it over the relay.
+        case .closed(.ended): return out + finish(onLan ? .peerEnded : .connectionLost)
         case let .closed(.rejected(reason)): return out + finish(.peerRejected(reason))
         case .closed(.timedOut): return out + finish(.acceptTimeout)
         case .mayOffer:                                       // the phone accepted the Mac's request
@@ -137,18 +145,40 @@ final class QuicSession {
 
     /// Why a request of our own could not be made right now, or nil.
     func localRequestRefusal(_ kind: QuicKind, onLan: Bool) -> QuicRejectReason? {
-        QuicGate.refusal(active: isActive, onLan: onLan, kindSupported: config.supportedKinds.contains(kind))
+        QuicGate.refusal(active: isActive, onLan: onLan, kindSupported: config.supportedKinds.contains(kind) || config.askedKinds.contains(kind))
+    }
+
+    /// What became of a request that may take the place of an idle session (`ask`).
+    enum Ask: Equatable, Sendable {
+        case asked([QuicEffect])
+        case refused(QuicRejectReason)
+        /// Another session is doing something (or just opening, which means a file is about to go): it is left alone.
+        case occupied
+    }
+
+    /// The Mac asks for `kind` although a session of another kind may still be open: after a file the session stays for `idleMs`, and somebody
+    /// who presses Cast in that time must not be told "busy". An idle one is ended first, one that carries a file (`transferring`) never.
+    func ask(_ kind: QuicKind, sid requestSid: String, transferring: Bool, onLan: Bool, nowMs: Int64) -> Ask {
+        var effects = tick(nowMs: nowMs)
+        guard onLan else { return .refused(.relay) }
+        if isActive, self.kind != kind {
+            guard state == .connected, !transferring else { return .occupied }
+            effects += finish(.localEnded)
+        }
+        if let reason = localRequestRefusal(kind, onLan: onLan) { return .refused(reason) }
+        return .asked(effects + request(kind, sid: requestSid, onLan: onLan, nowMs: nowMs))
     }
 
     /// The Mac asks the phone for a session (a later stage uses it). Nothing happens when it cannot be made (`localRequestRefusal`).
     func request(_ kind: QuicKind, sid requestSid: String, onLan: Bool, nowMs: Int64) -> [QuicEffect] {
         guard localRequestRefusal(kind, onLan: onLan) == nil else { return [] }
-        begin(sid: requestSid, asker: true, nowMs: nowMs)
+        begin(kind, sid: requestSid, asker: true, nowMs: nowMs)
         state = .requested
         return [.sendAction(.request(sid: sid, kind: kind))]
     }
 
-    private func begin(sid requestSid: String, asker: Bool, nowMs: Int64) {
+    private func begin(_ kind: QuicKind, sid requestSid: String, asker: Bool, nowMs: Int64) {
+        self.kind = kind
         sid = requestSid.lowercased()
         handshake = QuicHandshake(side: .mac, iRequested: asker, sid: sid, nowMs: nowMs, acceptTimeoutMs: config.acceptTimeoutMs)
         token = []
@@ -245,7 +275,7 @@ final class QuicSession {
         case .offered:
             return ([offerDeadlineMs].compactMap { $0 } + candidates.values).min()
         case .connected:
-            return lastActivityMs + config.idleMs
+            return hasIdleLimit ? lastActivityMs + config.idleMs : nil
         case .idle, .accepted, .ended:
             return nil
         }
@@ -271,9 +301,11 @@ final class QuicSession {
             if let deadline = offerDeadlineMs, nowMs >= deadline { out += finish(.offerTimeout) }
             return out
         case .connected:
-            return nowMs >= lastActivityMs + config.idleMs ? finish(.idleTimeout) : []
+            return hasIdleLimit && nowMs >= lastActivityMs + config.idleMs ? finish(.idleTimeout) : []
         }
     }
+
+    private var hasIdleLimit: Bool { kind.map { !config.quietKinds.contains($0) } ?? true }
 
     // MARK: endings
 

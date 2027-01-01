@@ -55,17 +55,20 @@ class QuicManager(
   private val onLan: () -> Boolean,
   supportedKinds: Set<QuicKind>,
   autoAcceptKinds: Set<QuicKind> = emptySet(),
+  consentKinds: Set<QuicKind> = emptySet(),
   private val log: (String) -> Unit,
   private val post: (Runnable) -> Unit,
   private val ticker: Ticker,
   private val now: () -> Long,
+  /** Runs a task later, on any thread: closing a client that is no longer ours. */
+  private val later: (Long, Runnable) -> Unit = { _, task -> task.run() },
 ) : QuicEvents, QuicFileEvents, FileLink, FileOut {
   interface Ticker {
     fun schedule(delayMs: Long, task: Runnable)
     fun cancel()
   }
 
-  private val session = QuicSession(QuicSession.Config(supportedKinds = supportedKinds, autoAcceptKinds = autoAcceptKinds))
+  private val session = QuicSession(QuicSession.Config(supportedKinds = supportedKinds, autoAcceptKinds = autoAcceptKinds, consentKinds = consentKinds))
 
   @Volatile var state: QuicSession.State = QuicSession.State.Idle
     private set
@@ -78,6 +81,17 @@ class QuicManager(
 
   /** Told, on the manager's thread, when a request FROM THE MAC was accepted (and which kind): the debug echo check starts from here. */
   @Volatile var onMacRequestAccepted: ((QuicKind) -> Unit)? = null
+
+  /** The Mac asks for something the user must agree to (stage 3.2), and that question being over. On the manager's thread. */
+  @Volatile var onAskUser: ((QuicKind) -> Unit)? = null
+  @Volatile var onStopAsking: (() -> Unit)? = null
+
+  /** A session the Mac asked the screen for is over (stage 3.2). Apart from [onEnded], which the debug self-test takes for itself. */
+  @Volatile var onCastEnded: (() -> Unit)? = null
+
+  /** What the session that is running, or the last one, was opened for when the MAC asked for it; null when this side asked. */
+  @Volatile var requestedByMac: QuicKind? = null
+    private set
 
   /** Debug only: changes what is handed to the client (the device self-test flips one character of the fingerprint or the token). */
   @Volatile var tamper: ((QuicSession.Effect.Connect) -> QuicSession.Effect.Connect)? = null
@@ -126,6 +140,14 @@ class QuicManager(
     } else {
       run(session.request(QuicKind.ECHO, UUID.randomUUID().toString(), force || onLan(), now()))
     }
+  }
+
+  /** The user's answer to the Mac's request. [tooLate] runs (on the manager's thread) when nobody waits for it any more. */
+  fun userAnswered(yes: Boolean, tooLate: () -> Unit = {}) = post {
+    val effects = session.userAnswered(yes, now())
+    if (effects != null) run(effects)
+    val accepted = effects?.any { it is QuicSession.Effect.SendAction && it.action is QuicAction.Accept } == true
+    if (yes && !accepted) tooLate()
   }
 
   /** The phone ends the session (the user, Unpair). */
@@ -264,12 +286,20 @@ class QuicManager(
         is QuicSession.Effect.Close -> {
           val open = handle
           handle = 0L
-          if (open != 0L) transport.close(open, effect.code)
+          if (open != 0L) {
+            if (effect.afterMs > 0) later(effect.afterMs) { transport.close(open, effect.code) } else transport.close(open, effect.code)
+          }
           log("quic: session closed")
         }
+        is QuicSession.Effect.AskUser -> {
+          log("quic: asking the user")
+          onAskUser?.invoke(effect.kind)
+        }
+        QuicSession.Effect.StopAsking -> onStopAsking?.invoke()
       }
     }
     state = session.state
+    requestedByMac = session.requestedByMac
     if (state != QuicSession.State.Connected) stats = null
     describe(state)?.let { lastOutcome = it }
     // A caller waiting for a session hears the end of the wait: open (true) or over before it opened (false).
@@ -279,6 +309,7 @@ class QuicManager(
       if (!endReported) {
         endReported = true
         onEnded?.invoke(ended.end)
+        if (requestedByMac == QuicKind.CAST) onCastEnded?.invoke()
       }
     } else {
       endReported = false
@@ -310,6 +341,7 @@ class QuicManager(
 
   private fun describe(state: QuicSession.State): String? = when (state) {
     QuicSession.State.Idle -> null
+    QuicSession.State.AwaitingUser -> "waiting for the user"
     QuicSession.State.AwaitingOffer -> "waiting for the Mac's offer"
     QuicSession.State.Connecting -> "connecting"
     QuicSession.State.Connected -> "connected"
@@ -323,6 +355,8 @@ class QuicManager(
         QuicRejectReason.TIMEOUT -> "the Mac timed out"
       }
       QuicSession.End.LocalEnded -> "ended here"
+      QuicSession.End.UserDeclined -> "declined here"
+      QuicSession.End.UserTimeout -> "nobody answered here in time"
       QuicSession.End.OfferTimeout -> "the Mac never answered (an older Mac?)"
       QuicSession.End.ConnectTimeout -> "could not connect in time"
       QuicSession.End.NoAddress -> "no LAN address for the Mac"
@@ -407,6 +441,7 @@ class QuicManager(
       onLan: () -> Boolean,
       supportedKinds: Set<QuicKind>,
       autoAcceptKinds: Set<QuicKind>,
+      consentKinds: Set<QuicKind>,
       log: (String) -> Unit,
     ): QuicManager {
       val worker = Executors.newSingleThreadExecutor { Thread(it, "quic-manager").apply { isDaemon = true } }
@@ -428,10 +463,12 @@ class QuicManager(
         onLan = onLan,
         supportedKinds = supportedKinds,
         autoAcceptKinds = autoAcceptKinds,
+        consentKinds = consentKinds,
         log = log,
         post = { worker.execute(it) },
         ticker = ticker,
         now = { System.nanoTime() / 1_000_000 },
+        later = { delayMs, task -> scheduler.schedule(task, delayMs, TimeUnit.MILLISECONDS) },
       )
     }
   }

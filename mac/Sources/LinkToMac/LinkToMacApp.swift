@@ -134,6 +134,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Debug builds only (stage 2.9): what the Cancel buttons and an incomplete file's Clear do, for the same script.
         for url in urls where url.scheme == "linktomac" {
             switch url.host {
+            case "cast", "cast-stop":   // stage 3.2: the Cast button, and the same button while it runs
+                if let cast = client.cast, cast.status.isRunning == (url.host == "cast-stop") { cast.toggle() }
             case "cancel-send": client.cancelOutgoing()
             case "cancel-receive": client.cancelIncoming()
             case "clear-partials": client.partialFiles.forEach(client.clearPartial)

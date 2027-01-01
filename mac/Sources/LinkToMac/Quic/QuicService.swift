@@ -31,8 +31,14 @@ final class QuicService {
         #endif
     }
 
+    /// The phone's screen on this Mac (stage 3.2).
+    @ObservationIgnored let cast = CastController()
+
     init(client: RelayClient) {
         self.client = client
+        client.cast = cast
+        cast.onStart = { [weak self] in self?.startCast() }
+        cast.onStop = { [weak self] in self?.server?.endCast() }
         // A QUIC session needs the LAN-direct link: when it goes away the session ends and the listener closes (stage 1.8).
         client.onLanPeerLost = { [weak self] in self?.server?.linkLost() }
         // One file can continue on the other path (stage 2.7): the two receivers hand a half-received file to each other.
@@ -65,7 +71,29 @@ final class QuicService {
             if case let .request(sid, _) = action { client.sendCommand(QuicControl.encode(.reject(sid: sid, reason: .busy))) }
             return
         }
+        // A `q.end` is judged by the link the phone is really on: its dead LAN socket still counts as connected for a while (stage 3.2).
+        if case .end = action { return server.receive(action, onLan: client.lanIsActive) }
         server.receive(action, onLan: client.lanPeerConnected)
+    }
+
+    /// The Cast button: asks the phone, or says at once why it cannot.
+    private func startCast() {
+        guard let client else { return }
+        // No `q1` while the phone is right here: an app from before QUIC. On the relay it may just not have said so.
+        guard client.lanIsActive else { return cast.notStarted(.notReachable) }
+        guard client.peerCaps.caps.contains(QuicCaps.q1) else { return cast.notStarted(.tooOld) }
+        guard let server = ensureServer() else { return cast.notStarted(.ended("Could not connect to your phone.")) }
+        server.requestCast(onLan: true) { [weak self] answer in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    switch answer {
+                    case .asked: break   // the session's own states tell the rest
+                    case let .refused(reason): self?.cast.notStarted(.refused(reason))
+                    case .occupied: self?.cast.notStarted(.occupied)
+                    }
+                }
+            }
+        }
     }
 
     #if DEBUG
@@ -142,6 +170,7 @@ final class QuicService {
         guard let identity = try? QuicIdentity.loadOrCreate() else { return nil }
         var config = QuicSession.Config()
         config.supportedKinds = Self.supportedKinds
+        if CastController.isAvailable { config.askedKinds = [.cast] }
         let created = QuicServer(identity: identity, config: config, files: files, send: { [weak self] action in
             Task { @MainActor in self?.deliver(action) }
         })
@@ -150,6 +179,9 @@ final class QuicService {
         }
         created.onFileFailed = { [weak self] in
             Task { @MainActor in self?.client?.reportReceivedFileFailure() }
+        }
+        created.onCastState = { [weak self] state in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.cast.sessionChanged(state) } }
         }
         // In order: a hop per event, all on the main queue (separate Tasks may overtake each other).
         created.onFileProgress = { [weak self] progress in

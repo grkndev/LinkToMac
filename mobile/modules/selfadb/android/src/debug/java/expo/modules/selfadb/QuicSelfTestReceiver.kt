@@ -56,12 +56,12 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
       ClipBus.log("capture-probe: display=${probeDisplay != null}")
       return
     }
-    // Fires the Stop action of our own notification, exactly as a tap does: Android shows a stop button of its own right next to it.
-    if (intent.action == "expo.modules.selfadb.CAPTURE_TAP_STOP") {
-      val shown = context.getSystemService(NotificationManager::class.java).activeNotifications.firstOrNull { it.id == 1006 }
-      val stop = shown?.notification?.actions?.singleOrNull { it.title == "Stop" }
-      ClipBus.log("capture-probe: stop action found=${stop != null}")
-      stop?.actionIntent?.send()
+    // Presses a button of one of our own notifications, exactly as a tap does: `--ei id 1007 --es title Decline`.
+    if (intent.action == "expo.modules.selfadb.NOTIF_ACTION") {
+      val shown = context.getSystemService(NotificationManager::class.java).activeNotifications.firstOrNull { it.id == intent.getIntExtra("id", 0) }
+      val button = shown?.notification?.actions?.singleOrNull { it.title == intent.getStringExtra("title") }
+      ClipBus.log("notif-probe: button found=${button != null}")
+      button?.actionIntent?.send()
       return
     }
     if (intent.action == "expo.modules.selfadb.CAPTURE_END") {

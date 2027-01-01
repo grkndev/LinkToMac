@@ -779,6 +779,8 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
 
     /// Told (on this server's queue) after every change of the session's state, once per change. The debug test session uses it.
     var onStateChange: (@Sendable (QuicSession.State) -> Void)?
+    /// The same, only for a session that shows the phone's screen (stage 3.2).
+    var onCastState: (@Sendable (QuicSession.State) -> Void)?
 
     /// Told (on this server's queue) when a file received over QUIC is in its final place, and when one could not be written (stage 2.4).
     var onFileSaved: (@Sendable (URL) -> Void)?
@@ -825,6 +827,30 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
     func request(_ kind: QuicKind, onLan: Bool) {
         queue.async { [self] in
             perform(session.request(kind, sid: UUID().uuidString.lowercased(), onLan: onLan, nowMs: now()))
+        }
+    }
+
+    /// What became of `requestCast`.
+    enum CastAnswer: Equatable, Sendable { case asked, refused(QuicRejectReason), occupied }
+
+    /// The Mac asks to see the phone's screen (stage 3.2). An idle file session makes room, a running transfer is left alone.
+    func requestCast(onLan: Bool, answer: @escaping @Sendable (CastAnswer) -> Void) {
+        queue.async { [self] in
+            switch session.ask(.cast, sid: UUID().uuidString.lowercased(), transferring: listener.hasActiveFileTransfers || !activeSenders.isEmpty,
+                               onLan: onLan, nowMs: now()) {
+            case let .asked(effects):
+                answer(.asked)
+                perform(effects)
+            case let .refused(reason): answer(.refused(reason))
+            case .occupied: answer(.occupied)
+            }
+        }
+    }
+
+    /// The Mac stops asking for the phone's screen, or stops looking at it. Another kind of session is not touched.
+    func endCast() {
+        queue.async { [self] in
+            if session.kind == .cast { perform(session.end(.localEnded, nowMs: now())) }
         }
     }
 
@@ -938,6 +964,7 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
         if current != lastReported {
             lastReported = current
             onStateChange?(current)
+            if session.kind == .cast { onCastState?(current) }
         }
     }
 

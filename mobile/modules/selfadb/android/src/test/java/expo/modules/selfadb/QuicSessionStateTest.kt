@@ -389,4 +389,91 @@ class QuicSessionStateTest {
     assertNull(QuicError.fromCode(0))
     assertNull(QuicError.fromCode(7))
   }
+
+  // ---- a request the user has to agree to (stage 3.2) ----
+
+  private val castConfig = QuicSession.Config(autoAcceptKinds = setOf(QuicKind.FILE), consentKinds = setOf(QuicKind.CAST))
+
+  private fun castAsked(now: Long = 0): QuicSession =
+    QuicSession(castConfig).also { it.receive(QuicAction.Request(sid, QuicKind.CAST), host, true, now) }
+
+  private fun send(action: QuicAction) = QuicSession.Effect.SendAction(action)
+
+  @Test fun aRequestThatNeedsTheUserAsksAndAnswersNothingYet() {
+    val s = QuicSession(castConfig)
+    assertEquals(listOf(QuicSession.Effect.AskUser(QuicKind.CAST)), s.receive(QuicAction.Request(sid, QuicKind.CAST), host, true, 0))
+    assertEquals(QuicSession.State.AwaitingUser, s.state)
+    assertEquals(QuicKind.CAST, s.requestedByMac)
+    assertEquals(60_000L, s.nextDeadlineMs)
+  }
+
+  @Test fun aYesAcceptsAndThenTheOfferIsHandledAsAlways() {
+    val s = castAsked()
+    assertEquals(listOf(send(QuicAction.Accept(sid)), QuicSession.Effect.StopAsking), s.userAnswered(true, 5_000))
+    assertEquals(QuicSession.State.AwaitingOffer, s.state)
+    assertEquals(15_000L, s.nextDeadlineMs)
+    assertEquals(listOf(QuicSession.Effect.Connect(host, 53125, fp, tok)), s.receive(offer(), host, true, 6_000))
+  }
+
+  @Test fun aNoIsToldAsDenied() {
+    val s = castAsked()
+    assertEquals(listOf(send(QuicAction.Reject(sid, QuicRejectReason.DENIED)), QuicSession.Effect.StopAsking), s.userAnswered(false, 5_000))
+    assertEquals(QuicSession.State.Ended(QuicSession.End.UserDeclined), s.state)
+  }
+
+  @Test fun nobodyAnsweringIsToldAsATimeoutAfterSixtySeconds() {
+    val s = castAsked()
+    assertEquals(emptyList<QuicSession.Effect>(), s.tick(59_999))
+    assertEquals(listOf(send(QuicAction.Reject(sid, QuicRejectReason.TIMEOUT)), QuicSession.Effect.StopAsking), s.tick(60_000))
+    assertEquals(QuicSession.State.Ended(QuicSession.End.UserTimeout), s.state)
+  }
+
+  @Test fun theMacGivingUpTakesTheQuestionAwayAndSaysNothingBack() {
+    val s = castAsked()
+    assertEquals(listOf(QuicSession.Effect.StopAsking), s.receive(QuicAction.End(sid), host, true, 1_000))
+    assertEquals(QuicSession.State.Ended(QuicSession.End.PeerEnded), s.state)
+  }
+
+  @Test fun anAnswerNobodyWaitsForIsNull() {
+    val gaveUp = castAsked().also { it.receive(QuicAction.End(sid), host, true, 1_000) }
+    assertEquals(null, gaveUp.userAnswered(true, 2_000))
+    assertEquals(null, gaveUp.userAnswered(false, 2_000))
+    assertEquals(null, QuicSession(castConfig).userAnswered(true, 0))
+    // The time is over but nobody looked at the clock yet: the yes is late and the Mac still hears the timeout.
+    val late = castAsked()
+    assertEquals(listOf(send(QuicAction.Reject(sid, QuicRejectReason.TIMEOUT)), QuicSession.Effect.StopAsking), late.userAnswered(true, 60_000))
+    assertEquals(QuicSession.State.Ended(QuicSession.End.UserTimeout), late.state)
+  }
+
+  @Test fun theSameRequestTwiceAsksOnceAndAnotherOneIsBusy() {
+    val s = castAsked()
+    assertEquals(emptyList<QuicSession.Effect>(), s.receive(QuicAction.Request(sid, QuicKind.CAST), host, true, 10))
+    val other = "00000000-0000-4000-8000-000000000009"
+    assertEquals(listOf(send(QuicAction.Reject(other, QuicRejectReason.BUSY))), s.receive(QuicAction.Request(other, QuicKind.FILE), host, true, 20))
+    assertEquals(QuicRejectReason.BUSY, s.localRequestRefusal(QuicKind.FILE, onLan = true))
+    assertEquals(QuicSession.State.AwaitingUser, s.state)
+  }
+
+  @Test fun anOfferBeforeTheUserAnsweredIsIgnored() {
+    val s = castAsked()
+    assertEquals(emptyList<QuicSession.Effect>(), s.receive(offer(), host, true, 10))
+    assertEquals(QuicSession.State.AwaitingUser, s.state)
+  }
+
+  @Test fun offTheLanNobodyIsAsked() {
+    val s = QuicSession(castConfig)
+    assertEquals(listOf(send(QuicAction.Reject(sid, QuicRejectReason.RELAY))), s.receive(QuicAction.Request(sid, QuicKind.CAST), null, false, 0))
+  }
+
+  @Test fun theLinkGoingAwayTakesTheQuestionAway() {
+    assertEquals(listOf(send(QuicAction.End(sid)), QuicSession.Effect.StopAsking), castAsked().linkLost(1_000))
+  }
+
+  /** The Mac has to hear "stopped on your phone" before it sees the connection go; only a share the user ends needs that. */
+  @Test fun endingAShareHereClosesAMomentAfterTheMacWasTold() {
+    fun open(): QuicSession = castAsked().also { it.userAnswered(true, 0); it.receive(offer(), host, true, 0); it.connected(0) }
+    assertEquals(listOf(send(QuicAction.End(sid)), QuicSession.Effect.Close(0, afterMs = 300)), open().end(1_000))
+    assertEquals(listOf(send(QuicAction.End(sid)), QuicSession.Effect.Close(0)), open().linkLost(1_000))
+    assertEquals(listOf(QuicSession.Effect.Close(0)), open().peerEnded(1_000))
+  }
 }

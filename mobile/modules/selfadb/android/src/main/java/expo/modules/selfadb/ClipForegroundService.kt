@@ -46,6 +46,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import expo.modules.selfadb.quic.CastPrompt
 import expo.modules.selfadb.quic.FileTransportChoice
 import expo.modules.selfadb.quic.LanDoubt
 import expo.modules.selfadb.quic.LanWait
@@ -277,6 +278,7 @@ class ClipForegroundService : Service() {
     // it only flips a flag and wakes the sender; the send loop does the actual stopping.
     if (intent?.action == ACTION_CANCEL_TRANSFER) cancelShare()
     if (intent?.action == ACTION_CANCEL_RECEIVE) quicInbound?.cancelAll()
+    if (intent?.action == ACTION_CAST_DECLINE) castPrompt.decline()
     if (intent?.action == ACTION_CANCEL_WAITING) {
       intent.getStringExtra(EXTRA_HISTORY_ID)?.let { lanWait.cancel(it)?.staged?.delete() }
     }
@@ -1765,6 +1767,11 @@ class ClipForegroundService : Service() {
   private fun quicFileSender(manager: QuicManager): QuicFileSender =
     QuicFileSender(manager, closeFd = { android.os.ParcelFileDescriptor.adoptFd(it).close() }, log = { ClipBus.log(it) }).also { quicSender = it }
 
+  /** The Mac's request to see this screen: the question to the user, and the capture that follows a yes (stage 3.2). */
+  val castPrompt: CastPrompt by lazy {
+    CastPrompt(this, answer = { yes, tooLate -> quicManager?.userAnswered(yes, tooLate) ?: tooLate() }, endSession = { quicManager?.end() })
+  }
+
   private fun quic(): QuicManager = quicManager ?: synchronized(this) {
     quicManager ?: QuicManager.create(
       sendAction = { sendCmd(QuicControl.encode(it)) },
@@ -1774,10 +1781,15 @@ class ClipForegroundService : Service() {
       supportedKinds = if (debuggable) setOf(QuicKind.FILE, QuicKind.ECHO) else setOf(QuicKind.FILE),
       // A request from the Mac is accepted without asking for a file (the user already chose to send it); the debug `echo` too in debug builds.
       autoAcceptKinds = if (debuggable) setOf(QuicKind.FILE, QuicKind.ECHO) else setOf(QuicKind.FILE),
+      // The screen needs the user's yes. Debug builds only until phase 3 is complete: a release build answers `unsupported`.
+      consentKinds = if (debuggable) setOf(QuicKind.CAST) else emptySet(),
       log = { ClipBus.log(it) },
     ).also { manager ->
       // The Mac's debug "QUIC test session": once we accepted it, run the echo check on it ourselves.
       manager.onMacRequestAccepted = { kind -> if (debuggable && kind == QuicKind.ECHO) QuicSelfTest(manager, ClipBus::log).attach() }
+      manager.onAskUser = { castPrompt.ask() }
+      manager.onStopAsking = { castPrompt.stopAsking() }
+      manager.onCastEnded = { castPrompt.sessionEnded() }
       // The files the Mac pushes over QUIC: the receiver decides, the manager answers the core.
       manager.files = QuicFileInbound(quicFileReceiver, manager, quicFileExecutor, quicFileListener) { ClipBus.log(it) }.also { quicInbound = it }
       // The files this side sends over QUIC (stage 2.5): the sender waits for the core's verdicts, which the manager forwards.
@@ -2151,6 +2163,7 @@ class ClipForegroundService : Service() {
     /** The same for a file arriving over QUIC (stage 2.9). */
     private const val ACTION_CANCEL_RECEIVE = "expo.modules.selfadb.CANCEL_RECEIVE"
     private const val ACTION_SUBMIT_PICK = "expo.modules.selfadb.SUBMIT_PICK"
+    const val ACTION_CAST_DECLINE = "expo.modules.selfadb.CAST_DECLINE"
     private const val ACTION_CANCEL_WAITING = "expo.modules.selfadb.CANCEL_WAITING"
     private const val ACTION_RETRY_SEND = "expo.modules.selfadb.RETRY_SEND"
 

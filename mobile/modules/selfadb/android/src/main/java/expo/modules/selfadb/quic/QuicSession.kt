@@ -5,6 +5,7 @@ package expo.modules.selfadb.quic
 // Mac has to be told. The host (`QuicManager`) feeds events in and carries the returned effects out.
 //
 //   the phone asked:   idle --request--> awaitingOffer --q.offer + a LAN address--> connecting --client: Connected--> connected --> ended
+//   the Mac asked:     idle --q.req--> [awaitingUser --userAnswered(yes)-->] awaitingOffer --...as above   (the user only for `consentKinds`)
 //
 // The control-phase rules (who may send what) are `QuicHandshake`'s (stage 1.3, phone side); this adds the address check, the clocks
 // before the session opens, and the mapping of what the Rust client reports. The Swift twin of the Mac's side is `QuicSession.swift`.
@@ -14,19 +15,30 @@ class QuicSession(val config: Config = Config()) {
     /** Kinds this phone asks for. Stage 1.7: only the debug `echo`. */
     val supportedKinds: Set<QuicKind> = emptySet(),
     /**
-     * Kinds a request FROM THE MAC is accepted for without asking anybody (stage 1.8: only the debug `echo`; the real approval UI comes
-     * with the file, screen and camera stages). Any other kind a Mac asks for is refused `unsupported`.
+     * Kinds a request FROM THE MAC is accepted for without asking anybody (a file the user already sent, the debug `echo`). A kind in
+     * neither this set nor [consentKinds] is refused `unsupported`.
      */
     val autoAcceptKinds: Set<QuicKind> = emptySet(),
+    /** Kinds the phone's user has to agree to first (stage 3.2: the screen). */
+    val consentKinds: Set<QuicKind> = emptySet(),
     /** How long the phone waits for the Mac's offer after asking. */
     val offerWaitMs: Long = 10_000,
     /** Backstop for a client that reports neither Connected nor Failed (its own timeouts are 5 s + 6 s). */
     val connectWatchdogMs: Long = 12_000,
+    /**
+     * A screen share that ends here tells the Mac with a `q.end` and closes this much later: a close at once reaches the Mac first, and it could
+     * not tell "stopped on your phone" from a lost connection.
+     */
+    val endGraceMs: Long = 300,
   )
 
   sealed class State {
     object Idle : State() {
       override fun toString() = "Idle"
+    }
+    /** The Mac asked for something the user has to agree to; the question is on the screen. */
+    object AwaitingUser : State() {
+      override fun toString() = "AwaitingUser"
     }
     object AwaitingOffer : State() {
       override fun toString() = "AwaitingOffer"
@@ -47,6 +59,13 @@ class QuicSession(val config: Config = Config()) {
     data class PeerRejected(val reason: QuicRejectReason) : End()
     object LocalEnded : End() {
       override fun toString() = "LocalEnded"
+    }
+    /** The user said no to the Mac's request, or did not answer it in time. */
+    object UserDeclined : End() {
+      override fun toString() = "UserDeclined"
+    }
+    object UserTimeout : End() {
+      override fun toString() = "UserTimeout"
     }
     object OfferTimeout : End() {
       override fun toString() = "OfferTimeout"
@@ -76,8 +95,16 @@ class QuicSession(val config: Config = Config()) {
     /** Start the Rust client toward the Mac's LAN address. [host] lives in memory only: never logged, never stored. */
     data class Connect(val host: String, val port: Int, val fp: String, val tok: String) : Effect()
 
-    /** Close and forget the client handle (idempotent; it also waits for the CONNECTION_CLOSE to leave). */
-    data class Close(val code: Int) : Effect()
+    /** Close and forget the client handle (idempotent; it also waits for the CONNECTION_CLOSE to leave), [afterMs] from now. */
+    data class Close(val code: Int, val afterMs: Long = 0) : Effect()
+
+    /** Ask the user about the Mac's request; the answer comes back through [userAnswered]. */
+    data class AskUser(val kind: QuicKind) : Effect()
+
+    /** The question is over, answered or not: take it off the screen. */
+    object StopAsking : Effect() {
+      override fun toString() = "StopAsking"
+    }
   }
 
   var state: State = State.Idle
@@ -93,7 +120,11 @@ class QuicSession(val config: Config = Config()) {
   private var connectDeadlineMs = 0L
 
   private val active: Boolean
-    get() = state == State.AwaitingOffer || state == State.Connecting || state == State.Connected
+    get() = state == State.AwaitingUser || state == State.AwaitingOffer || hasClient
+
+  /** The Rust client is running: ending the session has to close it. */
+  private val hasClient: Boolean
+    get() = state == State.Connecting || state == State.Connected
 
   // ---- asking ----
 
@@ -123,14 +154,19 @@ class QuicSession(val config: Config = Config()) {
     if (action is QuicAction.Request) {
       if (active && action.sid.lowercase() == sid) return out // the same request delivered twice
       // The Mac asks us. Refused with the gate's reason (a kind we do not accept is `unsupported`, so the Mac never waits for nothing);
-      // otherwise accepted at once, and the offer that follows is handled like one for a session we asked for.
-      val refusal = QuicGate.refusal(active, onLan, kindSupported = action.kind in config.autoAcceptKinds)
+      // otherwise accepted, at once or when the user agrees, and the offer that follows is handled like one for a session we asked for.
+      val needsUser = action.kind in config.consentKinds
+      val refusal = QuicGate.refusal(active, onLan, kindSupported = needsUser || action.kind in config.autoAcceptKinds)
       if (refusal != null) return out + Effect.SendAction(QuicAction.Reject(action.sid, refusal))
       sid = action.sid.lowercase()
       val asked = QuicHandshake(QuicSide.PHONE, iRequested = false, sid = sid, nowMs = nowMs)
-      asked.send(QuicAction.Accept(sid), nowMs)
       handshake = asked
       requestedByMac = action.kind
+      if (needsUser) {
+        state = State.AwaitingUser
+        return out + Effect.AskUser(action.kind)
+      }
+      asked.send(QuicAction.Accept(sid), nowMs)
       offerDeadlineMs = nowMs + config.offerWaitMs
       state = State.AwaitingOffer
       return out + Effect.SendAction(QuicAction.Accept(sid))
@@ -151,12 +187,30 @@ class QuicSession(val config: Config = Config()) {
         }
       }
       is QuicHandshake.Phase.Closed -> when (val reason = phase.reason) {
-        is QuicHandshake.Close.Ended -> out + finish(End.PeerEnded, tellMac = false, close = state != State.AwaitingOffer)
+        is QuicHandshake.Close.Ended -> out + finish(End.PeerEnded, tellMac = false, close = hasClient)
         is QuicHandshake.Close.Rejected -> out + finish(End.PeerRejected(reason.reason), tellMac = false, close = false)
         is QuicHandshake.Close.TimedOut -> out + finish(End.OfferTimeout, tellMac = true, close = false)
       }
       else -> out
     }
+  }
+
+  /**
+   * The user's answer to the Mac's request. Null: nobody is waiting for it any more (the Mac gave up, the time was over, the link went
+   * away), so whatever a yes has already started must be undone.
+   */
+  fun userAnswered(yes: Boolean, nowMs: Long): List<Effect>? {
+    val late = tick(nowMs)
+    val hs = handshake
+    if (state != State.AwaitingUser || hs == null) return late.ifEmpty { null }
+    if (!yes) {
+      hs.send(QuicAction.Reject(sid, QuicRejectReason.DENIED), nowMs)
+      return finish(End.UserDeclined, tellMac = false, close = false, refusing = QuicRejectReason.DENIED)
+    }
+    hs.send(QuicAction.Accept(sid), nowMs)
+    offerDeadlineMs = nowMs + config.offerWaitMs
+    state = State.AwaitingOffer
+    return listOf(Effect.SendAction(QuicAction.Accept(sid)), Effect.StopAsking)
   }
 
   // ---- what the Rust client reports ----
@@ -190,7 +244,7 @@ class QuicSession(val config: Config = Config()) {
   /** The phone ends the session (the user, Unpair, the link going away). The Mac is told first. */
   fun end(nowMs: Long): List<Effect> {
     if (!active) return emptyList()
-    return finish(End.LocalEnded, tellMac = true, close = state == State.Connecting || state == State.Connected)
+    return finish(End.LocalEnded, tellMac = true, close = hasClient)
   }
 
   /**
@@ -199,7 +253,7 @@ class QuicSession(val config: Config = Config()) {
    */
   fun linkLost(nowMs: Long): List<Effect> {
     if (!active) return emptyList()
-    return finish(End.LinkChanged, tellMac = true, close = state == State.Connecting || state == State.Connected)
+    return finish(End.LinkChanged, tellMac = true, close = hasClient)
   }
 
   // ---- the clock ----
@@ -207,6 +261,7 @@ class QuicSession(val config: Config = Config()) {
   /** When the host should call [tick] next (null: nothing waits on a clock). */
   val nextDeadlineMs: Long?
     get() = when (state) {
+      State.AwaitingUser -> userDeadlineMs
       State.AwaitingOffer -> offerDeadlineMs
       State.Connecting -> connectDeadlineMs
       else -> null
@@ -214,15 +269,22 @@ class QuicSession(val config: Config = Config()) {
 
   /** Applies every limit that has passed (`now >= deadline`); each one is reported once. */
   fun tick(nowMs: Long): List<Effect> = when {
+    state == State.AwaitingUser && nowMs >= (userDeadlineMs ?: 0L) ->
+      finish(End.UserTimeout, tellMac = false, close = false, refusing = QuicRejectReason.TIMEOUT)
     state == State.AwaitingOffer && nowMs >= offerDeadlineMs -> finish(End.OfferTimeout, tellMac = true, close = false)
     state == State.Connecting && nowMs >= connectDeadlineMs -> finish(End.ConnectTimeout, tellMac = true, close = true)
     else -> emptyList()
   }
 
-  private fun finish(end: End, tellMac: Boolean, close: Boolean): List<Effect> {
+  private val userDeadlineMs: Long?
+    get() = (handshake?.phase as? QuicHandshake.Phase.AwaitingUser)?.deadlineMs
+
+  /** [refusing]: the Mac's request was never served, so it gets a `q.reject` with this reason instead of a `q.end`. */
+  private fun finish(end: End, tellMac: Boolean, close: Boolean, refusing: QuicRejectReason? = null): List<Effect> {
     val out = mutableListOf<Effect>()
-    if (tellMac) out += Effect.SendAction(QuicAction.End(sid))
-    if (close) out += Effect.Close(0)
+    if (refusing != null) out += Effect.SendAction(QuicAction.Reject(sid, refusing)) else if (tellMac) out += Effect.SendAction(QuicAction.End(sid))
+    if (close) out += Effect.Close(0, afterMs = if (end == End.LocalEnded && requestedByMac == QuicKind.CAST) config.endGraceMs else 0)
+    if (state == State.AwaitingUser) out += Effect.StopAsking
     state = State.Ended(end)
     return out
   }
