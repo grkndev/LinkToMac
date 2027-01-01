@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Mac — Features
+- **The menu-bar icon shows a file transfer:** while files move in either direction it turns into a progress ring with an arrow for the direction.
+- **The menu panel keeps its content during a transfer.** It used to show only the transfer. Each direction is now a card of its own, with Cancel.
+
+### Mac — Changes
+- A calmer menu panel: battery and link (LAN or Relay) sit right-aligned on the phone's two lines, the distance joins the status ("Connected · Nearby"), the last copy takes one line, and the spacing is wider.
+
 ## v0.14.0-beta.2 (2026-12-31)
 
 Full notes: [`release-notes/v0.14.0-beta.2.md`](release-notes/v0.14.0-beta.2.md). **Android** 0.14.0-beta.1 → 0.14.0-beta.2; the Mac app's code did not change.

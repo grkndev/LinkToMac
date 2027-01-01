@@ -49,6 +49,35 @@ struct BatchProgress: Equatable {
     }
 }
 
+/// What the menu-bar icon shows while files move: one ring for everything in flight, nil when nothing is.
+/// Whole percents, so the icon is redrawn when the eye could see a difference and not on every progress report.
+struct TransferRing: Equatable {
+    enum Direction: Equatable { case sending, receiving, both }
+    let direction: Direction
+    let percent: Int
+
+    init?(outgoing: BatchProgress?, incoming: TransferProgress?) {
+        let fraction: Double
+        switch (outgoing, incoming) {
+        case (nil, nil): return nil
+        case (let out?, nil): (direction, fraction) = (.sending, out.overallFraction)
+        case (nil, let file?): (direction, fraction) = (.receiving, file.fraction)
+        // Both ways at once: the average, so neither direction hides the other.
+        case (let out?, let file?): (direction, fraction) = (.both, (out.overallFraction + file.fraction) / 2)
+        }
+        percent = Int((fraction * 100).rounded())
+    }
+
+    /// For VoiceOver and the tooltip.
+    var label: String {
+        switch direction {
+        case .sending: return "Sending files, \(percent)%"
+        case .receiving: return "Receiving a file, \(percent)%"
+        case .both: return "Sending and receiving files, \(percent)%"
+        }
+    }
+}
+
 /// Counts files that arrive in one burst, so a multi-file send raises one updating banner instead
 /// of one per file. A gap longer than `gap` ends the burst and the next file starts a new count.
 struct BurstCounter {
