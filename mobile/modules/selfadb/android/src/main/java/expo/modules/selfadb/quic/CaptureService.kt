@@ -1,0 +1,168 @@
+package expo.modules.selfadb.quic
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import androidx.core.content.IntentCompat
+import expo.modules.selfadb.ClipBus
+import expo.modules.selfadb.R
+
+/**
+ * The foreground service that screen capture needs (QUIC plan, stage 3.1): Android hands out a [MediaProjection] only while a
+ * service of type `mediaProjection` runs, and lets that type start only after the user's consent. The order is fixed:
+ * consent → [start] → `startForeground` → `getMediaProjection` → `registerCallback`.
+ *
+ * **Apart from `ClipForegroundService` on purpose.** That one is `START_STICKY` and comes back by itself after a kill, which a
+ * capture cannot (the consent is used up), and nothing that goes wrong here may take the clipboard or a file transfer down.
+ *
+ * **Started with `startService`, never `startForegroundService`.** The latter is a promise to call `startForeground` within
+ * seconds. When Android refuses the type that promise cannot be kept, and the system then kills the whole process, sync included.
+ *
+ * Everything runs on the main thread, and every way to end goes through [end].
+ */
+class CaptureService : Service() {
+  private var projection: MediaProjection? = null
+
+  private val projectionCallback = object : MediaProjection.Callback() {
+    /**
+     * The user stopped it from the status bar, or the phone was locked (Android 15+). A lock ends only a projection that has a
+     * virtual display: one that nobody draws from yet stays alive behind the lock screen.
+     */
+    override fun onStop() = end("stopped by the system")
+  }
+
+  override fun onBind(intent: Intent?): IBinder? = null
+
+  override fun onCreate() {
+    super.onCreate()
+    instance = this
+  }
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    when (intent?.action) {
+      ACTION_START -> if (projection == null) begin(intent)
+      ACTION_STOP -> end("stopped from the notification")
+      else -> if (projection == null) stopSelf()
+    }
+    return START_NOT_STICKY // a restart would have no consent
+  }
+
+  private fun begin(intent: Intent) {
+    try {
+      startForeground(NOTIF_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+    } catch (e: Exception) {
+      // SecurityException without consent, ForegroundServiceStartNotAllowedException from the background.
+      ClipBus.log("capture: Android refused the service (${e.javaClass.simpleName})")
+      stopSelf()
+      return
+    }
+    val granted = try {
+      val consent = IntentCompat.getParcelableExtra(intent, EXTRA_CONSENT, Intent::class.java)
+      consent?.let { getSystemService(MediaProjectionManager::class.java).getMediaProjection(intent.getIntExtra(EXTRA_RESULT, 0), it) }
+        ?.also { it.registerCallback(projectionCallback, Handler(Looper.getMainLooper())) }
+    } catch (e: Exception) {
+      ClipBus.log("capture: no projection (${e.javaClass.simpleName})")
+      null
+    }
+    if (granted == null) {
+      end("nothing to capture with")
+      return
+    }
+    projection = granted
+    ClipBus.log("capture: started")
+  }
+
+  /** The one way out. Safe to call twice. */
+  private fun end(reason: String) {
+    val ending = projection
+    projection = null
+    if (ending != null) {
+      ending.unregisterCallback(projectionCallback) // our own stop() must not come back as "stopped by the system"
+      ending.stop()
+    }
+    ClipBus.log("capture: ended, $reason")
+    stopForeground(STOP_FOREGROUND_REMOVE)
+    stopSelf()
+  }
+
+  override fun onDestroy() {
+    if (projection != null) end("the service was destroyed")
+    instance = null
+    super.onDestroy()
+  }
+
+  private fun buildNotification(): Notification {
+    getSystemService(NotificationManager::class.java)
+      .createNotificationChannel(NotificationChannel(CHANNEL, "Screen sharing", NotificationManager.IMPORTANCE_LOW))
+    val stop = PendingIntent.getService(
+      this, 0, Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+    return Notification.Builder(this, CHANNEL)
+      .setContentTitle("Sharing your screen")
+      .setContentText("Your Mac can see what is on this phone")
+      .setSmallIcon(R.drawable.ic_stat_link)
+      .setOngoing(true)
+      .addAction(Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_stat_link), "Stop", stop).build())
+      .build()
+  }
+
+  companion object {
+    private const val ACTION_START = "expo.modules.selfadb.CAPTURE_START"
+    private const val ACTION_STOP = "expo.modules.selfadb.CAPTURE_STOP"
+    private const val EXTRA_RESULT = "result"
+    private const val EXTRA_CONSENT = "consent"
+    private const val CHANNEL = "linktomac_capture"
+
+    /** 1001 to 1005 and 2000 up belong to `ClipForegroundService`. */
+    private const val NOTIF_ID = 1006
+
+    private var instance: CaptureService? = null
+
+    /** The projection held right now, for whoever draws from it. Nobody else stops it: that is [stop]. */
+    internal val current: MediaProjection? get() = instance?.projection
+
+    val isCapturing: Boolean get() = current != null
+
+    /**
+     * Start capturing with what the system's consent screen returned. Call it from that screen's result, while the activity is
+     * still in front: Android does not let this service go to the foreground from the background. Main thread.
+     */
+    fun start(context: Context, resultCode: Int, consent: Intent?): CaptureStart.Verdict {
+      val verdict = CaptureStart.decide(resultCode, consent != null, running = instance != null)
+      when (verdict) {
+        CaptureStart.Verdict.Start -> launch(context, resultCode, consent)
+        CaptureStart.Verdict.NoConsent -> ClipBus.log("capture: not started, no consent")
+        CaptureStart.Verdict.Busy -> ClipBus.log("capture: not started, one is running")
+      }
+      return verdict
+    }
+
+    /** Without [CaptureStart]'s check; on its own only for the debug build, which lets Android do the refusing. */
+    internal fun launch(context: Context, resultCode: Int, consent: Intent?) {
+      try {
+        context.startService(
+          Intent(context, CaptureService::class.java).setAction(ACTION_START)
+            .putExtra(EXTRA_RESULT, resultCode).putExtra(EXTRA_CONSENT, consent),
+        )
+      } catch (e: Exception) {
+        ClipBus.log("capture: could not start the service (${e.javaClass.simpleName})")
+      }
+    }
+
+    fun stop() {
+      instance?.end("stopped by the app")
+    }
+  }
+}

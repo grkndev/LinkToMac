@@ -1030,21 +1030,39 @@ yavaşlık banttan. **Açık not:** geçiş anında aktarım bir kez 6–8 dk ne
 Bu fazda kurulan video pipeline'ı (encoder → framing → stream → decoder) Faz 5'teki kamera da aynen kullanır. Büyüklük: **L**.
 Bağımlılık: Faz 1; Faz 0 kapıları ("60 stream/sn", "encode ≤ 30 ms"), ikisi de **geçti** (0.12). Yalnız LAN-direct.
 
-### [ ] 3.1 Servis kararı ve manifest
+### [x] 3.1 Servis kararı ve manifest
 
 **Amaç.** Ekran yakalama için gereken foreground service tipini ve izinleri eklemek (mevcut servis `specialUse|connectedDevice`).
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-01.)*
+
+**Kararlar.**
+1. Medya oturumları için **ayrı bir servis**. Mevcut servis `START_STICKY` ile kendiliğinden yeniden başlar, yakalama ise onaysız başlayamaz; ayrı olunca yakalamadaki bir hata pano ve dosya
+   aktarımına dokunamaz, tip de iş bitince bırakılır.
+2. Adı **`CaptureService`** (`MediaSessionService` değil): projede `MediaSessionTracker` / `MediaMirror` "telefonda çalan müzik" demek, Android'in de o adda başka bir sınıfı var.
+3. **`startForegroundService` ile değil `startService` ile başlatılır**, servis ön plana kendisi geçer. Tip reddedilirse `startForegroundService` sözü tutulamaz ve sistem bütün süreci kapatır (pano ve dosya dahil).
+4. `MediaProjection` bu aşamada alınır ve bırakılır (sıranın kanıtı); görüntü alınmaz.
 
 **Yapılacaklar.**
-1. Karar (bu aşamada verilir, plana yazılır): medya oturumları için **ayrı bir servis** (`MediaSessionService`) — onay olmadan medya tipinin başlatılamaması kuralını ve oturum bitince tipin bırakılmasını sadeleştirir (ilk tercih). Alternatif: mevcut servise `startForeground(..., type)` ile tip eklemek.
-2. Manifest: `foregroundServiceType="mediaProjection"` servisi; izinler `FOREGROUND_SERVICE_MEDIA_PROJECTION` (kamera/mikrofon tipleri ve izinleri Faz 5'te eklenir).
-3. Android 14+: önce onay (`createScreenCaptureIntent` sonucu), sonra servisin `startForeground(MEDIA_PROJECTION)` çağrısı; sırayı bozan çağrı reddedilir.
-4. `ClipForegroundService`'in mevcut tipi ve ömrü değişmez.
+1. Manifest: `FOREGROUND_SERVICE_MEDIA_PROJECTION` ve `foregroundServiceType="mediaProjection"` servisi (kamera/mikrofon tipleri ve izinleri Faz 5'te eklenir).
+2. `CaptureStart` (saf): onay sonucu, onay verisi, zaten çalışıyor mu → `Start` / `NoConsent` / `Busy`. Onaysız istek servise ulaşmaz.
+3. `CaptureService`: bildirim → `startForeground(MEDIA_PROJECTION)` → `getMediaProjection` → `registerCallback`; her hata yakalanır. `START_NOT_STICKY`. Durma tek yerden: bildirimdeki Stop, `stop()`, `onStop`, servisin kapanması.
+4. Yalnız debug: onay penceresini açan `CaptureProbeActivity`, alıcıda `CAPTURE_BARE` (onaysız deneme) ve `CAPTURE_STATUS`.
+5. `ClipForegroundService`'in mevcut tipi, ömrü ve kodu değişmez.
 
-**Dosyalar.** `modules/selfadb/android/src/main/AndroidManifest.xml`, `quic/MediaSessionService.kt`.
+**Dosyalar.** `modules/selfadb/android/src/main/AndroidManifest.xml`, `quic/CaptureStart.kt`, `quic/CaptureService.kt`, `src/debug/`.
 
-**Testler (beklenen sonuç).** `./gradlew :selfadb:assembleDebug` ve uygulama manifest birleştirmesi hatasız; cihazda onay vermeden servis başlatma denemesi uygulamayı çökertmez (kontrollü hata); mevcut FGS davranışı (yeniden başlama, bildirim) regresyonsuz.
+**Testler (beklenen sonuç).** Birim: `CaptureStart`'ın bütün dalları; release manifest'te yalnız 1 yeni izin, debug parçaları yok. Cihaz: onaysız başlatma servise ulaşmaz; denetim atlanınca sistem reddeder ve 20 sn sonra süreç
+aynıdır; vazgeçince hiçbir şey başlamaz; onayla servis `mediaProjection` tipiyle ön planda, pano servisinin tipi aynı; bildirimden Stop ve ekran kilidi yakalamayı bitirir, pano servisi sürer; süreç ölürse yakalama geri
+gelmez, pano servisi gelir; sonunda doğrudan bağlantı ve iki yönde metin çalışır.
 
 **Bitti ölçütü.** Medya servisi manifestte ve doğru sırayla başlatılabilir; karar yazılı.
+
+*(Sonuç, 2027-01-01, Galaxy S24 Ultra, Android 17: **geçti.** JVM 431 (2 atlanan = elle kanıt), `lint`, `tsc`, log gizliliği 137 dosya; release manifest'te yalnız `FOREGROUND_SERVICE_MEDIA_PROJECTION` yeni, debug parçası yok. Cihazda:
+onaysız istek servise ulaşmadı; denetim atlanınca Android `SecurityException` ile reddetti ve 20 sn sonra süreç aynıydı; vazgeçince hiçbir şey başlamadı; onayla servis tip `0x20` ile ön planda, pano servisi `0x40000000`'da kaldı;
+bizim Stop'umuz, Android'in kendi durdurma düğmesi ve ekran kilidi (1 sn) yakalamayı bitirdi; süreç ölünce pano servisi geri geldi, yakalama gelmedi. Çökme yok.
+**3.2'ye kalan bulgular:** (1) ekran kilidi yalnız **sanal ekranı olan** bir yakalamayı bitirir: onay ile ilk `createVirtualDisplay` arasında kilitlenen telefonda yakalama açık kalır, 3.2 bu aralığı kendisi kapatmalı;
+(2) Android bildirim panelinde kendi durdurma düğmesini de gösteriyor, bizim Stop'umuz onun yanında ikinci düğme oluyor: gerekli mi, 3.2'de karar verilir. Bizim Stop'umuz debug komutuyla, bildirimin kendi eylemi
+tetiklenerek denendi.)*
 
 ### [ ] 3.2 Oturum ve izin akışı
 
@@ -1058,7 +1076,7 @@ Bağımlılık: Faz 1; Faz 0 kapıları ("60 stream/sn", "encode ≤ 30 ms"), ik
 5. Mac, telefon 5 sn içinde cevap vermezse "Telefonda Link To Mac'i aç" ipucunu gösterir; toplam bekleme 60 sn sonra `timeout` ile bırakılır.
 6. **Sonlandırma yönü (0.3 bulgu 5):** Mac yayını kapattığında (pencere, düğme, Unpair) bağlantıyı kendisi kapatmaya güvenmez; `q.end` `cmd` + oturum stream'inde `END\n` ile telefona söyler ve **telefon** bağlantıyı kapatıp yakalamayı durdurur. Telefon yönündeki sonlandırma (durum çubuğu, `onStop`) zaten telefonun kendi kapatmasıdır. Yayın stream'leri hep telefon tarafından başlatıldığı için 0.3'teki fazladan sunucu stream'inden etkilenmez.
 
-**Dosyalar.** `quic/CastConsentActivity.kt`, `quic/MediaSessionService.kt`, `quic/QuicManager.kt`, Mac `Quic/CastController.swift`, Mac "Cast screen" düğmesi (dashboard).
+**Dosyalar.** `quic/CastConsentActivity.kt`, `quic/CaptureService.kt`, `quic/QuicManager.kt`, Mac `Quic/CastController.swift`, Mac "Cast screen" düğmesi (dashboard).
 
 **Testler (beklenen sonuç).** Durum makinesi birim testi (Kotlin ve Swift): `idle → requested → consent → accepted → offered → streaming → ended`, `reject relay`, 5 sn ipucu, 60 sn zaman aşımı, onay verilmeden `q.end`. Cihaz: bildirim → onay → bağlantı kurulur; durum çubuğundan durdurma Mac'te "yayın durdu" gösterir; onay verilmezse Mac zaman aşımı mesajı gösterir; Mac penceresi kapatılınca telefon ≤ 2 sn içinde yakalamayı durdurur ve QUIC bağlantısını kapatır.
 
@@ -1155,7 +1173,7 @@ Bağımlılık: Faz 1; Faz 0 kapıları ("60 stream/sn", "encode ≤ 30 ms"), ik
 
 ### [ ] 3.9 Dokümantasyon güncellemesi (Faz 3)
 
-**Yapılacaklar.** `mobile/CLAUDE.md` (MediaSessionService, ScreenEncoder, VideoSender, BitrateController), `mac/CLAUDE.md` (`Quic/Video*`, `CastWindow`, Cast karosu), kök `CLAUDE.md`, `TECHNICAL.md` (video başlığı, oturum stream'i), `protocol-vectors/README.md`, `RoadMap.md` ("Mirror your Android screen to Mac" maddesi).
+**Yapılacaklar.** `mobile/CLAUDE.md` (CaptureService, ScreenEncoder, VideoSender, BitrateController), `mac/CLAUDE.md` (`Quic/Video*`, `CastWindow`, Cast karosu), kök `CLAUDE.md`, `TECHNICAL.md` (video başlığı, oturum stream'i), `protocol-vectors/README.md`, `RoadMap.md` ("Mirror your Android screen to Mac" maddesi).
 
 **Testler (beklenen sonuç).** Atıflar gerçek; RoadMap maddesi durumu yansıtıyor.
 
@@ -1195,7 +1213,7 @@ oturum `q.req {kind:"audio"}` ile açılır. Büyüklük: **M**. Bağımlılık:
 2. Ekran yansıtma aktifse **aynı** `MediaProjection` örneği kullanılır; ikinci onay istenmez. Yalnız ses istense bile Android ekran paylaşımı onay penceresini gösterir (AudioPlaybackCapture bir MediaProjection ister): bildirim metni bunu açıklar.
 3. PCM, 20 ms'lik bloklar halinde çekirdeğe verilir.
 
-**Dosyalar.** `quic/AudioCapture.kt`, `quic/MediaSessionService.kt`, Mac `Quic/CastController.swift` (ses isteği).
+**Dosyalar.** `quic/AudioCapture.kt`, `quic/CaptureService.kt`, Mac `Quic/CastController.swift` (ses isteği).
 
 **Testler (beklenen sonuç).** Birim: 20 ms blok bölücü (verilen PCM akışı tam 960 örnekli bloklara bölünür, artık bir sonrakine taşınır). Cihaz: ses isteği onay penceresini açar; ekran yansıtma açıkken ikinci onay istenmez; `RECORD_AUDIO` reddedilince anlaşılır mesaj.
 
@@ -1301,9 +1319,9 @@ yalnız LAN'da çalışır; Faz 3/4 pipeline'larını kullanır. Büyüklük: **
 **Yapılacaklar.**
 1. Akış: Mac `q.req {kind:"cam"}` → Android bildirimi → kullanıcı dokunur → şeffaf activity `camera` (5b'de `microphone`) tipli foreground service'i başlatır ve kapanır.
 2. Manifest: `FOREGROUND_SERVICE_CAMERA`, `FOREGROUND_SERVICE_MICROPHONE`, `CAMERA`, `RECORD_AUDIO` (çalışma zamanı izinleri lazily, `blocked` açıklamasıyla).
-3. Servis kararı Faz 3.1'deki `MediaSessionService`'e uyar (ya da ayrı servis, orada verilen karara göre).
+3. Servis kararı Faz 3.1'deki `CaptureService`'e uyar (ya da ayrı servis, orada verilen karara göre).
 
-**Dosyalar.** `quic/CamLaunchActivity.kt`, `AndroidManifest.xml`, `quic/MediaSessionService.kt`.
+**Dosyalar.** `quic/CamLaunchActivity.kt`, `AndroidManifest.xml`, `quic/CaptureService.kt`.
 
 **Testler (beklenen sonuç).** Cihaz: bildirim dokunuşu kamera servisini başlatır; izin reddi/`blocked` anlaşılır mesajla biter; bildirim dokunulmazsa Mac zaman aşımı mesajı gösterir; servis oturum bitince durur. `bun run lint` ve JVM testleri geçer.
 

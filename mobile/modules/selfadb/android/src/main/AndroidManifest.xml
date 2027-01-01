@@ -38,6 +38,12 @@
   -->
   <uses-permission android:name="android.permission.SEND_SMS" />
 
+  <!--
+    Showing this phone's screen on the Mac (QUIC plan, phase 3). A normal permission, never asked for: the user's consent is
+    Android's own screen-capture dialog, once per session. CaptureService cannot run without it.
+  -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
   <!-- mDNS discovery of _adb-tls-pairing / _adb-tls-connect via NsdManager -->
   <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
@@ -94,6 +100,15 @@
         android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
         android:value="clipboard_sync" />
     </service>
+
+    <!--
+      Screen capture, apart from the service above: that one restarts by itself, which a capture cannot without a new consent,
+      and a refused capture must not take the sync down. Runs only while a capture does.
+    -->
+    <service
+      android:name=".quic.CaptureService"
+      android:exported="false"
+      android:foregroundServiceType="mediaProjection" />
 
     <!--
       File transfer (Mac → phone clipboard image): received images are written to

@@ -6,5 +6,12 @@
     <receiver
       android:name="expo.modules.selfadb.QuicSelfTestReceiver"
       android:exported="true" />
+    <!-- Android's consent screen without the Mac's request (stage 3.1). -->
+    <activity
+      android:name="expo.modules.selfadb.CaptureProbeActivity"
+      android:theme="@style/Theme.LinkToMac.Invisible"
+      android:taskAffinity=""
+      android:excludeFromRecents="true"
+      android:exported="true" />
   </application>
 </manifest>

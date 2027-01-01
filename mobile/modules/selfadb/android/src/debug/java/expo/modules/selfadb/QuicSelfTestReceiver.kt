@@ -1,10 +1,14 @@
 package expo.modules.selfadb
 
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
 import androidx.core.content.ContextCompat
+import expo.modules.selfadb.quic.CaptureService
 
 /**
  * Debug builds only (the `src/debug` source set): lets `mobile/scripts/quic-device-test.sh` start the on-device QUIC self-test with
@@ -35,6 +39,33 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
     // Stage 2b.6: the app's Lock button without its screen (the dev build's screen needs Metro).
     if (intent.action == "expo.modules.selfadb.LOCK_MAC") {
       ClipForegroundService.instance?.sendCmd("lock")
+      return
+    }
+    // Stage 3.1: a capture nobody agreed to. Our own check refuses it; `--ez force true` skips that and leaves the refusing to Android.
+    if (intent.action == "expo.modules.selfadb.CAPTURE_BARE") {
+      if (intent.getBooleanExtra("force", false)) CaptureService.launch(context, 0, null) else CaptureService.start(context, 0, null)
+      return
+    }
+    if (intent.action == "expo.modules.selfadb.CAPTURE_STATUS") {
+      ClipBus.log("capture-probe: capturing=${CaptureService.isCapturing}")
+      return
+    }
+    // A virtual display that draws nowhere: only a projection that has one is ended by the lock screen.
+    if (intent.action == "expo.modules.selfadb.CAPTURE_DISPLAY") {
+      probeDisplay = CaptureService.current?.createVirtualDisplay("ltm-probe", 320, 640, 160, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, null)
+      ClipBus.log("capture-probe: display=${probeDisplay != null}")
+      return
+    }
+    // Fires the Stop action of our own notification, exactly as a tap does: Android shows a stop button of its own right next to it.
+    if (intent.action == "expo.modules.selfadb.CAPTURE_TAP_STOP") {
+      val shown = context.getSystemService(NotificationManager::class.java).activeNotifications.firstOrNull { it.id == 1006 }
+      val stop = shown?.notification?.actions?.singleOrNull { it.title == "Stop" }
+      ClipBus.log("capture-probe: stop action found=${stop != null}")
+      stop?.actionIntent?.send()
+      return
+    }
+    if (intent.action == "expo.modules.selfadb.CAPTURE_END") {
+      CaptureService.stop()
       return
     }
     if (intent.action == "expo.modules.selfadb.MEDIA_FAKE") {
@@ -95,5 +126,10 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
           .putExtra(ClipForegroundService.EXTRA_TAMPER, tamper),
       )
     }
+  }
+
+  private companion object {
+    /** Kept, or it would be released with the garbage. */
+    var probeDisplay: VirtualDisplay? = null
   }
 }
