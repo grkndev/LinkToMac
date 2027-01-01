@@ -2,6 +2,8 @@ package expo.modules.selfadb
 
 import expo.modules.selfadb.quic.ConnectRefusal
 import expo.modules.selfadb.quic.ConnectResult
+import expo.modules.selfadb.quic.EncoderConfig
+import expo.modules.selfadb.quic.FrameSink
 import expo.modules.selfadb.quic.QuicAction
 import expo.modules.selfadb.quic.QuicChannel
 import expo.modules.selfadb.quic.QuicError
@@ -16,6 +18,7 @@ import expo.modules.selfadb.quic.QuicSession
 import expo.modules.selfadb.quic.SendStart
 import expo.modules.selfadb.quic.QuicTransport
 import expo.modules.selfadb.quic.VideoCodec
+import expo.modules.selfadb.quic.VideoSender
 import expo.modules.selfadb.quic.VideoWish
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -50,6 +53,10 @@ class QuicManagerTest {
     override fun openUni(handle: Long, channel: QuicChannel): Long? { calls += "openUni:$handle:${channel.typeId}"; return 11L }
     override fun streamWrite(handle: Long, id: Long, bytes: ByteArray): Boolean { calls += "streamWrite:$handle:$id"; return true }
     override fun streamFinish(handle: Long, id: Long): Boolean { calls += "streamFinish:$handle:$id"; return true }
+    override fun sendFrame(handle: Long, channel: QuicChannel, data: java.nio.ByteBuffer, ptsUs: Long, config: EncoderConfig?): Boolean {
+      calls += "sendFrame:$handle:${channel.typeId}:${data.remaining()}:$ptsUs:${config?.let { "${it.codec.wire} ${it.width}x${it.height}" } ?: "-"}"
+      return true
+    }
     var fileDecideResult = true
     override fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean { calls += "fileDecide:$handle:$key:$have:$fd:$err"; return fileDecideResult }
     override fun fileFinish(handle: Long, key: Long, err: Int): Boolean { calls += "fileFinish:$handle:$key:$err"; return true }
@@ -284,6 +291,57 @@ class QuicManagerTest {
     rig.transport.events!!.onPeerEnded()
     assertEquals(QuicSession.State.Ended(QuicSession.End.PeerEnded), rig.manager.state)
     assertEquals(before, rig.sent.size)
+    assertEquals("close:7:0", rig.transport.calls.last())
+  }
+
+  // ---- the screen's frames (stage 3.4) ----
+
+  private val portrait = EncoderConfig(VideoCodec.H264, 1080, 2340, 60, 12_000_000)
+
+  @Test fun framesGoOutOnlyWhileASessionIsOpenAndOnlyAKeyFrameSaysItsSize() {
+    val rig = Rig()
+    val seen = mutableListOf<String>()
+    val meter = object : FrameSink {
+      override fun onConfig(config: EncoderConfig) { seen += "config" }
+      override fun onFrame(data: java.nio.ByteBuffer, ptsUs: Long, key: Boolean) { seen += "$ptsUs" }
+    }
+    val sender = VideoSender({ data, ptsUs, config -> rig.manager.sendFrame(data, ptsUs, config) }, also = meter)
+    val frame = java.nio.ByteBuffer.allocateDirect(10).apply { position(2); limit(7) }
+    sender.onConfig(portrait)
+    sender.onFrame(frame, 1, true)
+    assertTrue(rig.transport.calls.none { it.startsWith("sendFrame") })
+    connected(connecting(rig))
+    sender.onFrame(frame, 2, true)
+    sender.onFrame(frame, 3, false)
+    sender.onConfig(portrait.copy(width = 2340, height = 1080))
+    sender.onFrame(frame, 4, true)
+    assertEquals(
+      listOf("sendFrame:7:2:5:2:h264 1080x2340", "sendFrame:7:2:5:3:-", "sendFrame:7:2:5:4:h264 2340x1080"),
+      rig.transport.calls.filter { it.startsWith("sendFrame") },
+    )
+    assertEquals(listOf("config", "1", "2", "3", "config", "4"), seen)
+  }
+
+  @Test fun aWantedKeyFrameReachesTheEncoderAndFramesLeftOutAreLoggedOnce() {
+    val rig = connected()
+    var wanted = 0
+    rig.manager.onKeyFrameWanted = { wanted++ }
+    val events = rig.transport.events!!
+    events.onKeyFrameWanted(0) // the Mac just asks
+    assertTrue(rig.logs.none { it.startsWith("video:") })
+    events.onKeyFrameWanted(12)
+    events.onKeyFrameWanted(12) // asked again: nothing new was left out
+    events.onKeyFrameWanted(20)
+    assertEquals(4, wanted)
+    assertEquals(listOf("video: the link fell behind, 12 frames left out", "video: the link fell behind, 8 frames left out"), rig.logs.filter { it.startsWith("video:") })
+  }
+
+  @Test fun aMacThatTakesNoMoreFramesEndsTheSession() {
+    val rig = connected()
+    rig.transport.events!!.onClosed(QuicError.NoCredit.code)
+    assertEquals(QuicSession.State.Ended(QuicSession.End.Failed(QuicError.NoCredit)), rig.manager.state)
+    assertTrue(rig.logs.contains("quic: the Mac takes no more frames"))
+    assertTrue("a `q.end` would read as: stopped on your phone", rig.sent.none { it is QuicAction.End })
     assertEquals("close:7:0", rig.transport.calls.last())
   }
 

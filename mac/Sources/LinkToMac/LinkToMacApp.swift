@@ -144,6 +144,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let maxRes = value("max_res").flatMap(Int.init) { wish.maxRes = maxRes }
                 client.cast?.wish = wish
                 if let cast = client.cast, cast.status.isRunning == (url.host == "cast-stop") { cast.toggle() }
+            case "cast-key", "cast-mark", "cast-stats", "cast-record":   // stage 3.4: what arrives of the picture, in numbers
+                let seconds = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "seconds" }?.value.flatMap(Double.init)
+                quic.castTest(url.host ?? "", seconds: seconds ?? 10)
             case "cancel-send": client.cancelOutgoing()
             case "cancel-receive": client.cancelIncoming()
             case "clear-partials": client.partialFiles.forEach(client.clearPartial)

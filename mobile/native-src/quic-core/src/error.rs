@@ -17,6 +17,8 @@ pub enum ErrorCode {
     Protocol = 5,
     /// Anything that is our own fault (runtime, panic).
     Internal = 6,
+    /// The peer lets no further stream begin (stage 3.4): the picture would stand still for ever without saying so.
+    NoCredit = 7,
 }
 
 impl ErrorCode {
@@ -32,6 +34,7 @@ impl ErrorCode {
             4 => Self::LinkLost,
             5 => Self::Protocol,
             6 => Self::Internal,
+            7 => Self::NoCredit,
             _ => return None,
         })
     }
@@ -45,6 +48,7 @@ impl ErrorCode {
             Self::LinkLost => "LinkLost",
             Self::Protocol => "Protocol",
             Self::Internal => "Internal",
+            Self::NoCredit => "NoCredit",
         }
     }
 }

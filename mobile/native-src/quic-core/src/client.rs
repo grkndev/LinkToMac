@@ -30,6 +30,7 @@ use crate::file::{
 };
 use crate::params::ConnectParams;
 use crate::pin::{client_config_with_flag, SERVER_NAME};
+use crate::video::{self, DropPolicy, FrameHeader, Picture};
 
 /// Application close codes (the peer sees them; they carry no data).
 const CLOSE_NORMAL: u32 = 0;
@@ -89,8 +90,10 @@ pub enum Event {
     FileProgress { key: u64, done: u64 },
     /// The file sent under `key` is over (stage 2.5). **Every `send_file` that returned true ends with exactly one `FileSent`, before `Closed`.**
     FileSent { key: u64, result: SendResult },
+    /// Ask the encoder for a key frame (stage 3.4): the Mac wants one, or frames were left out. `left_out` = how many since the start.
+    KeyFrameWanted { left_out: u64 },
     Stats(Stats),
-    /// The end. `None`: we or the peer ended it. `Some(LinkLost)`: an open connection was lost.
+    /// The end. `None`: we or the peer ended it. `Some(LinkLost)`: an open connection was lost. `Some(NoCredit)`: the Mac takes no more frames.
     Closed(Option<ErrorCode>),
 }
 
@@ -150,6 +153,7 @@ enum Command {
     /// A real file send (stage 2.5): `file` is ours from here on and is closed when the transfer ends (or when this command is dropped).
     SendFile { key: u64, header: Header, file: std::fs::File },
     CancelFile(u64),
+    Frame { channel: QuicChannel, pts_us: u64, picture: Option<Picture>, data: Bytes },
     Close(u32),
 }
 
@@ -267,6 +271,16 @@ impl Client {
     /// whose last byte is already written: it is finished, not cancelled. Callable from any thread.
     pub fn cancel_receive(&self, key: u64) -> bool {
         answer(&self.gate.cancels, key, ())
+    }
+
+    /// Sends one encoded frame on a stream of its own (stage 3.4); `picture` for a key frame and only then. Frames are left out when the link does
+    /// not keep up ([`DropPolicy`]), and then, or when the Mac asks, [`Event::KeyFrameWanted`] follows. Never blocks. False when the client is
+    /// gone or the frame is empty or larger than [`video::MAX_FRAME_BYTES`].
+    pub fn send_frame(&self, channel: QuicChannel, pts_us: u64, picture: Option<Picture>, data: Bytes) -> bool {
+        if data.is_empty() || data.len() > video::MAX_FRAME_BYTES {
+            return false;
+        }
+        self.tx.send(Command::Frame { channel, pts_us, picture, data }).is_ok()
     }
 
     /// Closes the connection and waits for the client thread (which gives the CONNECTION_CLOSE time to leave).
@@ -387,8 +401,9 @@ async fn run(params: ConnectParams, sink: Arc<dyn EventSink>, timeouts: Timeouts
     sink.event(Event::Connected);
 
     let next_id = Arc::new(AtomicU64::new(1));
-    let (ended_tx, mut ended_rx) = mpsc::unbounded_channel::<()>();
-    spawn_session_reader(lines, Arc::clone(&sink), ended_tx);
+    let (said_tx, mut said_rx) = mpsc::unbounded_channel::<PeerSaid>();
+    let _ = session_tx.set_priority(video::SESSION_PRIORITY);
+    spawn_session_reader(lines, Arc::clone(&sink), said_tx);
     spawn_datagram_reader(conn.clone(), Arc::clone(&sink));
     spawn_uni_acceptor(conn.clone(), Arc::clone(&sink), Arc::clone(&next_id));
     let file_tasks = spawn_bi_acceptor(conn.clone(), Arc::clone(&sink), Arc::clone(&next_id), gate, timeouts);
@@ -397,6 +412,7 @@ async fn run(params: ConnectParams, sink: Arc<dyn EventSink>, timeouts: Timeouts
     let mut streams: HashMap<u64, quinn::SendStream> = HashMap::new();
     let mut test_sends = tokio::task::JoinSet::new();
     let mut cancels: HashMap<u64, oneshot::Sender<()>> = HashMap::new();
+    let mut frames = Frames::new(conn.clone(), Arc::clone(&sink));
     let mut close_code = CLOSE_NORMAL;
     let outcome = loop {
         tokio::select! {
@@ -433,14 +449,20 @@ async fn run(params: ConnectParams, sink: Arc<dyn EventSink>, timeouts: Timeouts
                 Some(Command::CancelFile(key)) => {
                     if let Some(cancel) = cancels.remove(&key) { let _ = cancel.send(()); }
                 }
+                Some(Command::Frame { channel, pts_us, picture, data }) => frames.send(channel, pts_us, picture, data),
             },
+            no_credit = frames.step() => if no_credit { break Some(ErrorCode::NoCredit); },
             // Only a real END ends the session cleanly. The reader task also drops its sender when the connection dies; that closed channel
             // must not look like an END (the pattern disables this branch then, and `conn.closed()` reports the loss).
-            Some(()) = ended_rx.recv() => break None,
+            Some(said) = said_rx.recv() => match said {
+                PeerSaid::End => break None,
+                PeerSaid::WantsKeyFrame => frames.peer_asked(),
+            },
             _ = conn.closed() => break Some(ErrorCode::LinkLost),
         }
     };
-    if outcome.is_none() {
+    drop(frames);
+    if matches!(outcome, None | Some(ErrorCode::NoCredit)) {
         finish_connection(&conn, &endpoint, close_code, timeouts.close_wait).await;
     }
     // The connection is over, so every file task fails on its next read. They must be allowed to SAY so (their `FileFailed` events come before
@@ -537,14 +559,128 @@ async fn open_uni(
     Ok(id)
 }
 
-fn spawn_session_reader(mut lines: LineReader, sink: Arc<dyn EventSink>, ended: mpsc::UnboundedSender<()>) {
+/// What the Mac says on the session stream that the client handles itself.
+enum PeerSaid {
+    End,
+    WantsKeyFrame,
+}
+
+/// How one frame's stream ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameEnd {
+    /// The Mac has it, or it was taken back, or the connection broke (which the main loop sees by itself).
+    Over,
+    NoCredit,
+}
+
+/// How long a frame may wait for the Mac to let its stream begin.
+const CREDIT_WAIT: Duration = Duration::from_secs(2);
+
+/// The frames on their way, each on a stream and in a task of its own, so that a slow link holds up neither the commands nor a newer frame.
+struct Frames {
+    conn: quinn::Connection,
+    sink: Arc<dyn EventSink>,
+    policy: DropPolicy,
+    started: Instant,
+    tasks: tokio::task::JoinSet<(u32, FrameEnd)>,
+    take_back: HashMap<u32, oneshot::Sender<()>>,
+}
+
+impl Frames {
+    fn new(conn: quinn::Connection, sink: Arc<dyn EventSink>) -> Self {
+        Self { conn, sink, policy: DropPolicy::default(), started: Instant::now(), tasks: tokio::task::JoinSet::new(), take_back: HashMap::new() }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn send(&mut self, channel: QuicChannel, pts_us: u64, picture: Option<Picture>, data: Bytes) {
+        let offer = self.policy.offer(self.now_ms(), picture.is_some());
+        for old in offer.abandon {
+            if let Some(stop) = self.take_back.remove(&old) {
+                let _ = stop.send(());
+            }
+        }
+        if offer.send {
+            let header = FrameHeader { channel, frame_no: offer.frame_no, pts_us, length: data.len() as u32, picture };
+            let (stop_tx, stop_rx) = oneshot::channel();
+            self.take_back.insert(offer.frame_no, stop_tx);
+            self.tasks.spawn(frame_task(self.conn.clone(), header, data, stop_rx));
+        }
+        self.ask();
+    }
+
+    fn peer_asked(&mut self) {
+        self.policy.peer_asked();
+        self.ask();
+    }
+
+    fn ask(&mut self) {
+        if self.policy.ask_now(self.now_ms()) {
+            self.sink.event(Event::KeyFrameWanted { left_out: self.policy.left_out() });
+        }
+    }
+
+    /// Waits for the next thing that happens to a frame on its way. True: the Mac lets no more streams begin. Nothing is lost when this future
+    /// is dropped half way (the main loop drops it whenever a command comes first).
+    async fn step(&mut self) -> bool {
+        let ended = tokio::select! {
+            Some(ended) = self.tasks.join_next() => ended.ok(),
+            _ = tokio::time::sleep(Duration::from_millis(100)), if self.policy.is_waiting() => None,
+            else => std::future::pending().await,
+        };
+        if let Some((frame_no, end)) = ended {
+            self.take_back.remove(&frame_no);
+            self.policy.done(frame_no);
+            if end == FrameEnd::NoCredit {
+                return true;
+            }
+        }
+        self.ask();
+        false
+    }
+}
+
+async fn frame_task(conn: quinn::Connection, header: FrameHeader, data: Bytes, mut stop: oneshot::Receiver<()>) -> (u32, FrameEnd) {
+    let frame_no = header.frame_no;
+    let opened = tokio::select! {
+        opened = timeout(CREDIT_WAIT, conn.open_uni()) => opened,
+        _ = &mut stop => return (frame_no, FrameEnd::Over),
+    };
+    let mut stream = match opened {
+        Err(_) => return (frame_no, FrameEnd::NoCredit),
+        Ok(Err(_)) => return (frame_no, FrameEnd::Over),
+        Ok(Ok(stream)) => stream,
+    };
+    let _ = stream.set_priority(video::priority(frame_no));
+    let arrived = async {
+        stream.write_all_chunks(&mut [video::encode_header(&header).into(), data]).await.ok()?;
+        stream.finish().ok()?;
+        stream.stopped().await.ok()
+    };
+    let taken_back = tokio::select! {
+        _ = arrived => false,
+        _ = &mut stop => true,
+    };
+    if taken_back {
+        // Also after `finish`: what is not sent yet is then thrown away instead of taking the key frame's place.
+        let _ = stream.reset(quinn::VarInt::from_u32(STREAM_CANCELLED));
+    }
+    (frame_no, FrameEnd::Over)
+}
+
+fn spawn_session_reader(mut lines: LineReader, sink: Arc<dyn EventSink>, said: mpsc::UnboundedSender<PeerSaid>) {
     tokio::spawn(async move {
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) if line == "END" => {
                     sink.event(Event::PeerEnded);
-                    let _ = ended.send(());
+                    let _ = said.send(PeerSaid::End);
                     return;
+                }
+                Ok(Some(line)) if line == video::KEY_REQUEST => {
+                    let _ = said.send(PeerSaid::WantsKeyFrame);
                 }
                 Ok(Some(line)) => sink.event(Event::SessionLine(line)),
                 // The session stream closing or failing is the connection's business (`conn.closed()` reports it).

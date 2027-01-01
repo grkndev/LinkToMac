@@ -381,13 +381,13 @@ class QuicSessionStateTest {
 
   @Test fun errorCodesKeepTheirNumbersAndNames() {
     // Rust's `ErrorCode` (tests/params.rs) pins the same table: the numbers cross JNI, the names go to logs.
-    val table = listOf(1 to "FpMismatch", 2 to "TokenRejected", 3 to "Timeout", 4 to "LinkLost", 5 to "Protocol", 6 to "Internal")
+    val table = listOf(1 to "FpMismatch", 2 to "TokenRejected", 3 to "Timeout", 4 to "LinkLost", 5 to "Protocol", 6 to "Internal", 7 to "NoCredit")
     for ((number, name) in table) {
       assertEquals(name, QuicError.fromCode(number)?.name)
       assertEquals(number, QuicError.fromCode(number)?.code)
     }
     assertNull(QuicError.fromCode(0))
-    assertNull(QuicError.fromCode(7))
+    assertNull(QuicError.fromCode(8))
   }
 
   // ---- a request the user has to agree to (stage 3.2) ----

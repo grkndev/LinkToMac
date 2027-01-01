@@ -34,6 +34,24 @@ final class QuicService {
     /// The phone's screen on this Mac (stage 3.2).
     @ObservationIgnored let cast = CastController()
 
+    #if DEBUG
+    @ObservationIgnored private let videoMeter = VideoMeter { NSLog("[CastTest] %@", $0) }
+
+    /// `linktomac://cast-key`, `cast-mark`, `cast-stats` and `cast-record?seconds=10` (`quic-device-test.sh castvideo`). The record is for the test
+    /// pattern: it writes what the phone shows to a file.
+    func castTest(_ what: String, seconds: Double) {
+        switch what {
+        case "cast-key":
+            videoMeter.keyAsked()
+            server?.askForKeyFrame()
+        case "cast-mark": videoMeter.restart()
+        case "cast-stats": server?.videoCounts { [videoMeter] _, late, asked in videoMeter.report(late: late, asked: asked) }
+        case "cast-record": videoMeter.record(seconds: seconds, to: URL(fileURLWithPath: "/tmp/linktomac-cast-record.h264"))
+        default: break
+        }
+    }
+    #endif
+
     init(client: RelayClient) {
         self.client = client
         client.cast = cast
@@ -183,6 +201,9 @@ final class QuicService {
         created.onCastState = { [weak self] state in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.cast.sessionChanged(state) } }
         }
+        #if DEBUG
+        created.onVideoFrame = { [videoMeter] frame in videoMeter.shown(frame) }
+        #endif
         // In order: a hop per event, all on the main queue (separate Tasks may overtake each other).
         created.onFileProgress = { [weak self] progress in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.client?.quicFileProgress(progress) } }

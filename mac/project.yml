@@ -104,6 +104,10 @@ targets:
       - path: Sources/LinkToMac/Quic/LanDoubt.swift
       # What the user is told about the phone's screen (stage 3.2): session state -> sentence. Pure Foundation.
       - path: Sources/LinkToMac/Quic/CastStatus.swift
+      # The phone's screen, frame by frame (stage 3.4): header, order, and the debug measurements. Pure Foundation.
+      - path: Sources/LinkToMac/Quic/VideoStream.swift
+      - path: Sources/LinkToMac/Quic/VideoReceiver.swift
+      - path: Sources/LinkToMac/Quic/VideoMeter.swift
       # The QUIC file stream's bytes (stage 2.2, Faz 2): header, have, result, limits. Pure Foundation.
       - path: Sources/LinkToMac/Quic/QuicFileStream.swift
       # The Mac's side of receiving a file over QUIC (stage 2.4, Faz 2): the pure rules and the disk half (.qpart, resume, move).

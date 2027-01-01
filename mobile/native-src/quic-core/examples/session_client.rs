@@ -9,6 +9,8 @@
 //!   wrong-fp   fingerprint flipped: Failed(FpMismatch)
 //!   wrong-tok  last token byte flipped: Failed(TokenRejected) within 1.5 s
 //!   streams    --count N short uni streams, all counted by the server (`COUNT N`)
+//!   frames     --count N encoded frames (stage 3.4) at 1000 a second, every 600th a key frame, then waits for the server's END: PASS only if the
+//!              link kept up (no key frame asked for). The server side checks that all of them arrived.
 //!   end        connected, then waits up to --wait SECS (default 15) for the server's END (PeerEnded)
 
 use std::process::ExitCode;
@@ -21,6 +23,7 @@ use quic_core::client::{Client, Event, EventSink, Timeouts};
 use quic_core::error::ErrorCode;
 use quic_core::params::{decode_token, encode_token, ConnectParams};
 use quic_core::pin::parse_fingerprint_hex;
+use quic_core::video::{Picture, VideoCodec};
 
 struct Collector(Mutex<mpsc::Sender<Event>>);
 
@@ -156,6 +159,24 @@ fn end(args: &Args) -> Result<String, String> {
     Ok(format!("PeerEnded after {} ms", started.elapsed().as_millis()))
 }
 
+fn frames(args: &Args) -> Result<String, String> {
+    let (client, rx) = connected(args)?;
+    let started = Instant::now();
+    for i in 0..args.count {
+        std::thread::sleep((started + Duration::from_millis(u64::from(i))).saturating_duration_since(Instant::now()));
+        let key = (i % 600 == 0).then_some(Picture { codec: VideoCodec::H264, width: 1080, height: 2340 });
+        let data: Vec<u8> = (0..if key.is_some() { 20_000 } else { 2_000 }).map(|b: u32| (b.wrapping_mul(31) + i) as u8).collect();
+        if !client.send_frame(QuicChannel::Screen, started.elapsed().as_micros() as u64, key, data.into()) {
+            return Err(format!("frame {i} was not taken"));
+        }
+    }
+    let sending = started.elapsed();
+    match wait_for(&rx, Duration::from_secs(args.wait), |e| matches!(e, Event::PeerEnded | Event::KeyFrameWanted { .. } | Event::Closed(_)))? {
+        Event::PeerEnded => Ok(format!("{} frames in {} ms", args.count, sending.as_millis())),
+        other => Err(format!("{other:?}")),
+    }
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
@@ -170,6 +191,7 @@ fn main() -> ExitCode {
         "wrong-fp" => wrong_fp(&args),
         "wrong-tok" => wrong_tok(&args),
         "streams" => streams(&args),
+        "frames" => frames(&args),
         "end" => end(&args),
         other => Err(format!("unknown scenario {other}")),
     };

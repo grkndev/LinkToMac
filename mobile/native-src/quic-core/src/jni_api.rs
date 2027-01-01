@@ -14,7 +14,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
+use bytes::Bytes;
+use jni::objects::{GlobalRef, JByteArray, JByteBuffer, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 
@@ -23,6 +24,7 @@ use crate::client::{Client, Event, EventSink, FileDecision, SendResult, Stats, T
 use crate::error::ErrorCode;
 use crate::file::{Header, WireError};
 use crate::params::{ConnectParams, ParamError};
+use crate::video::{Picture, VideoCodec};
 
 /// Why `nativeConnect` returned no handle (negative values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +230,7 @@ impl JniSink {
             Event::FileReceiveProgress { key, done } => {
                 self.call("onFileReceiveProgress", "(JJ)V", |_| Some(vec![JValueOwned::Long(key as jlong), JValueOwned::Long(done as jlong)]))
             }
+            Event::KeyFrameWanted { left_out } => self.call("onKeyFrameWanted", "(J)V", |_| Some(vec![JValueOwned::Long(left_out as jlong)])),
             // 0 = ended cleanly (we or the peer); otherwise the error code number.
             Event::Closed(code) => self.call("onClosed", "(I)V", |_| Some(vec![JValueOwned::Int(code.map_or(0, ErrorCode::as_i32))])),
         }
@@ -334,6 +337,46 @@ pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeStreamWrite
 #[no_mangle]
 pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeStreamFinish(_env: JNIEnv, _class: JClass, handle: jlong, id: jlong) -> jboolean {
     flag(with_client(handle, false, |client| client.stream_finish(id as u64)))
+}
+
+/// JNI: `QuicCore.nativeSendFrame(handle, channel, data, offset, size, ptsUs, codec, width, height): Boolean` (stage 3.4). `data` is a DIRECT
+/// buffer (what an encoder hands out); it is read during the call only. `codec` 0 = not a key frame, and `width` / `height` are ignored then.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeSendFrame(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    channel: jint,
+    data: JByteBuffer,
+    offset: jint,
+    size: jint,
+    pts_us: jlong,
+    codec: jint,
+    width: jint,
+    height: jint,
+) -> jboolean {
+    let Some(channel) = QuicChannel::from_type_id(channel as u64).filter(|c| !c.is_bidirectional()) else { return JNI_FALSE };
+    let Some(picture) = picture_from_jni(codec, width, height) else { return JNI_FALSE };
+    let (Ok(start), Ok(capacity)) = (env.get_direct_buffer_address(&data), env.get_direct_buffer_capacity(&data)) else { return JNI_FALSE };
+    let (Ok(offset), Ok(size)) = (usize::try_from(offset), usize::try_from(size)) else { return JNI_FALSE };
+    if start.is_null() || offset.checked_add(size).is_none_or(|end| end > capacity) {
+        return JNI_FALSE;
+    }
+    // SAFETY: `start` is the address of a direct buffer of `capacity` bytes that the caller's `data` keeps alive during this call, and
+    // `offset + size` was just checked against it. The bytes are copied before the call returns.
+    let frame = Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(start.add(offset), size) });
+    flag(with_client(handle, false, |client| client.send_frame(channel, pts_us as u64, picture, frame)))
+}
+
+/// `Some(None)` = not a key frame, `None` = numbers that cannot be a picture.
+pub fn picture_from_jni(codec: i32, width: i32, height: i32) -> Option<Option<Picture>> {
+    if codec == 0 {
+        return Some(None);
+    }
+    let codec = u8::try_from(codec).ok().and_then(VideoCodec::from_number)?;
+    let (width, height) = (u16::try_from(width).ok()?, u16::try_from(height).ok()?);
+    (width > 0 && height > 0).then_some(Some(Picture { codec, width, height }))
 }
 
 /// JNI: `QuicCore.nativeClose(handle, code)`: closes, waits for the CONNECTION_CLOSE to leave (at most a few seconds) and forgets the handle.

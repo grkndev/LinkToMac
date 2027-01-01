@@ -1137,23 +1137,40 @@ otomatik yarısı da yeniden geçti.
 ekranda karelerin %1–2'si atılıyordu; 62 ile binde 4–5'e indi, sıfırlanmadı (120 Hz'de 0). (c) `KEY_OPERATING_RATE=32767` üç turda, 120 ve 60 Hz'de her seferinde kazandı: durandan ilk kare ~35 yerine ~18 ms; 120 değerinin ölçülebilir etkisi yok.
 **Denenmeyenler:** anahtarı reddeden bir kodlayıcı (S24 reddetmiyor), pil tüketimi (3 dk'da sıcaklık artışı iki ayarda da 0,9 °C), başka bir telefon.)*
 
-### [ ] 3.4 Framing ve akış kontrolü
+### [x] 3.4 Framing ve akış kontrolü
 
-**Amaç.** Frame'leri QUIC stream'leriyle taşımak, kuyruk büyüyünce gecikmeyi sınırlamak.
+**Amaç.** Kareleri QUIC akışlarıyla Mac'e taşımak; ağ yetişemeyince görüntünün giderek geride kalmasını önlemek. Pencere 3.6'da.
+*(Ayrıntılandı ve üç noktada değişti, kullanıcı onaylı 2027-01-01.)*
+
+**Kararlar.**
+1. Mac'e ulaşmamış en eski kare 150 ms'yi geçerse aradaki kareler bırakılır, görüntü yeni bir tam kareyle sürer (eski ölçüt kare sayısıydı; süre 30 ve 60 fps'de aynı davranır).
+2. Eksik karede Mac 100 ms bekler, sonra tam kare ister. Eksik kare o arada gelirse sırayla sürer, gelmezse ilk tam kareye atlar.
+3. **Çıkarılanlar:** `ConfigChange` mesajı (her tam kare kendi boyutunu ve kodlayıcısını taşır), `Bitrate` mesajı (3.5'te kararı yalnız telefon verir), başlıktaki `session_id` (bağlantı başına tek oturum var).
+4. Öncelik: oturum mesajları > kareler (eski kare önce) > dosya. Mac → telefon dosyanın ayarı 6.1'de.
+5. Mac 2 sn boyunca yeni akış kabul etmezse yayın hata cümlesiyle biter (`NoCredit`), sessizce donmaz.
 
 **Yapılacaklar.**
-1. Her frame tip `0x02` olan ayrı bir uni stream: başlık `{session_id, frame_no, pts_us, flags(key, config)}` + NAL verisi (başlık biçimi vektörle sabit). `pts_us` **monotonik saatten** gelir (`System.nanoTime()`: Surface damgası CLOCK_MONOTONIC; `elapsedRealtimeNanos` bu cihazda 6,15 gün farklı, 0.8 bulgu 68).
-2. Gönderen: uçuştaki frame sayısı eşiği aşarsa keyframe olmayan frame'leri bir sonraki keyframe'e kadar düşürür; eski stream'leri `RESET` eder.
-3. *(Silindi, 0.12, kullanıcı onaylı 2026-11-19: Faz 0'da "60 stream/sn" kapısı geçti, tek akışlı yedek yol gerekmedi.)*
-4. Alıcı: decode hatası ya da kayıp referans frame'de oturum stream'inden `RequestKeyframe` gönderir; gönderen anında keyframe üretir.
-5. Oturum stream'i (bidi): `RequestKeyframe`, `Bitrate`, `ConfigChange` ack, oturum sonu mesajları (biçim vektörle sabit).
-6. **Stream kredisi (0.5 bulgusu, onaylı 2026-11-15).** Kare başına stream, bağlantı ömrü boyunca on binlerce stream demektir (60/sn ile saatte 216 000) ve Network.framework yeni kredi vermez; Mac alıcısı 1.6 madde 8'deki kredi yükseltmesini kullanır (`VideoReceiver` kendi başına kredi yönetmez, 1.6'daki `StreamCredit`'i çağırır). Gönderen `open_uni()` çağrısını **zaman aşımıyla** sarar (örn. 2 sn); aşılırsa bunu "alıcı kredi vermiyor" hatası sayıp oturumu sonlandırır, sessizce beklemez.
+1. Biçim (vektörle sabit, `quic-control.json` `video` bölümü): kare başına uni akış `0x02` ‖ bayraklar u8 (bit 0 tam kare) ‖ `frame_no` u32 ‖ `pts_us` u64 ‖ uzunluk u32 ‖ tam karede kodlayıcı u8, genişlik u16, yükseklik u16 ‖ Annex-B verisi.
+   Big-endian; veri ≤ 8 MiB. `pts_us` `System.nanoTime()` saatinden (0.8 bulgu 68). Kamera (5.2) aynı biçimi `0x03` ile kullanır. Oturum akışında yeni satır: `KEY` (Mac → telefon).
+2. Rust `video.rs`: başlık + `DropPolicy` (saf). Atılan kare de numara alır. Atma başlayınca eski kareler `RESET` edilir; kuyruk boşalınca, en geç 500 ms'de bir tam kare istenir; tam kare hiç atılmaz. `client.rs`: kare başına görev, ulaştı bilgisi `stopped()`.
+3. Kotlin `VideoSender` (`FrameSink`); `KeyFrameWanted` → `CastPrompt.requestKeyFrame()`. `EncodeMeter` yalnız debug'da yanında çalışır.
+4. Mac `VideoStream` (başlık), `VideoReceiver` (sıra, boşluk, `KEY`; en çok 120 kare / 16 MiB), `QuicListener`'da ekran rolü (yalnız `cast` oturumunda), `QuicServer.onVideoFrame`.
+5. **Stream kredisi (0.5 bulgusu, onaylı 2026-11-15).** Kare başına akış saatte 216 000 akış demektir ve Network.framework yeni kredi vermez; alıcı 1.6'daki `StreamCredit`'i kullanır. Gönderen `open_uni()` çağrısını 2 sn ile sınırlar.
 
-**Dosyalar.** `quic-core/src/video.rs`, `quic/VideoSender.kt`, Mac `Quic/VideoReceiver.swift`, `protocol-vectors/quic-control.json` (video başlığı bölümü).
+**Dosyalar.** `protocol-vectors/quic-control.json`, `quic-core/src/video.rs`, `client.rs`, `jni_api.rs`, `quic/VideoSender.kt`, `QuicCore.kt`, `QuicManager.kt`, `CastPrompt.kt`, Mac `Quic/VideoStream.swift`, `Quic/VideoReceiver.swift`, `Quic/QuicListener.swift`,
+`mobile/scripts/quic-device-test.sh castvideo`.
 
-**Testler (beklenen sonuç).** Vektör: frame başlığı ve oturum stream mesajları iki platformda aynı. Rust birim: düşürme politikası (eşik aşılınca delta frame düşer, keyframe düşmez, sonraki keyframe'e kadar delta yok); `open_uni()` zaman aşımı kredi hatası olarak raporlanır. Cihaz/localhost: 10 000'den fazla frame (4096 sınırını aşan) kredi tıkanması olmadan akar. UDP proxy ile %2 yapay kayıp: görüntü ≤ 1 sn içinde toparlanır (3.10'da ölçülür; burada politika testi).
+**Testler (beklenen sonuç).** Vektörler Rust ve Swift'te. Birim: atma kuralı; sıraya koyma (sırasız, eksik, geç, yarım, art arda boyut değişimi). Rust: test içi UDP aktarıcıyla 2 sn band boğma ve %2 kayıp → teslim edilen karenin yaşı sınırlı, band açılınca ≤ 1 sn'de
+görüntü sürer; kredi vermeyen sunucu → `NoCredit`. Gerçek Mac alıcısı + Rust istemcisi: 12 000 kare takılmadan, sırayla. Cihaz (tek onay, ~2 dk; kısaltıldı, kullanıcı onaylı 2027-01-01): 1 dk hareketli ekranda eksik kare ≤ %1; duran ekranda 3 tam kare isteği ≤ 500 ms (ikisi de ölçümden sonra gerçek ağa göre değiştirildi, kullanıcı onaylı: önce 0 ve 300 ms idi);
+yatay ve geri döndürme ≤ 1 sn; 10 sn'lik kayıt hatasız çözülür; Mac'ten temiz durdurma. 3 dk'lık ölçüm, 10 tam kare isteği, 4 döndürme, yayın sırasında telefondan 300 MB dosya (`castvideo`, `VIDEO_FULL=1`), uçtan uca gecikme ve gerçek ağda kayıp 3.10'da.
 
 **Bitti ölçütü.** Frame taşıma ve düşürme politikası testli; keyframe isteği çalışıyor.
+
+*(Sonuç, 2027-01-01, Galaxy S24 Ultra (Android 17) ve Mac Debug, <campus Wi-Fi>, telefon 2,4 GHz'de: **geçti (değişen ölçütle).** Birim: Rust 159, JVM 476 (2 atlanan), Mac 506, bun 153, `lint`, `tsc`, clippy, log gizliliği; Release Mac ikilisinde
+deneme parçası yok. Gerçek Mac alıcısı: 12 000 kare eksiksiz, sırayla; yarıda kesilen kare gösterilmedi, `KEY` istendi. Test içi aktarıcı: 2 sn 1 Mbit/sn'de 2 kare geç (kural kapalıyken 109 kare, 1,9 sn), band açılınca < 0,1 sn; %2 kayıpta 360/360, en uzun
+duruş 36 ms. Cihaz (`quic-device-test.sh castvideo`): 1 dk'da 3711 kare geldi, 17 eksik (%0,5); en düşük gecikmenin üstünde medyan 16, p95 92, p99 126, en çok 232 ms; tam kare isteği 186, 386, 353 ms; döndürme 199 ve 205 ms; kayıt 624/624 kare hatasız.
+**Öğrenilenler:** (a) Ağ kendisi duraklıyordu: modeme ping Mac'ten 151, telefondan 111 ms'ye çıktı; 150 ms kuralı dakikada 11 kez çalıştı. (b) Her seferinde bırakılan 10–15 karenin çoğu aslında Mac'e varmıştı, yalnız onayı gecikmişti. (c) Bitrate sabit
+(12 Mbit/sn): daha yavaş ağda görüntü sık atlar, 3.5'in işi. **Bakılmayanlar:** en uzun duruşun süresi, telefon Wi-Fi'ının yayın sırasında uykuya geçip geçmediği (ikisi 3.5'te).)*
 
 ### [ ] 3.5 Adaptif bitrate
 
@@ -1219,7 +1236,7 @@ ekranda karelerin %1–2'si atılıyordu; 62 ile binde 4–5'e indi, sıfırlanm
 
 ### [ ] 3.10 Faz 3 genel testi
 
-**Beklenen sonuç.** Tüm bileşen testleri geçer; cihazda: (1) 1080p 60 fps yayın, **uçtan uca gecikme ≤ 120 ms** (iki ekran aynı karede kronometreyle çekilerek ölçülür); (2) %2 yapay paket kaybında görüntü 1 sn içinde toparlanır; (3) ekran dönünce yayın kopmaz; (4) telefon 30 dk ekranı kapalı bekledikten sonra Mac'ten başlatma isteği bildirimi gelir; (5) `FLAG_SECURE` siyah, çökme yok; (6) bitrate ağa uyum sağlar; (7) mevcut özellikler regresyonsuz. Hedefe ulaşılamazsa (0.8 kapısına göre) hedef 1080p 30 fps / 720p'ye iner — bu değişiklik kullanıcı onayıyla plana yazılır.
+**Beklenen sonuç.** Tüm bileşen testleri geçer; cihazda: (1) 1080p 60 fps yayın, **uçtan uca gecikme ≤ 120 ms** (iki ekran aynı karede kronometreyle çekilerek ölçülür); (2) %2 yapay paket kaybında görüntü 1 sn içinde toparlanır; (3) ekran dönünce yayın kopmaz; (4) telefon 30 dk ekranı kapalı bekledikten sonra Mac'ten başlatma isteği bildirimi gelir; (5) `FLAG_SECURE` siyah, çökme yok; (6) bitrate ağa uyum sağlar; (7) mevcut özellikler regresyonsuz; (8) 3.4'ten taşınan uzun ölçüm (`VIDEO_FULL=1 quic-device-test.sh castvideo`): 3 dk 1080p60 eksik kare ≤ %1, duran ekranda 10 tam kare isteği ≤ 500 ms, 4 döndürme ≤ 1 sn, yayın sırasında telefondan 300 MB dosya sağlam ve görüntü sürüyor. Hedefe ulaşılamazsa (0.8 kapısına göre) hedef 1080p 30 fps / 720p'ye iner — bu değişiklik kullanıcı onayıyla plana yazılır.
 
 ---
 

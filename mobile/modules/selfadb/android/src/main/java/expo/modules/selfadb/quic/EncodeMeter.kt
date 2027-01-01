@@ -4,7 +4,7 @@ import java.nio.ByteBuffer
 import java.util.Locale
 
 /**
- * Debug builds: measures what the encoder delivers instead of sending it (stage 3.3; the stream comes with 3.4). Every ten seconds, and when asked,
+ * Debug builds: measures what the encoder delivers (stage 3.3), beside the frames' way to the Mac. Every ten seconds, and when asked,
  * one log line with numbers only; `quic-device-test.sh castenc` reads them.
  */
 class EncodeMeter(private val log: (String) -> Unit, private val now: () -> Long = System::nanoTime) : FrameSink {

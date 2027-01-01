@@ -431,6 +431,83 @@ struct QuicProductionClientIntegrationTests {
         #expect(result.passed, "\(result.line)")
     }
 
+    /// The Mac asks for the phone's screen and the phone says yes: the offer a client connects with.
+    private func castOffer(_ h: Harness) throws -> QuicOffer {
+        h.server.requestCast(VideoWish(), onLan: true) { _ in }
+        var asked: String?
+        #expect(waitFor(5) {
+            for case let .request(sid, kind, _) in h.actions.all where kind == .cast { asked = sid }
+            return asked != nil
+        })
+        h.server.receive(.accept(sid: try #require(asked)), onLan: true)
+        var offer: QuicOffer?
+        #expect(waitFor(5) {
+            for case let .offer(o) in h.actions.all { offer = o }
+            return offer != nil
+        })
+        return try #require(offer)
+    }
+
+    private final class Frames: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [VideoFrame] = []
+        func add(_ frame: VideoFrame) { lock.withLock { items.append(frame) } }
+        var all: [VideoFrame] { lock.withLock { items } }
+    }
+
+    private func castHarness() throws -> (Harness, Frames) {
+        var config = QuicSession.Config()
+        config.askedKinds = [.cast]
+        let h = try Harness(config: config), frames = Frames()
+        h.server.onVideoFrame = { frames.add($0) }
+        return (h, frames)
+    }
+
+    /// Stage 3.4: three times what Network.framework allows by itself (4096 streams), every frame whole and in order.
+    @Test func twelveThousandFramesArriveInOrderWithoutRunningOutOfStreams() throws {
+        let (h, frames) = try castHarness()
+        defer { h.close() }
+        let process = h.client("frames", try castOffer(h), extra: ["--count", "12000", "--wait", "20"], production: true)
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        #expect(waitFor(60) { frames.all.count == 12000 }, "\(frames.all.count) of 12000 frames, state \(h.state())")
+        h.server.endCast()
+        #expect(waitFor(10) { !process.isRunning })
+        let line = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(line.contains(" PASS "), "\(line)")
+        let all = frames.all
+        #expect(all.map(\.number) == Array(0 ..< 12000))
+        #expect(all.allSatisfy { $0.isKey == ($0.number % 600 == 0) && $0.data.count == ($0.isKey ? 20_000 : 2_000) })
+        #expect(all.allSatisfy { frame in frame.data.prefix(50).enumerated().allSatisfy { $1 == UInt8(truncatingIfNeeded: $0 * 31 + Int(frame.number)) } })
+    }
+
+    @Test func aFrameTakenBackHalfWayIsNotShownAndAKeyFrameIsAskedFor() throws {
+        let (h, frames) = try castHarness()
+        defer { h.close() }
+        let offer = try castOffer(h)
+        let process = h.client("frame-cut", offer)
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        #expect(waitFor(10) { frames.all.count == 2 }, "\(frames.all.map(\.number))")
+        h.server.endCast()
+        #expect(waitFor(15) { !process.isRunning })
+        let line = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(line.contains(" PASS "), "\(line)")
+        #expect(frames.all.map(\.number) == [0, 3])
+    }
+
+    /// Only a session that shows the screen takes frames; elsewhere their streams are read to the end, counted and dropped.
+    @Test func framesInAnotherKindOfSessionGoNowhere() throws {
+        let h = try Harness(), frames = Frames()
+        defer { h.close() }
+        h.server.onVideoFrame = { frames.add($0) }
+        let result = h.run("streams", try #require(h.request()), extra: ["--count", "50"], production: true)
+        #expect(result.passed, "\(result.line)")
+        #expect(frames.all.isEmpty)
+    }
+
     @Test func everyStateChangeIsReportedOnceAndInOrder() throws {
         let h = try Harness()
         defer { h.close() }

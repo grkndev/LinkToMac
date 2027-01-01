@@ -69,6 +69,7 @@ import expo.modules.selfadb.quic.QuicManager
 import expo.modules.selfadb.quic.QuicParse
 import expo.modules.selfadb.quic.QuicRejectReason
 import expo.modules.selfadb.quic.QuicSelfTest
+import expo.modules.selfadb.quic.VideoSender
 
 /**
  * What caught a clip. The shell daemon is the only source that sees a copy on its own; every
@@ -1770,10 +1771,12 @@ class ClipForegroundService : Service() {
 
   /** The Mac's request to see this screen: the question to the user, and the capture that follows a yes (stage 3.2). */
   val castPrompt: CastPrompt by lazy {
-    CastPrompt(this, answer = { yes, tooLate -> quicManager?.userAnswered(yes, tooLate) ?: tooLate() }, endSession = { quicManager?.end() }, picture = encodeMeter)
+    CastPrompt(this, answer = { yes, tooLate -> quicManager?.userAnswered(yes, tooLate) ?: tooLate() }, endSession = { quicManager?.end() }, picture = picture)
   }
 
-  /** What the screen's encoder delivers is measured, not sent: the stream comes with stage 3.4, and until then only debug builds share a screen. */
+  /** The encoded screen goes to the Mac (stage 3.4); debug builds measure the encoder beside it. */
+  private val picture by lazy { VideoSender({ data, ptsUs, config -> quicManager?.sendFrame(data, ptsUs, config) ?: false }, also = if (debuggable) encodeMeter else null) }
+
   internal val encodeMeter by lazy { EncodeMeter({ ClipBus.log(it) }) }
 
   private fun quic(): QuicManager = quicManager ?: synchronized(this) {
@@ -1795,6 +1798,7 @@ class ClipForegroundService : Service() {
       manager.onStopAsking = { castPrompt.stopAsking() }
       manager.onCastConnected = { wish -> castPrompt.sessionOpened(wish) }
       manager.onCastEnded = { castPrompt.sessionEnded() }
+      manager.onKeyFrameWanted = { castPrompt.requestKeyFrame() }
       // The files the Mac pushes over QUIC: the receiver decides, the manager answers the core.
       manager.files = QuicFileInbound(quicFileReceiver, manager, quicFileExecutor, quicFileListener) { ClipBus.log(it) }.also { quicInbound = it }
       // The files this side sends over QUIC (stage 2.5): the sender waits for the core's verdicts, which the manager forwards.

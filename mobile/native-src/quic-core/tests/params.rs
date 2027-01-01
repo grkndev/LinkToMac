@@ -88,6 +88,7 @@ fn error_codes_have_stable_names_and_numbers() {
         (ErrorCode::LinkLost, 4, "LinkLost"),
         (ErrorCode::Protocol, 5, "Protocol"),
         (ErrorCode::Internal, 6, "Internal"),
+        (ErrorCode::NoCredit, 7, "NoCredit"),
     ];
     for (code, number, name) in table {
         assert_eq!(code.as_i32(), number);
@@ -95,5 +96,5 @@ fn error_codes_have_stable_names_and_numbers() {
         assert_eq!(ErrorCode::from_i32(number), Some(code));
     }
     assert_eq!(ErrorCode::from_i32(0), None);
-    assert_eq!(ErrorCode::from_i32(7), None);
+    assert_eq!(ErrorCode::from_i32(8), None);
 }

@@ -240,9 +240,13 @@ class QuicSession(val config: Config = Config()) {
 
   /** The client is done: [code] 0 = clean (by us or the peer), otherwise a [QuicError] number. Only a lost connection ends a session here. */
   fun closed(code: Int, nowMs: Long): List<Effect> {
-    if (code != QuicError.LinkLost.code) return emptyList()
     if (state != State.Connected && state != State.Connecting) return emptyList()
-    return finish(End.LinkLost, tellMac = false, close = true)
+    return when (code) {
+      QuicError.LinkLost.code -> finish(End.LinkLost, tellMac = false, close = true)
+      // Not told with a `q.end`: the Mac would say that the phone's user stopped it. The closed connection says that something went wrong.
+      QuicError.NoCredit.code -> finish(End.Failed(QuicError.NoCredit), tellMac = false, close = true)
+      else -> emptyList()
+    }
   }
 
   /** The phone ends the session (the user, Unpair, the link going away). The Mac is told first. */

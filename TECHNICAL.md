@@ -1154,7 +1154,7 @@ create certificates). The phone is a `quinn` + `rustls` client (`mobile/native-s
 it accepts **only** a certificate whose SHA-256 equals the `fp` of the offer — host name and clock are ignored —
 and connects by IP literal. The first bidirectional stream is the **session stream**: the client writes the 32 raw
 token bytes; the Mac answers `OK\n`, or `NO\n` + FIN (then the client closes — Network.framework can't), and later
-maybe `END\n`. A token is single use, a wrong one refuses only that connection (up to 4 may wait at once, so a
+maybe `END\n` or, while it shows the phone's screen, `KEY\n`; a line a side does not know is ignored. A token is single use, a wrong one refuses only that connection (up to 4 may wait at once, so a
 stranger on the LAN can't lock the real phone out). Every later stream starts with a channel varint (1 file
 (bidi), 2 screen, 3 camera (uni)); datagrams are accepted only after authentication. Time limits: token within 5 s
 of the connection, offer valid 30 s, idle 30 s (the client also sends a QUIC keep-alive every 5 s), accept 60 s;
@@ -1181,6 +1181,19 @@ the address, port, fingerprint, token and session id never appear in a log, and 
 last two as a second defence); the Diagnostics report carries a "QUIC data plane" section of availability, session
 state and RTT / loss / congestion numbers only. Honest caveat: the RTT is quinn's smoothed value on a mostly idle
 link — it read 76–81 ms where `ping` said 19–32 ms — so it is not a ping.
+
+**The screen's frames (Phase 3, stage 3.4; debug builds only until phase 3 is complete).** Every encoded frame has a unidirectional stream of its own, so a lost
+packet holds up one frame and not the ones after it: channel `0x02` ‖ flags `u8` (bit 0 = key frame) ‖ frame number `u32` ‖ `pts_us` `u64` (the phone's monotonic
+clock) ‖ length `u32` ‖ for a key frame codec `u8`, width `u16`, height `u16` ‖ the Annex-B data; big-endian, at most 8 MiB. Every key frame names its picture's
+size, so turning the phone needs no message that could race the frames it is about. The header is written by Rust (`video.rs`) and read by Swift
+(`VideoStream.swift`), both pinned by the `video` vectors.
+*The picture jumps rather than lags:* when the oldest frame the Mac has not acknowledged is more than 150 ms old, the phone resets the frames on their way, leaves out
+everything up to the next key frame and asks its encoder for one (`DropPolicy`). Frames left out still take a number, so the Mac sees the gap. While a key frame is
+on its way no other is asked for. What is already inside the network when it slows down cannot be taken back and arrives late.
+*On the Mac* `VideoReceiver` hands the frames on in order; a gap that stays open for 100 ms makes it write `KEY` on the session stream (again every 500 ms), and
+either the missing frame or a key frame ends the wait. Priorities on the phone: session lines, then frames (the older first), then files. Network.framework grants no
+new stream credit by itself, so `StreamCredit` renews it as frames finish; if the Mac lets no stream begin for 2 s the phone ends the session (`NoCredit`) instead of
+showing a frozen picture.
 
 **Tests.** Shared vectors (`protocol-vectors/quic-control.json`, run by Swift, Kotlin and, for the ALPN and channels,
 Rust); pure rule engines on both sides with an injected clock (`QuicSession`, `QuicHandshake`, `QuicGate`, `PeerCaps`);
@@ -1594,7 +1607,8 @@ mac/
                                  QuicListener (NWListener glue + QuicServer driver), QuicService (wiring), QuicIdentity + DERWriter (Keychain identity,
                                  self-signed cert), DelayRateController (file-rate controller, not used by the app yet); files: FileTransportChoice,
                                  QuicFileStream (codec), QuicFileReceiver (rules), QuicFileInbox (.qpart files), QuicFileSender + QuicFileRoute +
-                                 TokenBucket, CrossResume (one file across both paths)
+                                 TokenBucket, CrossResume (one file across both paths); the phone's screen: CastController + CastStatus, VideoStream
+                                 (frame header), VideoReceiver (order, key frame requests), VideoMeter (debug measurements)
   scripts/quic-it.sh             integration tests against the Rust client (+ --release check that the debug echo is absent)
   Tests/                         swift-testing: AckWindow, FileSender (resume), FileInbox, FileBatchPlanner, FileFrame, FileFrameVectors, BurstCounter,
                                  Quic* (control + caps vectors, session, identity, listener integration, log privacy), NowPlaying, DelayRateController
@@ -1640,7 +1654,7 @@ mobile/native-src/clipboard-agent/
   build-dex.sh              javac → d8 → dex
 
 mobile/native-src/quic-core/  Rust crate → libquic_core.so (gitignored; build-so.sh): client.rs (the phone's QUIC client), pin.rs (fingerprint pinning),
-                              file.rs (the file stream: codec, send, receive), channel.rs / batch.rs / params.rs / error.rs, jni_api.rs (thin JNI); tests/ (in-process server, vectors, pin, Mac cert);
+                              file.rs (the file stream: codec, send, receive), video.rs (frame header, DropPolicy), channel.rs / batch.rs / params.rs / error.rs, jni_api.rs (thin JNI); tests/ (in-process server, vectors, pin, Mac cert);
                               examples/ (echo_client, session_client — driven by the Mac's quic-it.sh)
 mobile/scripts/               check-log-privacy.mjs (+ test), quic-device-test.sh (on-device QUIC scenarios), build-brand-assets.mjs
 

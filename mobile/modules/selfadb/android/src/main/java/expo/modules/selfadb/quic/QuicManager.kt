@@ -1,5 +1,6 @@
 package expo.modules.selfadb.quic
 
+import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -13,6 +14,7 @@ interface QuicTransport {
   fun openUni(handle: Long, channel: QuicChannel): Long?
   fun streamWrite(handle: Long, id: Long, bytes: ByteArray): Boolean
   fun streamFinish(handle: Long, id: Long): Boolean
+  fun sendFrame(handle: Long, channel: QuicChannel, data: ByteBuffer, ptsUs: Long, config: EncoderConfig?): Boolean
   fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean
   fun fileFinish(handle: Long, key: Long, err: Int): Boolean
   fun sendTestFile(handle: Long, size: Long, id: String, name: String): Boolean
@@ -29,6 +31,8 @@ object QuicCoreTransport : QuicTransport {
   override fun openUni(handle: Long, channel: QuicChannel) = QuicCore.openUni(handle, channel)
   override fun streamWrite(handle: Long, id: Long, bytes: ByteArray) = QuicCore.streamWrite(handle, id, bytes)
   override fun streamFinish(handle: Long, id: Long) = QuicCore.streamFinish(handle, id)
+  override fun sendFrame(handle: Long, channel: QuicChannel, data: ByteBuffer, ptsUs: Long, config: EncoderConfig?) =
+    QuicCore.sendFrame(handle, channel, data, ptsUs, config)
   override fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int) = QuicCore.fileDecide(handle, key, have, fd, err)
   override fun fileFinish(handle: Long, key: Long, err: Int) = QuicCore.fileFinish(handle, key, err)
   override fun sendTestFile(handle: Long, size: Long, id: String, name: String) = QuicCore.sendTestFile(handle, size, id, name)
@@ -175,6 +179,14 @@ class QuicManager(
   fun streamWrite(id: Long, bytes: ByteArray): Boolean = handle != 0L && transport.streamWrite(handle, id, bytes)
 
   fun streamFinish(id: Long): Boolean = handle != 0L && transport.streamFinish(handle, id)
+
+  /** One frame of this screen (stage 3.4), from the encoder's thread. See [QuicCore.sendFrame]. */
+  fun sendFrame(data: ByteBuffer, ptsUs: Long, config: EncoderConfig?): Boolean =
+    handle != 0L && transport.sendFrame(handle, QuicChannel.SCREEN, data, ptsUs, config)
+
+  /** Told when the encoder is to deliver a key frame (stage 3.4). On the manager's thread. */
+  @Volatile var onKeyFrameWanted: (() -> Unit)? = null
+  private var leftOut = 0L
 
   // ---- the debug test sender (stage 2.4): the phone pushes a pattern file to the Mac ----
 
@@ -378,6 +390,7 @@ class QuicManager(
     QuicError.LinkLost -> "failed: LinkLost"
     QuicError.Protocol -> "failed: Protocol"
     QuicError.Internal -> "failed: Internal"
+    QuicError.NoCredit -> "failed: NoCredit"
   }
 
   /** One fixed sentence per error code: a log line may name a state, never be built from data. */
@@ -388,6 +401,7 @@ class QuicManager(
     QuicError.LinkLost -> "quic: failed LinkLost"
     QuicError.Protocol -> "quic: failed Protocol"
     QuicError.Internal -> "quic: failed Internal"
+    QuicError.NoCredit -> "quic: failed NoCredit"
   }
 
   private fun nameOf(action: QuicAction) = when (action) {
@@ -402,6 +416,7 @@ class QuicManager(
 
   override fun onConnected() = post {
     log("quic: connected")
+    leftOut = 0L
     run(session.connected(now()))
     tap?.onConnected()
   }
@@ -421,11 +436,19 @@ class QuicManager(
 
   override fun onClosed(code: Int) = post {
     if (code == QuicError.LinkLost.code) log("quic: link lost")
+    if (code == QuicError.NoCredit.code) log("quic: the Mac takes no more frames")
     run(session.closed(code, now()))
     tap?.onClosed(code)
   }
 
   override fun onSessionLine(line: String) = post { tap?.onSessionLine(line) }
+
+  override fun onKeyFrameWanted(leftOut: Long) = post {
+    // Once per time the link fell behind, not once per question.
+    if (leftOut > this.leftOut) log("video: the link fell behind, ${leftOut - this.leftOut} frames left out")
+    this.leftOut = leftOut
+    onKeyFrameWanted?.invoke()
+  }
 
   override fun onDatagram(bytes: ByteArray) = post { tap?.onDatagram(bytes) }
 

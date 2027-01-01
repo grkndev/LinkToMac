@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castenc|castenc2|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castenc|castenc2|castvideo|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -84,6 +84,10 @@
 #             ENC_PART=hevc runs the last part alone (one yes, half a minute).
 #   castenc2  (stage 3.3) within ONE yes: the moving screen, the key frames, the wake-ups and a panel at 60 Hz; with ENC_ROUNDS=2 also rounds of
 #             20 s each of h264 and hevc at 1080 and 720, with the panel's refresh rate beside them.
+#   castvideo (stage 3.4) the frames' way to the Mac, within ONE yes: a minute of a moving 1080p60 pattern with at most 1 in 100 missing, key frames the
+#             Mac asks for on a still screen, turning the phone, and ten seconds kept as
+#             /tmp/linktomac-cast-record.h264 that ffmpeg must decode without an error (the test pattern only; remove it afterwards).
+#             VIDEO_FULL=1 (stage 3.10) measures three minutes, asks ten times, turns four times and sends a 300 MB file phone -> Mac at the same time.
 #   castold   (stage 3.2) the same request to the RELEASED app on the phone (PKG_OLD, default com.grkndev.linktomac): the Mac says to update it.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
@@ -1307,7 +1311,7 @@ scenario_folder2phone() {
 # ---- stage 3.2: the phone's screen ----
 
 cast_from() { CAST_FROM=$(( $(MAC_LOG_LINES) + 1 )); }
-cast_line() { tail -n +"$CAST_FROM" "$MAC_LOG" | grep -o '\[CastTest\] .*' | tail -1 | cut -c12-; }
+cast_line() { tail -n +"$CAST_FROM" "$MAC_LOG" | grep -o '\[CastTest\] .*' | grep -vE '\] (VIDEO|KEY|RECORDED) ' | tail -1 | cut -c12-; }
 cast_says() { # text, seconds: until the Mac says it (only what was said since cast_from counts)
   for _ in $(seq 1 $(($2 * 4))); do tail -n +"$CAST_FROM" "$MAC_LOG" | grep -qF "[CastTest] $1" && return 0; sleep 0.25; done; return 1
 }
@@ -1502,6 +1506,54 @@ scenario_castenc2() {
   mac_url cast-stop; within 5 capture_up >/dev/null && ok "stopped on the Mac" || bad "the capture goes on"; "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false; keep_log
 }
 
+video_said() { tail -n +"$CAST_FROM" "$MAC_LOG" | grep -o "\[CastTest\] $1.*" | cut -c12-; }
+video_more() { # text, how many were there, seconds: until the Mac says it once more; prints the newest
+  for _ in $(seq 1 $(($3 * 10))); do [[ "$(video_said "$1" | grep -c .)" -gt "$2" ]] && { video_said "$1" | tail -1; return 0; }; sleep 0.1; done; return 1
+}
+video_stats() { local n; n="$(video_said 'VIDEO STATS' | grep -c .)"; mac_url cast-stats; video_more 'VIDEO STATS' "$n" 5; }
+
+scenario_castvideo() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon usb
+  local i n ms good st turn want got name size=300000000 file=/tmp/linktomac-cast-record.h264
+  local seconds=60 keys=3 turns="landscape portrait"; [[ "${VIDEO_FULL:-}" == 1 ]] && { seconds=180; keys=10; turns="landscape portrait reverse portrait"; }
+  stream_log; motion --es mode motion --es turn portrait --ei hz 0; sleep 1
+  cast_yes "Tek onay: Şimdi başlat'a dokun, sonra telefona dokunma" || return
+  got="$(video_more 'VIDEO now' 0 10)"; [[ "$got" == "VIDEO now h264 1080x2340"* ]] && ok "the picture is at the Mac: ${got%%,*}" || bad "the Mac got '$got'"
+
+  echo "-- a moving screen, $seconds s"; sleep 4; mac_url cast-mark; sleep "$seconds"; st="$(video_stats)"; echo "   $st"
+  num "$(val "$st" shown) >= 59 * $seconds" && ok "$(val "$st" shown) frames" || bad "only '$(val "$st" shown)' frames"
+  # A network that pauses makes the picture jump (that is the rule); more than one frame in a hundred is too much.
+  num "$(val "$st" missing) <= 0.01 * $(val "$st" shown)" && ok "$(val "$st" missing) missing (limit 1 in a hundred), late $(val "$st" late), asked $(val "$st" asked)" || bad "missing $(val "$st" missing), late $(val "$st" late), asked $(val "$st" asked)"
+  echo "   the phone fell behind $(phone_log | grep -c 'video: the link fell behind') times"
+
+  echo "-- the Mac asks for a key frame on a still screen"; motion --es mode still; sleep 4; good=0
+  for i in $(seq 1 "$keys"); do n="$(video_said 'KEY after' | grep -c .)"; mac_url cast-key; ms="$(video_more 'KEY after' "$n" 3 | grep -oE '[0-9]+')"; echo "   try $i: ${ms:-none} ms"; [[ "${ms:-9999}" -le 500 ]] && good=$((good + 1)); sleep $((1 + i % 3)); done
+  [[ "$good" == "$keys" ]] && ok "$good of $keys within 500 ms" || bad "$good of $keys within 500 ms"
+
+  echo "-- turning the phone"; motion --es mode motion; sleep 1
+  for turn in $turns; do n="$(video_said 'VIDEO now' | grep -c .)"; motion --es turn "$turn"; got="$(video_more 'VIDEO now' "$n" 5)"
+    [[ "$turn" == portrait ]] && want=1080x2340 || want=2340x1080; ms="$(grep -oE ', [0-9]+' <<<"$got" | grep -oE '[0-9]+')"
+    [[ "$got" == *" $want,"* && "${ms:-9999}" -le 1000 ]] && ok "$turn: the Mac sees $want, $ms ms after the last frame" || bad "$turn: '$got'"; sleep 3; done
+
+  if [[ "${VIDEO_FULL:-}" == 1 ]]; then
+  echo "-- a file from the phone at the same time"; name="ltm-video-${RUN}.bin"; stage_phone_file "$name" "$size"; mac_url cast-mark; phone_send_staged "$name"; wait_send_line 300 >/dev/null; st="$(video_stats)"; echo "   $st"
+  check_mac_named "$name" "$size" "the file beside the picture"; rm -f "$(mac_save)/$name"; "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
+  num "$(val "$st" fps) >= 30" && ok "the picture went on: $(val "$st" fps) frames a second, $(val "$st" missing) missing" || bad "the picture stood: '$st'"
+  phone_log | grep -o 'video: the link.*' | sed 's/^/   /'
+  fi
+
+  echo "-- ten seconds as a file"; rm -f "$file"; sleep 2; n="$(video_said RECORDED | grep -c .)"; mac_url "cast-record?seconds=10"; mac_url cast-key; got="$(video_more RECORDED "$n" 20)"; n="$(grep -oE '[0-9]+' <<<"$got" | head -1)"
+  if [[ "$got" == *", written" ]]; then
+    st="$(ffmpeg -v error -i "$file" -f null - 2>&1 | head -3)"; [[ -z "$st" ]] && ok "ffmpeg decodes it without an error" || bad "ffmpeg: $st"
+    ms="$(ffprobe -v error -select_streams v -count_frames -show_entries stream=nb_read_frames -of csv=p=0 "$file" | tr -dc 0-9)"; [[ "$ms" == "$n" ]] && ok "all $n frames are in it" || bad "$n frames kept, $ms decoded"
+  else bad "nothing was kept: '$got'"; fi
+
+  mac_url cast-stop; within 5 capture_up >/dev/null && ok "stopped on the Mac" || bad "the capture goes on"; phone_says 'encoder: stopped' 5 && ok "the encoder is gone" || bad "the encoder still runs"
+  "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false; keep_log
+}
+
 scenario_castold() {
   need_debug_mac
   local old="${PKG_OLD:-com.grkndev.linktomac}"; "${ADB[@]}" shell am force-stop "$PKG"; "${ADB[@]}" shell am start -n "$old/.MainActivity" >/dev/null 2>&1; sleep 12
@@ -1616,6 +1668,7 @@ case "$SCENARIO" in
   cast) scenario_cast ;;
   castenc) scenario_castenc ;;
   castenc2) scenario_castenc2 ;;
+  castvideo) scenario_castvideo ;;
   castold) scenario_castold ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;

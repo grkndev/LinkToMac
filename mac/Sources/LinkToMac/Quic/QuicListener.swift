@@ -42,6 +42,8 @@ protocol QuicListenerDelegate: AnyObject {
     /// A complete line on the authenticated session stream.
     func quicSessionLine(_ conn: Int, _ line: String)
     func quicDatagram(_ conn: Int, _ data: Data)
+    /// A whole frame of the phone's screen, in the order the streams ended (stage 3.4).
+    func quicVideoFrame(_ frame: VideoFrame)
     /// A file received over QUIC is in its final place (stage 2.4).
     func quicFileSaved(_ url: URL)
     /// A received file could not be written (the phone was told `write`). Not called for a transfer that merely broke off.
@@ -87,7 +89,7 @@ final class QuicListener: @unchecked Sendable {
         }
     }
 
-    private enum Role { case pending, sessionCandidate, session, data, file, refused }
+    private enum Role { case pending, sessionCandidate, session, data, file, video, refused }
 
     /// Where one received file is (stage 2.4): the header is read, the inbox decides, the body is written, the file is moved, the answer goes out.
     private enum FilePhase { case header, offering, body, finishing, done }
@@ -118,6 +120,9 @@ final class QuicListener: @unchecked Sendable {
         /// The stream ended with an ERROR (the connection was lost), not with the sender's FIN. A transfer that broke off is not a finished
         /// short file: its `.qpart` must survive for a resume, whereas a FIN that arrives early is a protocol violation (`size`).
         var peerFailed = false
+        /// Video streams only: set once the header is read, and what it says. The frame is handed on when its last byte is there.
+        var videoHeader: VideoStream.Header?
+        var videoDelivered = false
         /// An asynchronous step (the inbox answering, a write) is running: the receive loop must not ask for more bytes meanwhile. That is
         /// the back pressure: unread bytes stay in QUIC's flow-control window and slow the phone down.
         var paused = false
@@ -133,6 +138,8 @@ final class QuicListener: @unchecked Sendable {
     /// Receives the files of the file channel. Nil: file streams are read to the end and dropped, as before stage 2.4.
     private let files: QuicFileInbox?
     weak var delegate: QuicListenerDelegate?
+    /// The session shows the phone's screen: frames are read. Otherwise their streams are read to the end and dropped.
+    var takesVideo = false
 
     private var listener: NWListener?
     private var announcedPort = false
@@ -454,6 +461,8 @@ final class QuicListener: @unchecked Sendable {
             drainData(state, of: peer, ended: ended)
         case .file:
             _ = driveFile(state, of: peer)
+        case .video:
+            driveVideo(state, of: peer, ended: ended)
         case .pending, .refused:
             state.finished = true
         }
@@ -487,11 +496,42 @@ final class QuicListener: @unchecked Sendable {
                     _ = driveFile(state, of: peer)
                     return
                 }
+                if channel == .screen, !state.isBidirectional, takesVideo {
+                    state.role = .video   // `VideoStream.decode` reads the channel itself
+                    driveVideo(state, of: peer, ended: ended)
+                    return
+                }
                 state.buffer.removeFirst(consumed)
             }
         }
-        // No handler exists yet (the real ones come with the file, screen and camera stages): the body is read to the end and dropped.
+        // Nobody takes this channel now (the camera comes with phase 5): the body is read to the end and dropped.
         state.buffer.removeAll(keepingCapacity: true)
+        if ended { finish(state, of: peer) }
+    }
+
+    /// One frame: its header, then `length` bytes. It is handed on with its last byte, without waiting for the end of the stream. A stream that ends
+    /// before that was taken back by the phone (stage 3.4) or broke; the gap in the numbers says so.
+    private func driveVideo(_ state: StreamState, of peer: Peer, ended: Bool) {
+        if state.videoHeader == nil {
+            switch VideoStream.decode([UInt8](state.buffer.prefix(32))) {
+            case .needMore:
+                if ended { finish(state, of: peer) }
+                return
+            case .invalid:
+                quicLog.info("a frame with an unusable header was dropped")
+                finish(state, of: peer)
+                return
+            case let .header(header, consumed):
+                state.videoHeader = header
+                state.buffer.removeFirst(consumed)
+            }
+        }
+        if let header = state.videoHeader, !state.videoDelivered, state.buffer.count >= header.length {
+            state.videoDelivered = true
+            let data = Data(state.buffer.prefix(header.length))
+            delegate?.quicVideoFrame(VideoFrame(number: header.number, ptsUs: header.ptsUs, picture: header.picture, data: data))
+        }
+        if state.videoDelivered { state.buffer = Data() }
         if ended { finish(state, of: peer) }
     }
 
@@ -503,7 +543,7 @@ final class QuicListener: @unchecked Sendable {
         peer.fileStates[ObjectIdentifier(state.conn)] = nil
         abandonFile(state)
         state.conn.cancel()   // without this Network.framework keeps every finished stream alive (stage 0.5 finding 15)
-        guard state.role == .data || state.role == .file else { return }   // the session stream and refused streams spend no credit that must be renewed
+        guard state.role == .data || state.role == .file || state.role == .video else { return }   // the session stream and refused streams spend no credit that must be renewed
         let completed: Int
         if state.isBidirectional {
             peer.completedBi += 1
@@ -789,6 +829,11 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
     var onFileProgress: (@Sendable (QuicFileProgress) -> Void)?
     var onFileEnded: (@Sendable (UInt64) -> Void)?
 
+    /// The phone's screen, frame by frame and in order (stage 3.4); on this server's queue. Stage 3.6 shows it.
+    var onVideoFrame: (@Sendable (VideoFrame) -> Void)?
+    private var video = VideoReceiver()
+    private var videoTimer: DispatchSourceTimer?
+
     /// `send` delivers a `q.*` action to the phone (it is called on this server's queue).
     init(identity: QuicIdentity,
          config: QuicSession.Config,
@@ -965,6 +1010,9 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
             lastReported = current
             onStateChange?(current)
             if session.kind == .cast { onCastState?(current) }
+            listener.takesVideo = current == .connected && session.kind == .cast
+            video = VideoReceiver()
+            scheduleVideo()
         }
     }
 
@@ -1033,6 +1081,50 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
     func quicFileProgress(_ progress: QuicFileProgress) { onFileProgress?(progress) }
 
     func quicFileEnded(_ key: UInt64) { onFileEnded?(key) }
+
+    // MARK: the phone's screen (stage 3.4)
+
+    func quicVideoFrame(_ frame: VideoFrame) { carryOut(video.arrived(frame, nowMs: now())) }
+
+    /// Whoever shows the picture has just begun to look, or cannot go on without a whole frame.
+    func askForKeyFrame() {
+        queue.async { [self] in carryOut([.askForKey]) }
+    }
+
+    /// For the measurements (stage 3.4): frames that arrived, that came too late, and key frames asked for.
+    func videoCounts(_ completion: @escaping @Sendable (_ arrived: Int, _ late: Int, _ asked: Int) -> Void) {
+        queue.async { [self] in completion(video.arrived, video.late, video.asked) }
+    }
+
+    private func carryOut(_ outputs: [VideoReceiver.Output]) {
+        for output in outputs {
+            switch output {
+            case let .show(frame): onVideoFrame?(frame)
+            case .askForKey: if listener.takesVideo { listener.writeSession(VideoStream.keyRequest) }
+            }
+        }
+        scheduleVideo()
+    }
+
+    private func scheduleVideo() {
+        guard let deadline = video.nextDeadlineMs else {
+            videoTimer?.cancel()
+            videoTimer = nil
+            return
+        }
+        // Frames come sixty times a second and most leave the deadline alone: one timer, set again when it fires too early.
+        guard videoTimer == nil else { return }
+        let fresh = DispatchSource.makeTimerSource(queue: queue)
+        fresh.schedule(deadline: .now() + .milliseconds(Int(max(0, deadline - now()))))
+        fresh.setEventHandler { [weak self] in
+            guard let self else { return }
+            videoTimer?.cancel()
+            videoTimer = nil
+            carryOut(video.tick(nowMs: now()))
+        }
+        fresh.resume()
+        videoTimer = fresh
+    }
 
     func quicDatagram(_ conn: Int, _ data: Data) {
         session.touch(nowMs: now())
