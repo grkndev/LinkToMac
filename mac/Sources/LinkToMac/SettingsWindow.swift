@@ -23,10 +23,8 @@ struct SettingsRoot: View {
                 .tabItem { Label("Notifications", systemImage: "bell") }
             MediaSettingsTab(appearance: appearance)
                 .tabItem { Label("Media", systemImage: "music.note") }
-            if CastController.isAvailable {
-                ScreenSettingsTab(settings: quic.cast.settings)
-                    .tabItem { Label("Screen", systemImage: "iphone") }
-            }
+            ScreenSettingsTab(settings: quic.cast.settings)
+                .tabItem { Label("Screen", systemImage: "iphone") }
             SecuritySettingsTab(client: client, proximity: proximity)
                 .tabItem { Label("Security", systemImage: "lock") }
             ConnectionSettingsTab(client: client, onApplyLan: onApplyLan)

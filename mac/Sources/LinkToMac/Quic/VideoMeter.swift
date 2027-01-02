@@ -1,7 +1,7 @@
 #if DEBUG
 import Foundation
 
-/// Debug builds: what arrives of the phone's screen, in numbers, until stage 3.6 shows it. `quic-device-test.sh castvideo` reads the lines.
+/// Debug builds: what arrives of the phone's screen, in numbers. `quic-device-test.sh castvideo` reads the lines.
 /// It can also keep a few seconds of the picture as a file that a player opens; that is for the test pattern and never happens by itself.
 final class VideoMeter: @unchecked Sendable {
     private let lock = NSLock()

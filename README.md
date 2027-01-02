@@ -202,7 +202,8 @@ v1 links **one phone and one Mac**. Shipping today:
 **Finder ▸ Share ▸ "Send to Phone"** works in the signed releases (macOS won't run an app extension
 that is ad-hoc signed, so older releases and `--adhoc` builds don't have it). Known gap: dragging from
 Mail/Photos isn't supported (use Finder). On the roadmap: FCM push-wake
-for minimum idle battery, **screen mirroring**, and read-only **Calls / Photos** tabs. A separate
+for minimum idle battery, and read-only **Calls / Photos** tabs. **Your phone's screen on the Mac** can be tried in the
+[0.14 beta](https://github.com/grkndev/LinkToMac/releases). A separate
 technical document ([`TECHNICAL.md`](TECHNICAL.md)) covers the internals in depth; per-release notes
 are in [`release-notes/`](release-notes/) and the [`CHANGELOG`](CHANGELOG.md).
 

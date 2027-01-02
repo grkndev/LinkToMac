@@ -134,13 +134,11 @@ struct OverviewPage: View {
             }
             .buttonStyle(.plain)
             action(icon: "lock", title: "Lock Phone", soon: true, position: .middle)
-            if CastController.isAvailable, let cast = client.cast {
+            if let cast = client.cast {
                 Button(action: cast.toggle) {
                     action(icon: "airplayvideo", title: cast.status.isRunning ? "Stop Casting" : "Cast Screen", position: .last)
                 }
                 .buttonStyle(.plain)
-            } else {
-                action(icon: "airplayvideo", title: "Cast Screen", soon: true, position: .last)
             }
         }
     }

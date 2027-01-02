@@ -219,7 +219,7 @@ final class QuicService {
         guard let identity = try? QuicIdentity.loadOrCreate() else { return nil }
         var config = QuicSession.Config()
         config.supportedKinds = Self.supportedKinds
-        if CastController.isAvailable { config.askedKinds = [.cast] }
+        config.askedKinds = [.cast]
         let created = QuicServer(identity: identity, config: config, files: files, send: { [weak self] action in
             Task { @MainActor in self?.deliver(action) }
         })

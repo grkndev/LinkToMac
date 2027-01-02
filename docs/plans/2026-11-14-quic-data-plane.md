@@ -1338,7 +1338,7 @@ Hedefe ulaşılamazsa hedef 1080p 30 fps / 720p'ye iner; bu değişiklik kullan�
 **Telefonlu kısım (`castfinal`, regresyon, `castreal`) koşulmadı:** kullanıcı "bu testleri zaten defalarca yaptık, günlük kullanımda sorun yaşarsam bildiririm" dedi. Parçaların çoğu kendi aşamasında telefonda geçti. **Telefonda hiç ölçülmeyenler:** uçtan uca gecikme, 3 dk kesintisiz yayın ve yanında dosya, %2 kayıp, düşürülen kodlayıcının dönüşü,
 tek uygulamada bildirim paneli, uyumlu hâliyle gerçek 2,4 GHz, Faz 3 sonrası pano / bildirim regresyonu. Senaryolar hazır; biri sorun çıkarırsa oradan başlanır. Yan bulgu: saat karşılaştırması 24 ms şaşıyordu, düzeltildi (3.8'in süreleri o kadar uzar, sonuç aynı).)*
 
-**Açılış listesi (3.9'da çıkarıldı; kullanıcı onayıyla yapılır).** Özelliği deneme sürümünden herkese açmak için değişecek yerler:
+**Açılış listesi (3.9'da çıkarıldı).** *(Yapıldı, 2027-01-02, kullanıcı kararı: özellik 0.14.0-beta.3 ön sürümüyle açılır. 1, 2, 4 ve 5 `release/v0.14.0-beta.3` dalında; `README.md` kararlı sürümü anlattığı için tam anlatım 0.14.0 ile gelir. 3 yayınla, 6 yayından sonra.)* Özelliği deneme sürümünden herkese açmak için değişecek yerler:
 1. Mac: `CastController.isAvailable` (karo, Ayarlar ▸ Screen ve `QuicService`'teki `askedKinds` buna bağlı).
 2. Telefon: `ClipForegroundService.quic()` içindeki `consentKinds` (bugün yalnız `debuggable`).
 3. İki uygulama birlikte çıkar: eski telefon uygulaması `unsupported` döner, Mac "Update Link to Mac on your phone" der.

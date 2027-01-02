@@ -39,7 +39,7 @@ fourth is a stock-Android system service the Android app talks to through a tric
 | **Battery telemetry** | WebSocket `stat` frames | Yes — *or* LAN-direct (§5.1) | Both ways (Mac↔Phone) |
 | **Notification mirroring** | WebSocket `note` frames | Yes — *or* LAN-direct (§5.1) | Phone → Mac |
 | **Message (SMS) mirroring + replies** | WebSocket `sms` frames | Yes — *or* LAN-direct (§5.1) | Phone → Mac (mirror); Mac → phone (reply request), phone → Mac (ack) |
-| **QUIC data plane** *(files ride on it, and in debug builds the phone's screen, §5.7; audio and camera are planned)* | QUIC (UDP) between the phone and the Mac, set up through `cmd` control actions (§5.6) | No — LAN only (the phone's own hotspot counts, §5.1) | Both ways |
+| **QUIC data plane** *(files and the phone's screen, §5.7, ride on it; audio and camera are planned)* | QUIC (UDP) between the phone and the Mac, set up through `cmd` control actions (§5.6) | No — LAN only (the phone's own hotspot counts, §5.1) | Both ways |
 | **App updates** | Sparkle appcast (Mac) / GitHub "latest release" API (Android: the app downloads the APK itself, §3.9) | No — GitHub | GitHub → app |
 | **Media (now playing + controls)** | WebSocket `stat` frames (`media`, `mediaArt` / `mediaCmd`, §5.5) | Yes — *or* LAN-direct (§5.1) | Phone → Mac (state); Mac → phone (controls) |
 | **Proximity auto-lock** | BLE advertisement | **No** (fully local) | Phone advertises → Mac decides |
@@ -1192,8 +1192,8 @@ connection's UDP socket while the peer stays connected (streams and the datagram
 
 ### 5.7 The phone's screen on the Mac
 
-> **Status.** Built (Phase 3, stages 3.1 to 3.8), **in debug builds only** until it is opened to everyone (the list is in the plan, after stage 3.10): a release build of the Mac app shows
-> "Soon" and the phone's answers `unsupported`. Watching only. It runs over the session of §5.6, on the LAN-direct link (§5.1, the phone's own hotspot
+> **Status.** Built (Phase 3) and first in the pre-release v0.14.0-beta.3. Watching only, without sound. A phone on an older version answers `unsupported`, and the Mac says to
+> update it. It runs over the session of §5.6, on the LAN-direct link (§5.1, the phone's own hotspot
 > included) and never over the relay. The per-component detail is in `mac/CLAUDE.md` (`Quic/Cast…`, `Quic/Video…`) and `mobile/CLAUDE.md` (`quic/`).
 
 **1. Asking and agreeing (stages 3.1, 3.2).** Nothing is captured before the phone's user has said yes, and every sharing asks again:

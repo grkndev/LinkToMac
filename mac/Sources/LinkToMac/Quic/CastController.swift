@@ -3,17 +3,9 @@ import Observation
 
 /// The app's end of seeing the phone's screen: the Cast button's actions and what it says (QUIC plan, stage 3.2). `QuicService` makes it, feeds
 /// it the session's states and carries its two actions out.
-///
-/// **Debug builds only until phase 3 is complete** (`isAvailable`): a release build keeps the "Soon" tile.
 @MainActor
 @Observable
 final class CastController {
-    #if DEBUG
-    static let isAvailable = true
-    #else
-    static let isAvailable = false
-    #endif
-
     private(set) var status: CastStatus = .idle {
         didSet { if status != oldValue { statusChanged() } }
     }

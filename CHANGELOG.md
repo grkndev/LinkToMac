@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## v0.14.0-beta.3 (not published yet)
+
+Full notes: [`release-notes/v0.14.0-beta.3.md`](release-notes/v0.14.0-beta.3.md). **Both apps:** Android 0.14.0-beta.2 → 0.14.0-beta.3, Mac 0.14.0-beta.1 → 0.14.0-beta.3. A GitHub pre-release, so existing installs are not offered it.
+
+### Both apps — Features
+- **The phone's screen in a window on the Mac.** The whole screen or a single app, chosen in Android's own consent window every time. HEVC or H.264 up to 1080p60 over QUIC on the direct link, one stream per frame; bitrate, frame rate and size follow the network (Settings ▸ Screen sets the most). Watching only, no sound.
+- The window has no frame, turns with the phone, stays on top if wanted, goes full screen, and copies what it shows (⌘C). Closing it ends the sharing. Frames are shown evenly, whatever the Wi-Fi does to their arrival.
+- An encoder that fails is set up anew without asking again; the Mac says why a sharing ended, when the shared app left the phone's screen, and why an app that forbids capturing is black.
+
+### Android — Internal
+- A second foreground service (`mediaProjection`) runs only while the screen is shared. New permissions: `FOREGROUND_SERVICE_MEDIA_PROJECTION` and `WAKE_LOCK` (the screen dims but stays on while it is shared).
 
 ### Mac — Features
 - **The menu-bar icon shows a file transfer:** while files move in either direction it turns into a progress ring with an arrow for the direction.

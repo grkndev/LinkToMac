@@ -1789,12 +1789,12 @@ class ClipForegroundService : Service() {
       sendAction = { sendCmd(QuicControl.encode(it)) },
       lanHost = { conn?.activeLanHost() },
       onLan = { ClipBus.onLan() },
-      // Files are served in every build (stage 2.5); the debug `echo` only in debug builds; screen and camera add their kinds later.
+      // Files are served in every build (stage 2.5); the debug `echo` only in debug builds; the camera adds its kind later.
       supportedKinds = if (debuggable) setOf(QuicKind.FILE, QuicKind.ECHO) else setOf(QuicKind.FILE),
       // A request from the Mac is accepted without asking for a file (the user already chose to send it); the debug `echo` too in debug builds.
       autoAcceptKinds = if (debuggable) setOf(QuicKind.FILE, QuicKind.ECHO) else setOf(QuicKind.FILE),
-      // The screen needs the user's yes. Debug builds only until phase 3 is complete: a release build answers `unsupported`.
-      consentKinds = if (debuggable) setOf(QuicKind.CAST) else emptySet(),
+      // The screen needs the user's yes, every time.
+      consentKinds = setOf(QuicKind.CAST),
       log = { ClipBus.log(it) },
     ).also { manager ->
       // The Mac's debug "QUIC test session": once we accepted it, run the echo check on it ourselves.
