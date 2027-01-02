@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.14.0-beta.3 (not published yet)
+## v0.14.0-beta.3 (2027-01-02)
 
 Full notes: [`release-notes/v0.14.0-beta.3.md`](release-notes/v0.14.0-beta.3.md). **Both apps:** Android 0.14.0-beta.2 → 0.14.0-beta.3, Mac 0.14.0-beta.1 → 0.14.0-beta.3. A GitHub pre-release, so existing installs are not offered it.
 
