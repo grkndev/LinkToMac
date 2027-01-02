@@ -1,0 +1,389 @@
+import CoreMedia
+import CoreVideo
+import Foundation
+import Testing
+import VideoToolbox
+
+/// Real H.264 and HEVC, made by this Mac's encoder and written the way the phone writes it: Annex-B, the parameter sets before every key frame.
+enum TestVideo {
+    /// `count` frames of a bright bar that moves over grey; every tenth is a key frame.
+    static func frames(_ codec: VideoCodec, width: Int, height: Int, count: Int) throws -> [VideoFrame] {
+        var session: VTCompressionSession?
+        let type = codec == .h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC
+        try #require(VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height), codecType: type, encoderSpecification: nil,
+                                                imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
+                                                compressionSessionOut: &session) == noErr)
+        let encoder = try #require(session)
+        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        let box = Box()
+        for i in 0 ..< count {
+            let key = i % 10 == 0
+            let options = [kVTEncodeFrameOptionKey_ForceKeyFrame: key] as CFDictionary
+            let status = VTCompressionSessionEncodeFrame(encoder, imageBuffer: try image(width, height, bar: i * 8 % height), presentationTimeStamp: CMTime(value: Int64(i), timescale: 60),
+                                                         duration: .invalid, frameProperties: options, infoFlagsOut: nil) { _, _, sample in
+                if let sample { box.add(VideoFrame(number: UInt32(i), ptsUs: UInt64(i) * 16_667,
+                                                   picture: key ? .init(codec: codec, width: width, height: height) : nil, data: annexB(sample, codec, key))) }
+            }
+            try #require(status == noErr)
+        }
+        VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid)
+        VTCompressionSessionInvalidate(encoder)
+        return box.frames
+    }
+
+    private final class Box: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [VideoFrame] = []
+        func add(_ frame: VideoFrame) { lock.withLock { items.append(frame) } }
+        var frames: [VideoFrame] { lock.withLock { items.sorted { $0.number < $1.number } } }
+    }
+
+    private static func image(_ width: Int, _ height: Int, bar: Int) throws -> CVPixelBuffer {
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
+        let image = try #require(buffer)
+        CVPixelBufferLockBaseAddress(image, [])
+        let base = CVPixelBufferGetBaseAddress(image)!, row = CVPixelBufferGetBytesPerRow(image)
+        for y in 0 ..< height { memset(base + y * row, y >= bar && y < bar + height / 8 ? 235 : 90, width * 4) }
+        CVPixelBufferUnlockBaseAddress(image, [])
+        return image
+    }
+
+    private static func annexB(_ sample: CMSampleBuffer, _ codec: VideoCodec, _ key: Bool) -> Data {
+        let start = Data([0, 0, 0, 1])
+        var out = Data()
+        if key, let format = CMSampleBufferGetFormatDescription(sample) {
+            for i in 0 ..< (codec == .h264 ? 2 : 3) {
+                var pointer: UnsafePointer<UInt8>?, size = 0
+                if codec == .h264 {
+                    CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: i, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                } else {
+                    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, parameterSetIndex: i, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                }
+                if let pointer { out += start + Data(bytes: pointer, count: size) }
+            }
+        }
+        guard let block = CMSampleBufferGetDataBuffer(sample) else { return out }
+        var bytes = Data(count: CMBlockBufferGetDataLength(block))
+        bytes.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!) }
+        var at = 0
+        while at + 4 <= bytes.count {
+            let length = bytes[at ..< at + 4].reduce(0) { $0 << 8 | Int($1) }
+            out += start + bytes[(at + 4) ..< (at + 4 + length)]
+            at += 4 + length
+        }
+        return out
+    }
+}
+
+struct VideoUnitsTests {
+    @Test(arguments: VideoCodec.allCases) func aRealStreamIsReadDescribedAndDecoded(_ codec: VideoCodec) throws {
+        let frames = try TestVideo.frames(codec, width: 360, height: 780, count: 12)
+        #expect(frames.count == 12)
+        let first = VideoUnits.parse(frames[0].data, codec: codec)
+        #expect(first.parameterSets.count == (codec == .h264 ? 2 : 3))
+        let format = try #require(VideoUnits.format(first.parameterSets, codec: codec))
+        let size = CMVideoFormatDescriptionGetDimensions(format)
+        #expect(size.width == 360 && size.height == 780)
+        var session: VTDecompressionSession?
+        #expect(VTDecompressionSessionCreate(allocator: nil, formatDescription: format, decoderSpecification: nil, imageBufferAttributes: nil, outputCallback: nil,
+                                             decompressionSessionOut: &session) == noErr)
+        let decoder = try #require(session)
+        nonisolated(unsafe) var decoded = 0
+        for frame in frames {
+            let parsed = VideoUnits.parse(frame.data, codec: codec)
+            #expect(parsed.parameterSets.isEmpty == !frame.isKey)
+            let sample = try #require(VideoUnits.sample(parsed.picture, format, ptsUs: frame.ptsUs))
+            VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { status, _, image, _, _ in
+                if status == noErr, let image, CVPixelBufferGetWidth(image) == 360 { decoded += 1 }
+            }
+        }
+        VTDecompressionSessionInvalidate(decoder)
+        #expect(decoded == 12)
+    }
+
+    @Test(arguments: VideoCodec.allCases) func aStillIsTheKeyFrameAsAPicture(_ codec: VideoCodec) throws {
+        let frames = try TestVideo.frames(codec, width: 360, height: 780, count: 2)
+        let still = try #require(VideoUnits.still(frames[0]))
+        #expect(still.width == 360 && still.height == 780)
+        #expect(VideoUnits.still(frames[1]) == nil, "only a key frame stands by itself")
+    }
+
+    @Test func aSampleIsMarkedToBeShownAtOnce() throws {
+        let frame = try TestVideo.frames(.h264, width: 320, height: 240, count: 1)[0], parsed = VideoUnits.parse(frame.data, codec: .h264)
+        let format = try #require(VideoUnits.format(parsed.parameterSets, codec: .h264))
+        let sample = try #require(VideoUnits.sample(parsed.picture, format, ptsUs: 5))
+        let attachments = try #require(CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]])
+        #expect(attachments.first?[kCMSampleAttachmentKey_DisplayImmediately] as? Bool == true)
+    }
+
+    @Test func unitsAreFoundBehindShortAndLongStartCodes() {
+        let data = Data([0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 4, 0, 0, 3, 1, 5, 0, 0])
+        let units = VideoUnits.units(in: data).map { Array(data[$0]) }
+        #expect(units == [[0x67, 1, 2], [0x68, 3], [0x65, 4, 0, 0, 3, 1, 5]])
+        #expect(VideoUnits.units(in: data.dropFirst(7)).count == 2, "also in a part of a larger buffer")
+        let parsed = VideoUnits.parse(data, codec: .h264)
+        #expect(parsed.parameterSets == [Data([0x67, 1, 2]), Data([0x68, 3])])
+        #expect(parsed.picture == Data([0, 0, 0, 7, 0x65, 4, 0, 0, 3, 1, 5]))
+    }
+
+    @Test func nonsenseIsNoPictureAndNoCrash() {
+        for data in [Data(), Data([0]), Data([0, 0, 1]), Data([0, 0, 0, 1]), Data(repeating: 0, count: 100), Data(repeating: 7, count: 100), Data([0, 0, 1, 0, 0, 1, 0, 0, 1])] {
+            #expect(VideoUnits.parse(data, codec: .h264) == .init(parameterSets: [], picture: Data()))
+        }
+        #expect(VideoUnits.format([], codec: .h264) == nil)
+        #expect(VideoUnits.format([Data([0x67]), Data([0x68])], codec: .h264) == nil)
+        #expect(VideoUnits.format([Data([0x40, 1]), Data([0x42, 1]), Data([0x44, 1])], codec: .hevc) == nil)
+        #expect(VideoUnits.still(VideoFrame(number: 0, ptsUs: 0, picture: .init(codec: .hevc, width: 2, height: 2), data: Data([0, 0, 1, 0x26, 9, 9]))) == nil)
+    }
+}
+
+/// When a frame is shown, left out, and a key frame asked for.
+struct CastPictureTests {
+    private final class Fake: PictureRenderer, @unchecked Sendable {
+        var hasFailed = false, isReady = true
+        var shown: [Int64] = [], seconds: [Double] = [], atOnce = 0, resets = 0
+        func show(_ sample: CMSampleBuffer) {
+            let time = CMSampleBufferGetPresentationTimeStamp(sample)
+            shown.append(time.value)
+            seconds.append(time.seconds)
+            let marks = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
+            if marks?.first?[kCMSampleAttachmentKey_DisplayImmediately] as? Bool == true { atOnce += 1 }
+        }
+        func reset() { resets += 1; hasFailed = false }
+    }
+
+    private final class Log: @unchecked Sendable {
+        private let lock = NSLock()
+        private var asked = 0, sizes: [String] = []
+        var time = 100.0
+        func ask() { lock.withLock { asked += 1 } }
+        func size(_ w: Int, _ h: Int) { lock.withLock { sizes.append("\(w)x\(h)") } }
+        var counts: (asked: Int, sizes: [String]) { lock.withLock { (asked, sizes) } }
+    }
+
+    private func make() -> (CastPicture, Fake, Log) {
+        let fake = Fake(), log = Log(), picture = CastPicture(renderer: fake, now: { log.time })
+        picture.onNeedsKey = { log.ask() }
+        picture.onSize = { log.size($0, $1) }
+        return (picture, fake, log)
+    }
+
+    /// Numbers of the frames that were shown.
+    private func shown(_ fake: Fake) -> [Int64] { fake.shown.map { ($0 + 8_000) / 16_667 } }
+
+    @Test func everythingFromTheFirstKeyFrameOnIsShown() throws {
+        let (picture, fake, log) = make(), frames = try TestVideo.frames(.h264, width: 360, height: 780, count: 12)
+        picture.show(frames[3])
+        frames.forEach(picture.show)
+        picture.settle()
+        #expect(shown(fake) == Array(0 ..< 12))
+        #expect(log.counts.asked == 1 && log.counts.sizes == ["360x780"], "\(log.counts)")
+    }
+
+    @Test func afterAFailureTheNextKeyFrameIsAskedForOnceAndAgainAfterHalfASecond() throws {
+        let (picture, fake, log) = make(), frames = try TestVideo.frames(.h264, width: 360, height: 780, count: 12)
+        frames[0 ..< 3].forEach(picture.show)
+        picture.settle()
+        fake.hasFailed = true
+        frames[3 ..< 6].forEach(picture.show)
+        picture.settle()
+        #expect(fake.resets == 1 && shown(fake) == [0, 1, 2] && log.counts.asked == 1)
+        log.time += 0.6
+        frames[6 ..< 8].forEach(picture.show)
+        picture.settle()
+        #expect(log.counts.asked == 2)
+        frames[10 ..< 12].forEach(picture.show)
+        picture.settle()
+        #expect(shown(fake) == [0, 1, 2, 10, 11] && log.counts.asked == 2 && log.counts.sizes.count == 1)
+    }
+
+    @Test func aRendererThatDoesNotKeepUpGetsNothingUntilTheNextWholeFrame() throws {
+        let (picture, fake, log) = make(), frames = try TestVideo.frames(.h264, width: 360, height: 780, count: 12)
+        frames[0 ..< 2].forEach(picture.show)
+        picture.settle()
+        fake.isReady = false
+        picture.show(frames[2])
+        picture.settle()
+        fake.isReady = true
+        frames[3...].forEach(picture.show)
+        picture.settle()
+        #expect(shown(fake) == [0, 1, 10, 11] && log.counts.asked == 1)
+    }
+
+    @Test func anotherSizeAndAnotherCodecAreTakenWithTheirKeyFrame() throws {
+        let (picture, fake, log) = make()
+        for (codec, w, h) in [(VideoCodec.h264, 360, 780), (.h264, 780, 360), (.hevc, 780, 360), (.h264, 360, 780)] {
+            try TestVideo.frames(codec, width: w, height: h, count: 2).forEach(picture.show)
+        }
+        picture.settle()
+        #expect(fake.shown.count == 8 && log.counts.asked == 0)
+        #expect(log.counts.sizes == ["360x780", "780x360", "360x780"])
+    }
+
+    @Test func aStillComesWithTheNextKeyFrameAndNotAfterTheEnd() async throws {
+        let (picture, _, log) = make(), frames = try TestVideo.frames(.h264, width: 360, height: 780, count: 12)
+        frames[0 ..< 5].forEach(picture.show)
+        async let still = withCheckedContinuation { done in picture.still { done.resume(returning: $0.map { "\($0.width)x\($0.height)" }) } }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(log.counts.asked == 1)
+        frames[5...].forEach(picture.show)
+        #expect(await still == "360x780")
+        async let none = withCheckedContinuation { done in picture.still { done.resume(returning: $0 == nil) } }
+        try await Task.sleep(for: .milliseconds(50))
+        picture.restart()
+        #expect(await none)
+    }
+
+    @Test func onceTheRefreshesAreKnownFramesNameTheirs() throws {
+        let fake = Fake(), log = Log(), picture = CastPicture(renderer: fake, now: { log.time })
+        let frames = try TestVideo.frames(.h264, width: 360, height: 780, count: 30)
+        picture.refreshes(.init(refresh: 100, interval: 1 / 60))
+        for frame in frames {
+            picture.show(frame)
+            picture.settle()
+            log.time += 1.0 / 60
+        }
+        let times = fake.seconds.suffix(10)
+        #expect(times.allSatisfy { $0 > 100 && $0 < 101 }, "the Mac's clock, not the phone's")
+        #expect(zip(times, times.dropFirst()).allSatisfy { abs($1 - $0 - 1.0 / 60) < 1e-6 })
+        #expect(fake.atOnce == 11, "until enough is known, and no longer")
+    }
+
+    @Test func anotherSessionBeginsAnew() throws {
+        let (picture, fake, log) = make(), frames = try TestVideo.frames(.h264, width: 360, height: 780, count: 2)
+        frames.forEach(picture.show)
+        picture.restart()
+        picture.show(frames[1])
+        frames.forEach(picture.show)
+        picture.settle()
+        #expect(fake.shown.count == 4 && log.counts.sizes.count == 2, "the window of the next session needs the size again")
+    }
+}
+
+/// Which refresh of the Mac's screen shows which frame.
+struct FramePacerTests {
+    private struct Shown { var pts, arrived, refresh: Double }
+    private static let refresh = 1 / 59.97   // not quite what the phone calls sixty
+
+    /// A link like the one measured: most frames 11 ms behind the quickest, one in twenty 27 and more. `pauses`: now and then nothing for 100 to 200 ms.
+    private func arrivals(_ count: Int, fps: Double = 60, spread: Double = 0.55, pauses: Bool = false) -> [(pts: Double, arrived: Double)] {
+        var state: UInt64 = 88172645463325252, last = 0.0, until = 0.0
+        func chance() -> Double {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17
+            return max(Double(state >> 11) / Double(1 << 53), 1e-9)
+        }
+        return (0 ..< count).map { i in
+            let pts = (Double(i) * 120 / fps).rounded() / 120.003
+            if pauses, chance() < 1 / 360 { until = pts + 0.1 + chance() / 10 }
+            let late = 0.011 * exp(spread * sqrt(-2 * log(chance())) * cos(2 * .pi * chance()))
+            last = max(last, until, pts + 0.01 + late)
+            return (pts, last)
+        }
+    }
+
+    private func run(_ frames: [(pts: Double, arrived: Double)], interval: Double = refresh) -> [Shown] {
+        var pacer = FramePacer()
+        return frames.compactMap { frame in
+            // The grid is told anew with every refresh: another refresh of the same row each time.
+            let grid = FramePacer.Grid(refresh: (frame.arrived / interval).rounded(.down) * interval, interval: interval)
+            return pacer.refresh(pts: frame.pts, arrived: frame.arrived, grid: grid).map { Shown(pts: frame.pts, arrived: frame.arrived, refresh: $0) }
+        }
+    }
+
+    /// Frames whose refresh the next one takes, a second.
+    private func unseen(_ shown: [Shown]) -> Double {
+        Double(zip(shown, shown.dropFirst()).filter { $1.refresh - $0.refresh < Self.refresh / 4 }.count) / (shown.last!.pts - shown.first!.pts)
+    }
+
+    @Test func framesThatArriveEvenlyEachGetARefreshOfTheirOwnForTenMinutes() {
+        let shown = run(arrivals(36_000, spread: 0))
+        #expect(shown.count > 35_900 && unseen(shown) < 0.1, "\(unseen(shown))")
+        #expect(shown.allSatisfy { $0.refresh - $0.arrived < 0.04 })
+    }
+
+    @Test func unevenArrivalsAreShownEvenly() {
+        let frames = arrivals(7200), shown = Array(run(frames).dropFirst(60))
+        let atOnce = shown.map { Shown(pts: $0.pts, arrived: $0.arrived, refresh: (($0.arrived + FramePacer.lead) / Self.refresh).rounded(.up) * Self.refresh) }
+        #expect(unseen(atOnce) > 8 && unseen(shown) < 1.5, "at once \(unseen(atOnce)), paced \(unseen(shown))")
+        let added = zip(shown, atOnce).map { $0.refresh - $1.refresh }.reduce(0, +) / Double(shown.count)
+        #expect(added < 0.025, "\(added)")
+    }
+
+    @Test func aFrameIsNeverMeantForBeforeItIsThereNorForBeforeTheOneBefore() {
+        for shown in [run(arrivals(3600)), run(arrivals(3600, spread: 0.8, pauses: true))] {
+            #expect(shown.allSatisfy { $0.refresh >= $0.arrived + FramePacer.lead - 1e-6 })
+            #expect(zip(shown, shown.dropFirst()).allSatisfy { $1.refresh >= $0.refresh - 1e-6 })
+        }
+    }
+
+    @Test func aLinkThatPausesDoesNotPutThePictureBehind() {
+        // Calm, a pause of 200 ms in which everything piles up, and calm again.
+        var frames = arrivals(1200, spread: 0.2)
+        let from = frames[600].pts
+        for i in frames.indices where frames[i].pts >= from && frames[i].arrived < from + 0.2 { frames[i].arrived = from + 0.2 }
+        let shown = run(frames)
+        func age(_ range: Range<Double>) -> Double { shown.filter { range.contains($0.pts) }.map { $0.refresh - $0.pts }.max()! }
+        #expect(age(from + 0.3 ..< from + 2) < age(from - 2 ..< from) + 0.04, "\(age(from + 0.3 ..< from + 2))")
+        let busy = run(arrivals(7200, spread: 0.7, pauses: true)), ages = busy.map { $0.refresh - $0.arrived }.sorted()
+        #expect(ages[ages.count * 99 / 100] < FramePacer.mostWait + FramePacer.lead + 2 * Self.refresh)
+    }
+
+    @Test(arguments: [30.0, 60]) func aFrameStaysAsLongAsItShould(_ fps: Double) {
+        let shown = run(arrivals(1800, fps: fps, spread: 0.3)).dropFirst(60), turns = 60 / fps
+        let wrong = zip(shown, shown.dropFirst()).filter { abs(($1.refresh - $0.refresh) / Self.refresh - turns) > 0.25 }.count
+        #expect(wrong <= shown.count / 100, "\(wrong) of \(shown.count)")
+    }
+
+    @Test func aScreenOfAHundredAndTwentyShowsEachFrameTwice() {
+        let shown = run(arrivals(1800, spread: 0.3), interval: 1 / 120).dropFirst(60)
+        let off = zip(shown, shown.dropFirst()).map { abs(($1.refresh - $0.refresh) * 120 - 2) }
+        // A frame that comes late is off by one refresh, which here is half as long as on a screen of sixty: more of them may be.
+        #expect(off.filter { $0 > 0.25 }.count <= shown.count / 25 && off.filter { $0 > 1.25 }.count <= shown.count / 500, "\(off.filter { $0 > 0.25 })")
+    }
+
+    @Test func littleIsKnownInTheBeginningSoTheFirstFramesAreNotHeldBack() {
+        #expect(run(arrivals(11)).isEmpty && run(arrivals(12)).count == 1)
+    }
+}
+
+struct CastGeometryTests {
+    private let screen = CGRect(x: 0, y: 40, width: 1470, height: 890), upright = CGSize(width: 1080, height: 2340), flat = CGSize(width: 2340, height: 1080)
+
+    @Test func theFirstWindowIsFourFifthsOfTheScreenAndInItsMiddle() {
+        let frame = CastGeometry.frame(CastGeometry.first(visible: screen), picture: upright, visible: screen)
+        #expect(frame.height == 712 && frame.width == 329)
+        #expect(abs(frame.midX - screen.midX) <= 1 && abs(frame.midY - screen.midY) <= 1)
+    }
+
+    @Test func turningKeepsTheSizeAndTheMiddleAndBackIsTheSameWindow() {
+        let first = CastGeometry.frame(CastGeometry.first(visible: screen), picture: upright, visible: screen)
+        let turned = CastGeometry.frame(CastGeometry.place(of: first), picture: flat, visible: screen)
+        #expect(turned.width == first.height && abs(turned.height - first.width) <= 1)
+        #expect(abs(turned.midX - first.midX) <= 1 && abs(turned.midY - first.midY) <= 1)
+        let back = CastGeometry.frame(CastGeometry.place(of: turned), picture: upright, visible: screen)
+        #expect(abs(back.minX - first.minX) <= 2 && abs(back.width - first.width) <= 1 && back.height == first.height)
+    }
+
+    @Test(arguments: [2340.0, 2400, 1920, 2316]) func turningManyTimesDoesNotMoveIt(_ height: Double) {
+        let pictures = [CGSize(width: height, height: 1080), CGSize(width: 1080, height: height)]
+        let first = CastGeometry.frame(CastGeometry.first(visible: screen), picture: pictures[1], visible: screen)
+        var frame = first
+        for i in 0 ..< 100 { frame = CastGeometry.frame(CastGeometry.place(of: frame), picture: pictures[i % 2], visible: screen) }
+        #expect(frame.size == first.size && abs(frame.minX - first.minX) <= 1 && abs(frame.minY - first.minY) <= 1, "\(first) -> \(frame)")
+    }
+
+    @Test func atTheEdgeTheTurnedWindowMovesIn() {
+        let edge = CastGeometry.Place(longSide: 800, middle: CGPoint(x: 100, y: 500))
+        let turned = CastGeometry.frame(edge, picture: flat, visible: screen)
+        #expect(screen.contains(turned) && turned.minX == 0 && turned.width == 800)
+    }
+
+    @Test func aWindowLargerThanTheScreenShrinksInItsShapeAndATinyOneKeepsRoomForItsBar() {
+        let huge = CastGeometry.frame(.init(longSide: 5000, middle: .zero), picture: flat, visible: screen)
+        #expect(screen.contains(huge) && abs(huge.width / huge.height - 2340.0 / 1080) < 0.01)
+        let tiny = CastGeometry.frame(.init(longSide: 50, middle: CGPoint(x: 700, y: 400)), picture: upright, visible: screen)
+        #expect(tiny.width == 220 && abs(tiny.height / tiny.width - 2340.0 / 1080) < 0.01)
+        #expect(CastGeometry.frame(.init(longSide: 800, middle: .zero), picture: .zero, visible: screen) == screen)
+    }
+}

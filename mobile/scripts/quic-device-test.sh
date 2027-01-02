@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castenc|castenc2|castvideo|castadapt|videosynth|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castenc|castenc2|castvideo|castadapt|videosynth|castwindow|castpace|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -94,6 +94,10 @@
 #             smaller than 3 Mbit/s whatever the encoder is told.
 #   videosynth (stage 3.5) the same rules on the REAL network, with made-up frames over a file session: no capture, nobody has to tap. SYNTH_SECONDS
 #             (default 60); prints how the quality moved. SYNTH_NARROW=1 goes through `narrow_link` instead: 1 Mbit/s, then open again. Good for tuning.
+#   castwindow (stage 3.6) the window on the Mac, within ONE yes: a scrolling page at 1080p60, how long this Mac decodes H.264 and HEVC, turning the phone, a
+#             decoder that loses its state, the app's CPU; then the person tries the window by hand and closes it, which must end the sharing.
+#   castpace  (stage 3.6) whether the picture is even, within ONE yes, about 2 minutes: counts the frames that are never seen, shows the same page as it
+#             was before and as it is now, then the person looks around and closes the window.
 #   castold   (stage 3.2) the same request to the RELEASED app on the phone (PKG_OLD, default com.grkndev.linktomac): the Mac says to update it.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
@@ -1317,7 +1321,7 @@ scenario_folder2phone() {
 # ---- stage 3.2: the phone's screen ----
 
 cast_from() { CAST_FROM=$(( $(MAC_LOG_LINES) + 1 )); }
-cast_line() { tail -n +"$CAST_FROM" "$MAC_LOG" | grep -o '\[CastTest\] .*' | grep -vE '\] (VIDEO|KEY|RECORDED) ' | tail -1 | cut -c12-; }
+cast_line() { tail -n +"$CAST_FROM" "$MAC_LOG" | grep -o '\[CastTest\] .*' | grep -vE '\] (VIDEO|KEY|RECORDED|WINDOW|DECODE|PICTURE|PACE) ' | tail -1 | cut -c12-; }
 cast_says() { # text, seconds: until the Mac says it (only what was said since cast_from counts)
   for _ in $(seq 1 $(($2 * 4))); do tail -n +"$CAST_FROM" "$MAC_LOG" | grep -qF "[CastTest] $1" && return 0; sleep 0.25; done; return 1
 }
@@ -1550,7 +1554,7 @@ scenario_castvideo() {
   phone_log | grep -o 'video: the link.*' | sed 's/^/   /'
   fi
 
-  echo "-- ten seconds as a file"; rm -f "$file"; sleep 2; n="$(video_said RECORDED | grep -c .)"; mac_url "cast-record?seconds=10"; mac_url cast-key; got="$(video_more RECORDED "$n" 20)"; n="$(grep -oE '[0-9]+' <<<"$got" | head -1)"
+  echo "-- ten seconds as a file"; rm -f "$file"; mac_url "cast-wish?codecs=h264"; sleep 2; n="$(video_said RECORDED | grep -c .)"; mac_url "cast-record?seconds=10"; mac_url cast-key; got="$(video_more RECORDED "$n" 20)"; n="$(grep -oE '[0-9]+' <<<"$got" | head -1)"
   if [[ "$got" == *", written" ]]; then
     st="$(ffmpeg -v error -i "$file" -f null - 2>&1 | head -3)"; [[ -z "$st" ]] && ok "ffmpeg decodes it without an error" || bad "ffmpeg: $st"
     ms="$(ffprobe -v error -select_streams v -count_frames -show_entries stream=nb_read_frames -of csv=p=0 "$file" | tr -dc 0-9)"; [[ "$ms" == "$n" ]] && ok "all $n frames are in it" || bad "$n frames kept, $ms decoded"
@@ -1623,6 +1627,61 @@ scenario_castadapt() {
 
   mac_url cast-stop; within 5 capture_up >/dev/null && ok "stopped on the Mac" || bad "the capture goes on"
   "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false; exec 9>&-; kill "$NARROW_PID" 2>/dev/null; keep_log
+}
+
+decode_stats() { local n; n="$(video_said DECODE | grep -c .)"; mac_url cast-decode-stats; video_more DECODE "$n" 5; }
+
+scenario_castwindow() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon usb
+  local st n got turn want t pid cpu avc hevc
+  stream_log; motion --es mode page --es turn portrait --ei hz 0; sleep 1
+  cast_yes "1/2: Telefonda Şimdi başlat'a dokun, sonra 2 dakika telefona ve pencereye dokunma" || return
+  got="$(video_more WINDOW 0 10)" && ok "the window is open: $got" || bad "no window"
+
+  echo "-- H.264, 20 s"; mac_url "cast-wish?codecs=h264"; sleep 2; mac_url "cast-decode?seconds=1"; mac_url cast-key; mac_url cast-mark; sleep 20; st="$(video_stats)"; avc="$(decode_stats)"; echo "   $st"; echo "   $avc"
+  num "$(val "$st" fps) >= 59" && ok "$(val "$st" fps) frames a second" || bad "only $(val "$st" fps) frames a second"
+  echo "-- HEVC, 20 s"; n="$(video_said 'VIDEO now' | grep -c .)"; mac_url "cast-wish?codecs=hevc,h264"; video_more 'VIDEO now hevc' 0 5 >/dev/null && ok "the phone makes HEVC now" || bad "no HEVC: '$(video_said 'VIDEO now' | tail -1)'"
+  sleep 2; mac_url "cast-decode?seconds=1"; mac_url cast-key; mac_url cast-mark; sleep 20; st="$(video_stats)"; hevc="$(decode_stats)"; echo "   $st"; echo "   $hevc"; mac_url "cast-decode?seconds=0"
+  [[ "$(val "$avc" errors)" == 0 && "$(val "$hevc" errors)" == 0 ]] && ok "no decoding error" || bad "errors: H.264 $(val "$avc" errors), HEVC $(val "$hevc" errors)"
+  num "$(val "$hevc" median) <= $(val "$avc" median) + 3" && ok "HEVC may be the default: $(val "$hevc" median) ms, H.264 $(val "$avc" median) ms" || ok "HEVC is slower here ($(val "$hevc" median) ms, H.264 $(val "$avc" median) ms): H.264 stays"
+
+  echo "-- the app's CPU, 10 s"; pid="$(mac_debug_pid)"; cpu="$(top -l 6 -s 2 -pid "$pid" -stats cpu 2>/dev/null | grep -E '^ *[0-9.]+ *$' | tail -5 | awk '{s+=$1} END{printf "%.0f", s/NR}')"
+  num "$cpu <= 25" && ok "$cpu % of one core (limit 25; this is a Debug build)" || bad "$cpu % of one core (limit 25; this is a Debug build)"
+
+  echo "-- turning the phone"
+  for turn in landscape portrait; do n="$(video_said WINDOW | grep -c .)"; t="$(python3 -c 'import time; print(time.time())')"; motion --es turn "$turn"; got="$(video_more WINDOW "$n" 5)"; t="$(python3 -c "import time; print(int((time.time()-$t)*1000))")"
+    want="$(sed -E 's/WINDOW ([0-9]+)x([0-9]+)/\1 \2/' <<<"$got")"; if [[ "$turn" == landscape ]]; then num "${want% *} > ${want#* }"; else num "${want% *} < ${want#* }"; fi && num "$t <= 1500" && ok "$turn: $got, $t ms after the phone was told to turn" || bad "$turn: '$got' after $t ms"; sleep 3; done
+
+  echo "-- a decoder that loses its state"; n="$(video_said 'PICTURE back' | grep -c .)"; mac_url cast-break; got="$(video_more 'PICTURE back' "$n" 12)"; t="$(grep -oE '[0-9]+' <<<"$got")"; num "${t:-9999} <= 1000" && ok "the picture is $got (limit 1000)" || bad "'$got'"
+  n="$(video_said 'PICTURE shown' | grep -c .)"; mac_url cast-decode-stats; echo "   $(video_more 'PICTURE shown' "$n" 5)"
+
+  "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false
+  tell "2/2: Şimdi pencereyi sen dene. Bitince pencereyi kapat."
+  for _ in $(seq 1 600); do [[ "$(cast_line)" == Connected* ]] || break; sleep 1; done
+  within 5 capture_up >/dev/null && ok "closing the window ended the sharing: the Mac says '$(cast_line)'" || bad "the capture goes on"; phone_says 'encoder: stopped' 5 && ok "the encoder is gone" || bad "the encoder still runs"; keep_log
+}
+
+pace_stats() { local n; n="$(video_said 'PACE on' | grep -c .)"; mac_url cast-pace-stats; video_more 'PACE on' "$n" 5; }
+
+scenario_castpace() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon usb
+  local st pace
+  stream_log; motion --es mode page --es turn portrait --ei hz 0; sleep 1
+  cast_yes "1/4: Telefonda Şimdi başlat'a dokun, sonra Mac'teki pencereye bak" || return
+  sleep 4; mac_url cast-mark; mac_url "cast-pace?seconds=1"; sleep 20; st="$(video_stats)"; pace="$(pace_stats)"; echo "   $st"; echo "   $pace"
+  num "$(val "$st" fps) >= 59" && ok "$(val "$st" fps) frames a second" || bad "only $(val "$st" fps) frames a second"
+  num "$(val "$pace" unseen) <= 3 and $(val "$pace" unseen) < $(val "$pace" unseen_direct)" && ok "$(val "$pace" unseen) frames a second are never seen; shown as they come it would be $(val "$pace" unseen_direct)" || bad "$(val "$pace" unseen) frames a second are never seen (limit 3; as they come $(val "$pace" unseen_direct))"
+  num "$(val "$pace" added) <= 40" && ok "$(val "$pace" added) ms later than at once (limit 40)" || bad "$(val "$pace" added) ms later than at once (limit 40)"
+  tell "2/4: Önceki hâli, 12 saniye"; mac_url "cast-pace?seconds=0"; sleep 12
+  tell "3/4: Yeni hâli, 12 saniye"; mac_url "cast-pace?seconds=1"; sleep 12
+  "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false
+  tell "4/4: Şimdi telefonu kullan ve pencereye bak. Bitince pencereyi kapat."
+  for _ in $(seq 1 300); do [[ "$(cast_line)" == Connected* ]] || break; sleep 1; done
+  within 5 capture_up >/dev/null && ok "closing the window ended the sharing: the Mac says '$(cast_line)'" || bad "the capture goes on"; keep_log
 }
 
 scenario_castold() {
@@ -1742,6 +1801,8 @@ case "$SCENARIO" in
   castvideo) scenario_castvideo ;;
   castadapt) scenario_castadapt ;;
   videosynth) scenario_videosynth ;;
+  castwindow) scenario_castwindow ;;
+  castpace) scenario_castpace ;;
   castold) scenario_castold ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;

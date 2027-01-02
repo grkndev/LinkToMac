@@ -1072,6 +1072,9 @@ final class RelayClient {
         lastClip = text
     }
 
+    /// The phone's screen, copied in its window (stage 3.6). Goes to this Mac's clipboard only: the phone has it already.
+    func copyPhoneScreen(_ png: Data) { pasteboard?.writeImage(png, mime: "image/png") }
+
     func clearClipHistory() { clipHistory.removeAll() }
 
     func clearNotifications() { notifications.removeAll() }

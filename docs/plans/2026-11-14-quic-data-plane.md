@@ -1207,22 +1207,45 @@ Açılınca dönüş bu koşuda 61 sn'ydi (sınır 60); nedeni düzeltildi ve ye
 (c) Wi-Fi kilidi etkisiz (kilitli ve kilitsiz ortalama 279 ms), eklenmedi. (d) Gürültü deseni ~3 Mbit/sn'nin altına sıkışmıyor; düşük hızda kaydırılan sayfayla ölçülür.
 **Bakılmayanlar:** son kodla gerçek bir 2,4 GHz ağ (telefon 5 GHz'deydi; 3.10'da); Settings sekmesi yalnız çizilmiş resminden görüldü.)*
 
-### [ ] 3.6 Mac decoder ve pencere
+### [x] 3.6 Mac decoder ve pencere
 
-**Amaç.** Gelen H.264'ü düşük gecikmeyle göstermek.
+**Amaç.** Telefonun ekranını Mac'te düşük gecikmeyle canlı göstermek. Yalnız izleme: pencereden telefonu yönetmek kapsam dışı.
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-02.)*
+
+**Kararlar.**
+1. Çerçevesiz, köşeleri yuvarlak pencere (kullanıcı seçimi); ilk kare gelince, telefonun oranında, ekranın en çok %80'i yükseklikte açılır. Boyutunu ve yerini hatırlar, resmin her yerinden sürüklenir.
+2. Pencereyi kapatmak paylaşımı durdurur. Paylaşım başka nedenle biterse son görüntü kararır, neden yazılır; birkaç saniye sonra ya da tıklayınca kapanır.
+3. Telefon dönünce pencere de döner: aynı büyüklük ve merkez, ekrana sığmazsa küçülür.
+4. Üst çubuk yalnız fare üstündeyken, resmin üstüne biner: kapat / küçült / tam ekran, telefonun adı, **hep üstte tut**, **görüntüyü kopyala** (⌘C). Esc tam ekrandan çıkar. Kopyalanan görüntü telefona geri gönderilmez (`PasteboardWatcher.writeImage`).
+5. HEVC: çözme süresi H.264'ten en çok 3 ms uzunsa ve hata yoksa varsayılan olur (yalnız donanım çözücü varsa), yoksa H.264 kalır.
+6. "Cast Screen" kutusu ve pencere Faz 3 bitene kadar yalnız debug.
+7. *(Eklendi, kullanıcı onaylı 2027-01-02.)* Kareler geldiği an değil, **eşit aralıkla** gösterilir: kullanıcı denemesinde görüntü takılmadı ama akıcı da gelmedi (57–59 kare/sn geliyordu, Mac ekranı 60 Hz). Bekletme ağın o anki dalgalanmasına göre ayarlanır ve sınırlıdır; yavaş ya da duraklayan ağda gecikme birikmez.
 
 **Yapılacaklar.**
-1. İlk sürümde `AVSampleBufferDisplayLayer` (decode ve gösterimi kendisi yapar), `kCMSampleAttachmentKey_DisplayImmediately` ile. NAL (Annex-B/AVCC dönüşümü) → `CMSampleBuffer`; `config` bayrağıyla gelen SPS/PPS'ten `CMVideoFormatDescription`.
-2. Gerekirse sonra `VTDecompressionSession` + Metal.
-3. Pencere: en-boy oranını koruyan, yeniden boyutlanabilen, tam ekran destekli. `ConfigChange`'de format ve oran güncellenir.
-4. Dashboard'daki "Cast screen" karosu (mevcut "Soon" yer tutucusu) oturumu başlatır/durdurur.
-5. HEVC açıksa (3.3 madde 5) Mac **çözme + gösterim** gecikmesi H.264 ile karşılaştırmalı ölçülür; Faz 0 yalnız kodlama tarafını ölçtü (0.8 bulgu 73).
+1. `VideoUnits` (saf): Annex-B → parametre setleri + AVCC/HVCC, `CMVideoFormatDescription`, `CMSampleBuffer` (`DisplayImmediately`).
+2. `CastPicture`: `AVSampleBufferDisplayLayer` + `sampleBufferRenderer`, ana iş parçacığı dışında. Çözme hatası, `requiresFlush` ya da hazır olmama → `flush` ve `askForKeyFrame()`. `QuicServer.onVideoFrame`'e bağlanır.
+3. `CastGeometry` (saf): ilk boyut, dönme, sığdırma. `CastWindow`: pencere, üst çubuk, bitiş görünümü.
+4. `FramePacer` (saf): karenin telefondaki zamanından ve Mac ekranının yenilenme anlarından gösterim anını hesaplar; katman kareyi o anda gösterir. Önce/sonra karşılaştırması: aynı karenin iki kez göründüğü ve hiç görünmeyen kare sayısı.
+5. Gerekirse sonra `VTDecompressionSession` + Metal. Debug: `VideoDecodeMeter` çözme süresini ölçer.
 
-**Dosyalar.** `Quic/VideoReceiver.swift`, `Quic/CastWindow.swift`, `DashboardWindow.swift`/`FeaturePanel.swift`.
+**Dosyalar.** Mac `Quic/VideoUnits.swift`, `Quic/CastPicture.swift`, `Quic/CastGeometry.swift`, `Quic/CastWindow.swift`, `Quic/CastController.swift`, `Quic/CastSettings.swift`, `Quic/VideoDecodeMeter.swift`, `mobile/scripts/quic-device-test.sh castwindow`.
 
-**Testler (beklenen sonuç).** Birim: NAL ayrıştırma ve `CMVideoFormatDescription` kurulumu (örnek SPS/PPS vektörüyle); `ConfigChange` sonrası oran hesabı. Cihaz: pencere yeniden boyutlanır, oran korunur, tam ekran çalışır; keyframe kaybında görüntü `RequestKeyframe` ile toparlanır; HEVC açıksa çözme gecikmesi H.264'ünkiyle birlikte kaydedilir.
+**Testler (beklenen sonuç).** Birim: testin macOS kodlayıcısıyla ürettiği gerçek H.264 ve HEVC dönüştürülür, boyutu okunur, çözülür; bozuk veri çökertmez; geometri (dikey, yatay, küçük ekran, dönüp gelme); çözme hatasından sonra tam kare istenir ve sürer.
+Görünümün resmi telefon denemesinden önce kullanıcıya gönderilir. Cihaz (tek onay): kaydırılan sayfa 1080p60 ≥ 59 kare/sn, çözme hatası 0; H.264 ve HEVC çözme süresi; döndürme ≤ 1 sn; çözücü bozulunca ≤ 1 sn'de toparlanma; işlemci ≤ tek çekirdeğin %25'i;
+ardından kullanıcı pencereyi dener (boyut, tam ekran, döndürme, hep üstte, kopyalama, kapatma). Uçtan uca gecikme 3.10'da.
 
 **Bitti ölçütü.** Mac'te telefon ekranı akıcı görünüyor; pencere davranışı doğru.
+
+*(Ara sonuç, 2027-01-02, Galaxy S24 Ultra, Mac Debug, mevcut Wi-Fi ağı. Cihaz `castwindow`, tek onay: kaydırılan sayfa 1080p60 **61,8** (H.264, 1 eksik / 1241) ve **62,0** kare/sn (HEVC, 0 / 1247); pencerede 3980 karede çözme hatası 0
+(tek hata bilerek bozulan kare); çözme süresi ortanca / p95: HEVC **1,9 / 2,5 ms**, H.264 **2,4 / 3,6 ms** → 5. karara göre **varsayılan HEVC** (Mac donanımla çözebiliyorsa; yedeği H.264). Döndürme 810 ve 699 ms; bozulan çözücü 69 ms'de toparlandı;
+işlemci tek çekirdeğin %15'i; pencere kapanınca paylaşım ve kodlayıcı durdu. Betik ilk koşuda H.264 için 450 hata yazdı: `VideoDecodeMeter` akışın ortasında başlıyordu. Aynı oturumda tam kareyle başlatılınca 746 karede 0; ölçüm aracı artık tam kareyi bekliyor.
+Telefonsuz denemede çıkıp düzeltilenler: pencere her döndürmede yarım nokta kayıyordu (artık kullanıcının bıraktığı yer saklanır), kenardaki pencere dönüp gelince eski yerine dönmüyordu, bitişten hemen sonraki yeni paylaşım kararmış başlıyordu,
+üst çubuk görünmez başlık çubuğunun altında kalıyordu.)*
+*(Kullanıcı denemesi, 2027-01-02: boyut, tam ekran, döndürme, hep üstte, kopyalama ve kapatma çalıştı; görüntü takılmadı ama **akıcı gelmedi** → 7. karar. Neden ekranda sayıldı (numaralı kareler, ölçülen gecikmelerin taklidi):
+geldiği an gösterilince saniyede 14,5 kare hiç görünmüyordu, `FramePacer` ile 1,3; ek gecikme ≈ 14 ms. Duraklayan 2,4 GHz taklidinde 19 → 4 (son ayardan önce). Gösterim payı (12 ms) üç ayarın sırası değiştirilerek üçer kez ölçülmesiyle seçildi.
+Ekran yakalama bazı koşularda yalnız 30 resim/sn verdi; sıradan bir katman da yarım göründüğü için o koşular sayılmadı.)*
+*(Sonuç, 2027-01-02: **geçti, 3.6 kapandı.** `castpace`, telefonun hotspot'u (5 GHz), tek onay: 62,0 kare/sn, 0 eksik; hiç görünmeyen kare saniyede **10,7 → 2,0** (kalan 2, telefonun 62, Mac ekranının 60 olmasından; 62 sınırının nedeni 3.3'te), ek gecikme 17 ms.
+Kullanıcı eski ve yeni hâli arka arkaya gördü: **yeni hâli akıcı.** Birim: 537 Mac testi; Release'te deneme metni yok; log gizliliği temiz. Uçtan uca gecikme 3.10'da ölçülür.)*
 
 ### [ ] 3.7 Dayanıklılık: döndürme, tek uygulama, FLAG_SECURE
 

@@ -33,9 +33,20 @@ final class QuicService {
 
     /// The phone's screen on this Mac (stage 3.2).
     @ObservationIgnored let cast = CastController()
+    /// The server for the picture's queue, which is not the main one.
+    @ObservationIgnored private let serverBox = ServerBox()
+    private final class ServerBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var held: QuicServer?
+        var server: QuicServer? {
+            get { lock.withLock { held } }
+            set { lock.withLock { held = newValue } }
+        }
+    }
 
     #if DEBUG
     @ObservationIgnored private let videoMeter = VideoMeter { NSLog("[CastTest] %@", $0) }
+    @ObservationIgnored private let decodeMeter = VideoDecodeMeter { NSLog("[CastTest] %@", $0) }
 
     /// `linktomac://cast-key`, `cast-mark`, `cast-stats` and `cast-record?seconds=10` (`quic-device-test.sh castvideo`). The record is for the test
     /// pattern: it writes what the phone shows to a file.
@@ -47,6 +58,13 @@ final class QuicService {
         case "cast-mark": videoMeter.restart()
         case "cast-wish": cast.testWish.map { server?.changeCast($0) }
         case "cast-stats": server?.videoCounts { [videoMeter] _, late, asked in videoMeter.report(late: late, asked: asked) }
+        case "cast-decode": decodeMeter.measure(seconds > 0)   // `?seconds=0` stops it
+        case "cast-decode-stats":
+            decodeMeter.report()
+            cast.window.picture.counts { shown, failures in NSLog("[CastTest] PICTURE shown=%d failures=%d", shown, failures) }
+        case "cast-pace": cast.window.picture.pace(seconds > 0)   // `?seconds=0` shows every frame as it comes
+        case "cast-pace-stats": cast.window.picture.paceReport { NSLog("[CastTest] %@", $0) }
+        case "cast-break": cast.window.picture.breakDecoder()
         case "cast-record": videoMeter.record(seconds: seconds, to: URL(fileURLWithPath: "/tmp/linktomac-cast-record.h264"))
         default: break
         }
@@ -58,6 +76,10 @@ final class QuicService {
         client.cast = cast
         cast.onStart = { [weak self] in self?.startCast() }
         cast.onStop = { [weak self] in self?.server?.endCast() }
+        cast.phoneName = { [weak client] in client?.phoneName }
+        cast.window.onClose = { [weak self] in self?.cast.onStop?() }
+        cast.window.onCopy = { [weak client] png in client?.copyPhoneScreen(png) }
+        cast.window.picture.onNeedsKey = { [serverBox] in serverBox.server?.askForKeyFrame() }
         cast.settings.onChange = { [weak self] in
             guard let self else { return }
             server?.changeCast(cast.settings.wish)
@@ -185,6 +207,7 @@ final class QuicService {
     func pairingChanged() {
         server?.end()
         server = nil
+        serverBox.server = nil
         QuicIdentity.reset()
     }
 
@@ -206,8 +229,16 @@ final class QuicService {
         created.onCastState = { [weak self] state in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.cast.sessionChanged(state) } }
         }
+        let picture = cast.window.picture
         #if DEBUG
-        created.onVideoFrame = { [videoMeter] frame in videoMeter.shown(frame) }
+        picture.onBack = { NSLog("[CastTest] PICTURE back after %d ms", Int($0 * 1000)) }
+        picture.onSample = { [decodeMeter] in decodeMeter.take($0, $1, isKey: $2) }
+        created.onVideoFrame = { [videoMeter] frame in
+            videoMeter.shown(frame)
+            picture.show(frame)
+        }
+        #else
+        created.onVideoFrame = { picture.show($0) }
         #endif
         // In order: a hop per event, all on the main queue (separate Tasks may overtake each other).
         created.onFileProgress = { [weak self] progress in
@@ -217,6 +248,7 @@ final class QuicService {
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.client?.quicFileEnded(key) } }
         }
         server = created
+        serverBox.server = created
         return created
     }
 

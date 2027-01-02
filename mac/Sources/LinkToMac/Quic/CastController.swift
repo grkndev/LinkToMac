@@ -22,8 +22,13 @@ final class CastController {
     let settings = CastSettings()
     /// Debug: asks for something else this once (`linktomac://cast?…`).
     @ObservationIgnored var testWish: VideoWish?
-    /// What is asked for. HEVC waits for stage 3.6, which measures how fast the Mac decodes it.
+    /// What is asked for.
     var wish: VideoWish { testWish ?? settings.wish }
+
+    /// Where the picture is seen (stage 3.6).
+    @ObservationIgnored private(set) lazy var window = CastWindow(settings: settings)
+    /// The phone's name, for the window.
+    @ObservationIgnored var phoneName: () -> String? = { nil }
 
     @ObservationIgnored var onStart: (() -> Void)?
     @ObservationIgnored var onStop: (() -> Void)?
@@ -47,6 +52,13 @@ final class CastController {
         case .asking(slow: false): later(Self.slowAfter) { $0.status = .asking(slow: true) }
         case .ended: later(Self.endingStays) { $0.status = .idle }
         default: break
+        }
+        switch status {
+        case .connecting: window.begin(phone: phoneName())   // before the first frame can come
+        case .asking: window.close()   // one that still says how the last time ended
+        case .live: break
+        case let .ended(sentence): window.end(sentence)
+        case .idle: window.close()
         }
         #if DEBUG
         NSLog("[CastTest] %@", status.line ?? "Idle")   // fixed sentences; `quic-device-test.sh cast` reads them

@@ -1195,6 +1195,15 @@ either the missing frame or a key frame ends the wait. Priorities on the phone: 
 new stream credit by itself, so `StreamCredit` renews it as frames finish; if the Mac lets no stream begin for 2 s the phone ends the session (`NoCredit`) instead of
 showing a frozen picture.
 
+**The window on the Mac (stage 3.6).** macOS decodes in hardware inside the layer that shows the picture (`AVSampleBufferDisplayLayer`), fed from a queue of its own, so
+a busy user interface holds nothing up. The phone writes Annex-B (start codes); `VideoUnits` rewrites each frame with lengths instead and takes the parameter sets of
+every key frame for the format. The Mac asks for HEVC first where it decodes it in hardware (1.9 ms a frame on an Apple silicon Mac, H.264 2.4 ms), then H.264. *Frames arrive unevenly and are shown evenly:* the encoder and the Wi-Fi hold some back by 10 to 30 ms, and shown as they come one picture stays for two refreshes
+and the next is never seen (14.5 a second, counted on the screen; the picture looks restless although nothing is missing). `FramePacer` lets every frame wait until 95 in
+100 would have been there, for at most 34 ms, and gives it a refresh of its own (1.3 a second never seen, about 15 ms later). A link that pauses for longer shows the
+pause; the picture does not stay behind afterwards. When decoding fails nothing
+can be shown before the next key frame, so `CastPicture` asks for one (`KEY`) and waits. The window has the shape of the phone's screen and turns with it, from the size
+in the key frame's header. Closing it ends the session, because a screen that is shared and not seen would be wrong. Watching only: nothing is sent to the phone.
+
 **Quality that follows the network (stage 3.5).** `RateController` (`rate.rs`) says twice a second how the encoder should work, between what the user allows and the
 least that still makes a picture: 1080 at 60 from 12 to 5 Mbit/s, 1080 at 30 from 5 to 3, 720 at 30 from 3 to 0.6. It tells two kinds of slow apart. A link that is
 too *narrow* delivers less than the encoder makes; one that *pauses* (a busy 2.4 GHz Wi-Fi) delivers everything a little later, and a smaller picture would not help.
@@ -1622,7 +1631,8 @@ mac/
                                  self-signed cert), DelayRateController (file-rate controller, not used by the app yet); files: FileTransportChoice,
                                  QuicFileStream (codec), QuicFileReceiver (rules), QuicFileInbox (.qpart files), QuicFileSender + QuicFileRoute +
                                  TokenBucket, CrossResume (one file across both paths); the phone's screen: CastController + CastStatus, VideoStream
-                                 (frame header), VideoReceiver (order, key frame requests), VideoMeter (debug measurements), CastSettings (Settings ▸ Screen)
+                                 (frame header), VideoReceiver (order, key frame requests), CastSettings (Settings ▸ Screen), CastWindow + CastPicture +
+                                 VideoUnits + CastGeometry + FramePacer (the window), VideoMeter / VideoDecodeMeter (debug measurements)
   scripts/quic-it.sh             integration tests against the Rust client (+ --release check that the debug echo is absent)
   Tests/                         swift-testing: AckWindow, FileSender (resume), FileInbox, FileBatchPlanner, FileFrame, FileFrameVectors, BurstCounter,
                                  Quic* (control + caps vectors, session, identity, listener integration, log privacy), NowPlaying, DelayRateController
