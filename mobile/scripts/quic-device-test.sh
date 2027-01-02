@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castenc|castenc2|castvideo|castadapt|videosynth|castwindow|castpace|castapp|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castenc|castenc2|castvideo|castadapt|videosynth|castwindow|castpace|castapp|castsleep|castnight|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -101,6 +101,10 @@
 #   castapp   (stage 3.7) TWO yeses, about 5 minutes. First a single app (the person picks LinkToMac (Dev) in Android's window): turning it, leaving it and
 #             coming back, the notification shade, closing it. Then the whole screen: a page that hides itself, an encoder that is taken away, the screen going off
 #             (the phone has to be unlocked afterwards). CAST_PART=app or CAST_PART=screen does only one of them, CAST_PART=rest the shade and the encoder within one yes.
+#   castsleep (stage 3.8) no touch, no consent, about 7 minutes: the screen goes off, then Android is told to sleep lightly and deeply (`deviceidle force-idle`,
+#             `battery unplug`), with and without the debug app's battery exemption. How long the Mac's request needs to become a notification. Puts everything back.
+#   castnight (stage 3.8) the same for real: the person unplugs the phone and leaves it alone; the Mac asks after NIGHT_AT minutes (10 20 35), then the cable goes
+#             back in and the phone's own log says when each request arrived.
 #   castold   (stage 3.2) the same request to the RELEASED app on the phone (PKG_OLD, default com.grkndev.linktomac): the Mac says to update it.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
@@ -161,7 +165,17 @@ thaw() {
 SCREEN_TIMEOUT=""
 screen_timeout_back() { [[ -n "$SCREEN_TIMEOUT" ]] && "${ADB[@]}" shell settings put system screen_off_timeout "$SCREEN_TIMEOUT" >/dev/null 2>&1; SCREEN_TIMEOUT=""; }
 restore_wifi() { thaw; [[ -n "$STREAM_PID" ]] && kill "$STREAM_PID" 2>/dev/null; screen_timeout_back; wifi enable; mobile_data enable; }
-trap restore_wifi EXIT
+# What the sleep scenarios (stage 3.8) change on the phone. Only what was changed is put back; PUT_BACK_EXEMPT is how the debug app was before.
+PUT_BACK_SLEEP=""; PUT_BACK_EXEMPT=""; AWAKE_PID=""
+restore_sleep() {
+  [[ -n "$AWAKE_PID" ]] && kill "$AWAKE_PID" 2>/dev/null; AWAKE_PID=""
+  [[ -n "$PUT_BACK_SLEEP" ]] || return 0
+  "${ADB[@]}" shell dumpsys deviceidle unforce >/dev/null 2>&1; "${ADB[@]}" shell dumpsys battery reset >/dev/null 2>&1
+  [[ "$PUT_BACK_EXEMPT" == yes ]] && "${ADB[@]}" shell dumpsys deviceidle whitelist "+$PKG" >/dev/null 2>&1
+  [[ "$PUT_BACK_EXEMPT" == no ]] && "${ADB[@]}" shell dumpsys deviceidle whitelist "-$PKG" >/dev/null 2>&1
+  PUT_BACK_SLEEP=""
+}
+trap 'restore_sleep; restore_wifi' EXIT
 wait_for_lan() { # up to 60 s
   for _ in $(seq 1 120); do phone_log | grep -q 'lan authenticated' && return 0; sleep 0.5; done
   return 1
@@ -1764,6 +1778,107 @@ scenario_castapp() {
   if [[ "${CAST_PART:-}" != app ]]; then tell "4/4: Telefonun kilidini aç, bitti"; for _ in $(seq 1 60); do "${ADB[@]}" shell dumpsys window | grep -q 'mDreamingLockscreen=false' && break; sleep 1; done; fi
 }
 
+exempt() { "${ADB[@]}" shell dumpsys deviceidle whitelist | grep -qE "^user,$PKG,"; }
+set_exempt() { "${ADB[@]}" shell dumpsys deviceidle whitelist "$1$PKG" >/dev/null 2>&1; } # + or -
+remember_exempt() { PUT_BACK_SLEEP=1; if exempt; then PUT_BACK_EXEMPT=yes; else PUT_BACK_EXEMPT=no; fi; echo "   the debug app was exempt from battery optimisation: $PUT_BACK_EXEMPT"; }
+idle_state() { echo "light $("${ADB[@]}" shell dumpsys deviceidle get light | tr -d '\r'), deep $("${ADB[@]}" shell dumpsys deviceidle get deep | tr -d '\r'), screen $("${ADB[@]}" shell dumpsys deviceidle get screen | tr -d '\r'), charging $("${ADB[@]}" shell dumpsys deviceidle get charging | tr -d '\r')"; }
+
+asleep_ask() { # name, limit in seconds or "note": the Mac asks, the phone is not touched, the Mac takes it back
+  local t ms="" up=""; echo "-- $1: $(idle_state)"
+  forget_log; cast_from; t="$(clock)"; mac_url cast
+  for _ in $(seq 1 150); do phone_log | grep -qF 'quic: asking the user' && { ms="$(ms_since "$t")"; break; }; [[ "$(cast_line)" == Needs* ]] && break; sleep 0.1; done
+  [[ -n "$ms" ]] && for _ in 1 2 3 4 5 6 7 8; do notif_up 1007 && { up=yes; break; }; sleep 0.25; done
+  if [[ -n "$ms" && -n "$up" ]]; then
+    if [[ "$2" == note ]]; then echo "   NOTE the notification was there after $ms ms"; else num "$ms <= $2 * 1000" && ok "the notification was there after $ms ms (limit $2 s)" || bad "the notification came after $ms ms (limit $2 s)"; fi
+  elif [[ "$2" == note ]]; then echo "   NOTE no notification within 15 s; the Mac says '$(cast_line)'"
+  else bad "no notification within 15 s; the Mac says '$(cast_line)'"; fi
+  echo "   the phone's screen: $("${ADB[@]}" shell dumpsys power | grep -m1 -oE 'mWakefulness=[A-Za-z]+')"
+  mac_url cast-stop; for _ in $(seq 1 20); do notif_up 1007 || break; sleep 0.5; done; sleep 2
+}
+
+scenario_castsleep() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  stream_log; remember_exempt; set_exempt +
+  "${ADB[@]}" shell input keyevent KEYCODE_SLEEP; sleep 5
+  asleep_ask "the screen is off" 5
+  "${ADB[@]}" shell dumpsys battery unplug >/dev/null
+  "${ADB[@]}" shell dumpsys deviceidle force-idle light >/dev/null; sleep 20; asleep_ask "light sleep" 5
+  # Two minutes: long enough for a link that no longer answers its ping (every 60 s) to be given up.
+  "${ADB[@]}" shell dumpsys deviceidle force-idle deep >/dev/null; sleep 20; asleep_ask "deep sleep" 5
+  "${ADB[@]}" shell dumpsys deviceidle force-idle deep >/dev/null; sleep 130; asleep_ask "deep sleep for two minutes" 5
+  set_exempt -; "${ADB[@]}" shell dumpsys deviceidle force-idle deep >/dev/null; sleep 130; asleep_ask "deep sleep for two minutes, not exempt" note
+  restore_sleep; exempt && echo "   exempt again: yes" || echo "   exempt again: no"; keep_log
+}
+
+# The phone's clock minus the Mac's in ms, from the quickest of ten questions.
+clock_offset() {
+  python3 -I - "${ADB[@]}" <<'P'
+import subprocess, sys, time
+best = None
+for _ in range(10):
+    a = time.time(); phone = float(subprocess.run(sys.argv[1:] + ["shell", "date", "+%s.%N"], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout); b = time.time()
+    if best is None or b - a < best[0]: best = (b - a, phone - (a + b) / 2)
+print(round(best[1] * 1000))
+P
+}
+plugged() { "${ADB[@]}" get-state >/dev/null 2>&1; }
+
+# requests ("minute time …"), dumpsys deviceidle: Android's own list of when it slept, and what the phone was doing at each request. Fails if it was awake.
+slept_at() {
+  python3 -I - "$1" "$2" <<'P'
+import re, sys, time
+now = time.time(); states = []; clock = lambda t: time.strftime("%H:%M:%S", time.localtime(t))
+for line in open(sys.argv[2], encoding="utf-8", errors="replace"):
+    m = re.match(r"\s*([a-z]+(?:-[a-z]+)?):\s*-(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+)s)?(?:(\d+)ms)?(.*)", line)
+    if m:
+        d, h, mi, s, ms = (int(x or 0) for x in m.groups()[1:6])
+        states.append((now - (d * 86400 + h * 3600 + mi * 60 + s + ms / 1000), m[1], m[7].strip()))
+states.sort(); awake = False
+for line in open(sys.argv[1], encoding="utf-8"):
+    minute, asked = line.split(" ")[:2]; before = [x for x in states if x[0] <= float(asked)]
+    state = before[-1] if before else (0, "unknown", ""); asleep = "idle" in state[1]; awake |= not asleep
+    print(("ok   " if asleep else "FAIL ") + f"minute {minute} ({clock(float(asked))}): {state[1]} since {clock(state[0])} {state[2]}")
+sys.exit(awake)
+P
+}
+
+scenario_castnight() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  local offset start at asked said results file=/data/local/tmp/ltm-night.log; results="$(mktemp)"
+  remember_exempt; set_exempt +; offset="$(clock_offset)"; echo "   the phone's clock is $offset ms ahead of the Mac's"
+  "${ADB[@]}" shell "rm -f $file; setsid logcat -s LinkToMac:I -v epoch -f $file >/dev/null 2>&1 </dev/null &"; "${ADB[@]}" shell input keyevent KEYCODE_SLEEP
+  tell "Telefonu sök, aynı ağda bırak ve dokunma. Ekranı kapalı kalsın"
+  for _ in $(seq 1 600); do plugged || break; sleep 1; done; plugged && { bad "the phone was never unplugged"; return; }
+  caffeinate -i & AWAKE_PID=$!; start="$(date +%s)"; echo "   unplugged at $(date +%T)"
+  for at in ${NIGHT_AT:-10 20 35}; do
+    while [[ $(($(date +%s) - start)) -lt $((at * 60)) ]]; do sleep 2; done
+    plugged && echo "   note: the phone was plugged in again before minute $at"
+    cast_from; asked="$(clock)"; mac_url cast; sleep 20; said="$(tail -n +"$CAST_FROM" "$MAC_LOG" | grep -o '\[CastTest\] .*' | head -1 | cut -c12-)"; mac_url cast-stop; sleep 3
+    echo "$at $asked $said" >>"$results"; echo "   minute $at ($(date +%T)): the Mac said '$said'"
+  done
+  tell "Ölçüm bitti. Telefonu yeniden tak"
+  for _ in $(seq 1 3600); do plugged && break; sleep 1; done; plugged || { bad "the phone did not come back"; return; }
+  sleep 3; "${ADB[@]}" shell cat "$file" >"$LOG.night" 2>/dev/null; "${ADB[@]}" logcat -d -s LinkToMac:I -v epoch >>"$LOG.night"; "${ADB[@]}" shell "pkill -f ltm-night.log; rm -f $file"
+  python3 -I - "$results" "$LOG.night" "$offset" <<'P' || fail=1
+import re, sys
+offset = float(sys.argv[3]) / 1000; came = []
+for line in open(sys.argv[2], encoding="utf-8", errors="replace"):
+    m = re.match(r"\s*(\d+\.\d+)\s", line)
+    if m and "quic: asking the user" in line: came.append(float(m[1]) - offset)
+failed = False
+for line in open(sys.argv[1], encoding="utf-8"):
+    minute, asked, said = line.rstrip("\n").split(" ", 2); asked = float(asked)
+    hit = min((c - asked for c in came if -1 < c - asked < 25), default=None)
+    good = hit is not None and hit <= 5; failed |= not good
+    print(("ok   " if good else "FAIL ") + f"minute {minute}: " + (f"the phone asked its user after {max(hit, 0) * 1000:.0f} ms (limit 5 s)" if hit is not None else f"the request never arrived; the Mac said '{said}'"))
+sys.exit(failed)
+P
+  echo "-- how the phone slept (a request that found it awake says nothing about sleep)"; "${ADB[@]}" shell dumpsys deviceidle >"$LOG.idle"; slept_at "$results" "$LOG.idle" || fail=1; rm -f "$LOG.idle"
+  restore_sleep; rm -f "$results"; cat "$LOG.night" >>"$LOG"; rm -f "$LOG.night"
+}
+
 scenario_castold() {
   need_debug_mac
   local old="${PKG_OLD:-com.grkndev.linktomac}"; "${ADB[@]}" shell am force-stop "$PKG"; "${ADB[@]}" shell am start -n "$old/.MainActivity" >/dev/null 2>&1; sleep 12
@@ -1884,6 +1999,8 @@ case "$SCENARIO" in
   castwindow) scenario_castwindow ;;
   castpace) scenario_castpace ;;
   castapp) scenario_castapp ;;
+  castsleep) scenario_castsleep ;;
+  castnight) scenario_castnight ;;
   castold) scenario_castold ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;

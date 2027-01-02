@@ -1279,15 +1279,30 @@ küçük tam kareler çözülür, ekran duruyorsa bir kez tam kare istenir. İlk
 **Telefonda ölçülmeyen, kullanıcı kararıyla 3.10'a taşınan iki madde** (son koşudan sonra iletişimi etkileyen değişiklik yok): düşürülen kodlayıcının ≤ 2 sn'de dönmesi (betiğin ilk komutu onu hatasız susturuyordu, komut düzeltildi; sayım kuralı birim testli) ve tek uygulama paylaşılırken
 bildirim panelinin Mac'te görünmemesi. İkisi de `CAST_PART=rest quic-device-test.sh castapp`, tek onay, ~40 sn.)*
 
-### [ ] 3.8 Doze ve ekran kapalı başlatma
+### [x] 3.8 Doze ve ekran kapalı başlatma
 
-**Amaç.** Başlatma isteğinin telefon uyurken de ulaştığını doğrulamak. İstek, foreground service'in tuttuğu WS bağlantısından gelir ve pil optimizasyonu muafiyetiyle Doze'da da ulaşır (Mac → telefon `mediaCmd` bugün böyle çalışıyor). FCM push-wake ön koşul değil; One UI'ın servisi öldürmesi (#29–#31) ayrı bir güvenilirlik işi.
+**Amaç.** Mac'teki ekran isteğinin, uzun süredir dokunulmamış ve uyuyan telefona ulaştığını ölçmek. Ağırlıklı olarak ölçüm aşaması; kod ancak ölçüm gerektirirse değişir.
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-02.)* FCM push-wake ön koşul değil; One UI'ın servisi öldürmesi (#29–#31) ayrı bir güvenilirlik işi.
 
-**Yapılacaklar.** Telefon ekranı kapalı, 30 dk bekletilir; Mac'ten `q.req cast` gönderilir; bildirim gelmesi doğrulanır. Muafiyet kapalı/açık iki durumda sonuç kaydedilir.
+**Kararlar.**
+1. Önce ölçülür; istek her durumda ≤ 5 sn'de ulaşıyorsa kod değişmez.
+2. LAN kopmuş ama telefon relay'deyse (ölçüm gösterirse) Mac vazgeçmez: `stat.lan` ipucunu relay'den yollar, "Reaching your phone…" yazar, LAN'ı en çok 15 sn bekler; gelirse ister, gelmezse bugünkü cümle. Görüntü yine yalnız LAN'dan.
+3. Pil muafiyeti kapalıyken ulaşmaması hata sayılmaz, belgelenir.
+4. Muafiyet ayarı yalnız deneme uygulamasında kapatılıp açılır, sonda eski hâline döner.
 
-**Testler (beklenen sonuç).** Muafiyet açıkken 30 dk sonra bildirim ≤ 5 sn içinde gelir; muafiyet kapalıyken sonuç kaydedilir (başarısız olması riskler tablosundaki #29–#31 kaydıyla uyumlu).
+**Yapılacaklar.**
+1. `quic-device-test.sh castsleep` (kabloyla, taklit): ekran kapalı, hafif ve derin Doze (`battery unplug`, `deviceidle force-idle`), muafiyet açık ve kapalı; bildirimin çıkma süresi. Betik ayarları her durumda geri alır.
+2. `quic-device-test.sh castnight` (kablosuz, gerçek): 10, 20 ve 35. dakikada birer istek; süreler telefonun log'undan, iki saatin farkı düzeltilerek.
+3. Yalnız 2. karar gerekirse Mac: `QuicService.startCast`, `CastStatus.reaching`, saf bekleme kuralı ve testleri.
+
+**Testler (beklenen sonuç).** Ekran kapalı, taklit hafif ve derin uyku (muafiyet açık): bildirim ≤ 5 sn. Muafiyet kapalı: sonuç kaydedilir. Gerçek 10 / 20 / 35. dakika (muafiyet açık): her biri ≤ 5 sn (2. karar devreye girerse ≤ 20 sn).
 
 **Bitti ölçütü.** Davranış ölçüldü ve belgelendi.
+
+*(Ara sonuç, 2027-01-02, Galaxy S24 Ultra, Android 17, ofis Wi-Fi'ı. **Kabloyla, taklit** (`castsleep`): ekran kapalı 355 ms, hafif uyku 480 ms, derin uyku 226 ms, iki dakikadır derin uyku 340 ms, aynısı pil muafiyeti **kapalıyken** 227 ms. LAN bağlantısı hiç kopmadı, 2. karara gerek kalmadı.
+**Kablosuz, gerçek** (`castnight`): 10. dakikada telefon hafif uykudaydı (17.25'ten beri), bildirim 631 ms'de geldi. 20. ve 35. dakikada 157 ve 146 ms, ama telefonun kilidi 17.32'de açılmıştı ve bir daha uyumadı: bu ikisi **uykuyu ölçmez**. Betik bunu görmüyordu, artık her istekte Android'in uyku kaydını da yazıyor.
+Ölçülmeyen: saatlerce dokunulmamış, kablosuz telefon.)*
+*(Sonuç, 2027-01-02: **3.8 kapandı, kullanıcı kararıyla.** Uygulama kodu değişmedi (1. karar). Uzun gerçek uyku için ayrı test yapılmayacak: en kötü sonuç ilk isteğin ulaşmaması, veri kaybı beklenmez. Özellik günlük uygulamaya gelince bir sabah telefona dokunmadan bir kez denenecek; bildirim gelmezse 2. karar uygulanır.)*
 
 ### [ ] 3.9 Dokümantasyon güncellemesi (Faz 3)
 
@@ -1299,7 +1314,7 @@ bildirim panelinin Mac'te görünmemesi. İkisi de `CAST_PART=rest quic-device-t
 
 ### [ ] 3.10 Faz 3 genel testi
 
-**Beklenen sonuç.** Tüm bileşen testleri geçer; cihazda: (1) 1080p 60 fps yayın, **uçtan uca gecikme ≤ 120 ms** (iki ekran aynı karede kronometreyle çekilerek ölçülür); (2) %2 yapay paket kaybında görüntü 1 sn içinde toparlanır; (3) ekran dönünce yayın kopmaz; (4) telefon 30 dk ekranı kapalı bekledikten sonra Mac'ten başlatma isteği bildirimi gelir; (5) `FLAG_SECURE` siyah, çökme yok; (6) bitrate ağa uyum sağlar; (7) mevcut özellikler regresyonsuz; (8) 3.4'ten taşınan uzun ölçüm (`VIDEO_FULL=1 quic-device-test.sh castvideo`): 3 dk 1080p60 eksik kare ≤ %1, duran ekranda 10 tam kare isteği ≤ 500 ms, 4 döndürme ≤ 1 sn, yayın sırasında telefondan 300 MB dosya sağlam ve görüntü sürüyor; (9) 3.5'ten: `castadapt` gerçek bir 2,4 GHz ağda; (10) 3.7'den: `CAST_PART=rest castapp` (düşürülen kodlayıcı ≤ 2 sn'de döner; tek uygulama paylaşılırken bildirim paneli Mac'te görünmez). Hedefe ulaşılamazsa (0.8 kapısına göre) hedef 1080p 30 fps / 720p'ye iner — bu değişiklik kullanıcı onayıyla plana yazılır.
+**Beklenen sonuç.** Tüm bileşen testleri geçer; cihazda: (1) 1080p 60 fps yayın, **uçtan uca gecikme ≤ 120 ms** (iki ekran aynı karede kronometreyle çekilerek ölçülür); (2) %2 yapay paket kaybında görüntü 1 sn içinde toparlanır; (3) ekran dönünce yayın kopmaz; (4) *(çıkarıldı, kullanıcı kararı 2027-01-02: uyku 3.8'de ölçüldü; uzun gerçek uyku, özellik günlük uygulamaya gelince bir sabah telefona dokunmadan tek "Cast Screen" ile görülecek)*; (5) `FLAG_SECURE` siyah, çökme yok; (6) bitrate ağa uyum sağlar; (7) mevcut özellikler regresyonsuz; (8) 3.4'ten taşınan uzun ölçüm (`VIDEO_FULL=1 quic-device-test.sh castvideo`): 3 dk 1080p60 eksik kare ≤ %1, duran ekranda 10 tam kare isteği ≤ 500 ms, 4 döndürme ≤ 1 sn, yayın sırasında telefondan 300 MB dosya sağlam ve görüntü sürüyor; (9) 3.5'ten: `castadapt` gerçek bir 2,4 GHz ağda; (10) 3.7'den: `CAST_PART=rest castapp` (düşürülen kodlayıcı ≤ 2 sn'de döner; tek uygulama paylaşılırken bildirim paneli Mac'te görünmez). Hedefe ulaşılamazsa (0.8 kapısına göre) hedef 1080p 30 fps / 720p'ye iner — bu değişiklik kullanıcı onayıyla plana yazılır.
 
 ---
 

@@ -1211,6 +1211,11 @@ stop (`STATE {"end":"screen_off"}` or `"failed"`, `cast_state` vectors), 200 ms 
 An encoder that fails is set up anew within the same consent, three times in 30 s at most (`EncoderRetry`). An app that forbids capturing (`FLAG_SECURE`) arrives black:
 that is Android's doing and the phone is not told, so the Mac looks at the picture itself and offers an explanation after two seconds of black (`BlackPicture`).
 
+**Asking a phone that sleeps (stage 3.8).** The request travels over the LAN link that `ClipForegroundService` holds, without any push service. Measured on a Galaxy
+S24 Ultra (Android 17): the notification was there 0.6 s after the Mac asked while the phone slept lightly, unplugged, and after 0.2 to 0.3 s in deep Doze forced over
+USB, with and without the exemption from battery optimisation; the link never broke. Hours of real deep sleep without a cable were not measured. Should the link be
+gone by then, the Mac says "Needs your phone on the same Wi-Fi." although the phone lies next to it.
+
 **Quality that follows the network (stage 3.5).** `RateController` (`rate.rs`) says twice a second how the encoder should work, between what the user allows and the
 least that still makes a picture: 1080 at 60 from 12 to 5 Mbit/s, 1080 at 30 from 5 to 3, 720 at 30 from 3 to 0.6. It tells two kinds of slow apart. A link that is
 too *narrow* delivers less than the encoder makes; one that *pauses* (a busy 2.4 GHz Wi-Fi) delivers everything a little later, and a smaller picture would not help.
