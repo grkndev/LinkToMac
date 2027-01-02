@@ -1,10 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Debug variant only (stage 1.7): this source set is not part of a release build. -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+  xmlns:tools="http://schemas.android.com/tools">
   <application>
     <!-- Exported on purpose, so `adb shell am broadcast` can reach it. It does nothing unless the app is debuggable. -->
     <receiver
       android:name="expo.modules.selfadb.QuicSelfTestReceiver"
       android:exported="true" />
+    <!-- Android's consent screen without the Mac's request (stage 3.1). -->
+    <activity
+      android:name="expo.modules.selfadb.CaptureProbeActivity"
+      android:theme="@style/Theme.LinkToMac.Invisible"
+      android:taskAffinity=""
+      android:excludeFromRecents="true"
+      android:exported="true" />
+    <!-- Something moving for the encoder (stage 3.3). It handles the turn itself, so the pattern goes on. -->
+    <activity
+      android:name="expo.modules.selfadb.MotionActivity"
+      android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode"
+      android:launchMode="singleTop"
+      android:taskAffinity=""
+      android:excludeFromRecents="true"
+      android:exported="true" />
+    <!-- The Mac's request is answered from a notification; the device script opens the same screen with `am start` (stage 3.2). -->
+    <activity
+      android:name="expo.modules.selfadb.quic.CastConsentActivity"
+      android:exported="true"
+      tools:replace="android:exported" />
   </application>
 </manifest>

@@ -245,3 +245,46 @@ mod file_stream {
         assert_eq!(message_length(&[0x10, 0x00, 1, 2, 3]), Some(4098));
     }
 }
+
+// ---- encoded frames (plan stage 3.4): the `video` section. This side writes them, the Mac (`VideoStreamTests`) reads the same bytes. ----------
+
+mod video {
+    use super::*;
+    use quic_core::video::{encode_header, FrameHeader, Picture, VideoCodec, KEY_REQUEST, MAX_FRAME_BYTES};
+
+    fn section() -> serde_json::Value {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../protocol-vectors/quic-control.json");
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        doc["video"].clone()
+    }
+
+    #[test]
+    fn frame_header_vectors() {
+        let section = section();
+        let cases: Vec<_> = section["cases"].as_array().unwrap().iter().filter(|c| c["kind"] == "encode").collect();
+        assert_eq!(cases.len(), 6);
+        for c in cases {
+            let h = &c["header"];
+            let picture = h.get("picture").map(|p| Picture {
+                codec: if p["codec"] == "h264" { VideoCodec::H264 } else { VideoCodec::Hevc },
+                width: p["width"].as_u64().unwrap() as u16,
+                height: p["height"].as_u64().unwrap() as u16,
+            });
+            let header = FrameHeader {
+                channel: channel(h["channel"].as_str().unwrap()),
+                frame_no: h["frame_no"].as_u64().unwrap() as u32,
+                pts_us: h["pts_us"].as_u64().unwrap(),
+                length: h["length"].as_u64().unwrap() as u32,
+                picture,
+            };
+            assert_eq!(encode_header(&header), hex(c["hex"].as_str().unwrap()), "{}", c["name"]);
+        }
+    }
+
+    #[test]
+    fn the_shared_constants_match() {
+        let constants = section()["constants"].clone();
+        assert_eq!(constants["max_frame_bytes"].as_u64(), Some(MAX_FRAME_BYTES as u64));
+        assert_eq!(constants["key_request"].as_str(), Some(KEY_REQUEST));
+    }
+}

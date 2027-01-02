@@ -134,6 +134,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Debug builds only (stage 2.9): what the Cancel buttons and an incomplete file's Clear do, for the same script.
         for url in urls where url.scheme == "linktomac" {
             switch url.host {
+            case "cast", "cast-stop", "cast-wish":   // stage 3.2: the Cast button, and the same button while it runs
+                // `linktomac://cast?codecs=hevc,h264&max_res=720&fps=30`: another wish for this one request (stage 3.3).
+                let asked = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                func value(_ key: String) -> String? { asked.first { $0.name == key }?.value }
+                var wish = VideoWish()
+                if let codecs = value("codecs")?.split(separator: ",").compactMap({ VideoCodec(rawValue: String($0)) }), !codecs.isEmpty { wish.codecs = codecs }
+                if let fps = value("fps").flatMap(Int.init) { wish.fps = fps }
+                if let maxRes = value("max_res").flatMap(Int.init) { wish.maxRes = maxRes }
+                if let kbps = value("max_kbps").flatMap(Int.init) { wish.maxKbps = kbps }
+                if let adapt = value("adapt").flatMap(Bool.init) { wish.adapt = adapt }
+                client.cast?.testWish = asked.isEmpty ? nil : wish
+                if url.host == "cast-wish" { quic.castTest("cast-wish", seconds: 0) } else if let cast = client.cast, cast.status.isRunning == (url.host == "cast-stop") { cast.toggle() }
+            case "cast-key", "cast-mark", "cast-stats", "cast-record", "cast-decode", "cast-decode-stats", "cast-break", "cast-pace", "cast-pace-stats", "cast-latency":   // stage 3.4: what arrives of the picture, in numbers
+                let seconds = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "seconds" }?.value.flatMap(Double.init)
+                quic.castTest(url.host ?? "", seconds: seconds ?? 10)
             case "cancel-send": client.cancelOutgoing()
             case "cancel-receive": client.cancelIncoming()
             case "clear-partials": client.partialFiles.forEach(client.clearPartial)

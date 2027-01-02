@@ -79,6 +79,28 @@ import Testing
         return action
     }
 
+    @Test func castStateVectors() {
+        #expect(cases("cast_state").count == 16)
+        for c in cases("cast_state") {
+            let state = CastState(line: c["line"] as? String ?? "")
+            #expect(state?.line == c["expect"] as? String, "\(name(c))")
+            if let state { #expect(CastState(line: state.line) == state, "\(name(c)): round trip") }
+        }
+    }
+
+    @Test func wishVectors() {
+        #expect(cases("wish").count == 17)
+        for c in cases("wish") {
+            if c["kind"] as? String == "typical" {
+                #expect(VideoWish.typicalKbps(maxRes: c["max_res"] as? Int ?? 0, fps: c["fps"] as? Int ?? 0) == c["kbps"] as? Int, "\(name(c))")
+            } else {
+                let wish = VideoWish(line: c["line"] as? String ?? "")
+                #expect(wish?.line == c["expect"] as? String, "\(name(c))")
+                if let wish { #expect(VideoWish(line: wish.line) == wish, "\(name(c)): round trip") }
+            }
+        }
+    }
+
     @Test func encodeVectors() {
         for c in cases("actions") where c["kind"] as? String == "encode" {
             guard let action = action(from: c["action"] as? [String: Any] ?? [:]) else {

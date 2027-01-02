@@ -1,9 +1,8 @@
 import SwiftUI
 import AppKit
 
-/// The menu-bar panel, drawn to the macOS design: the phone's status first, then what is in
-/// flight and the last copy, a primary "Open Link to Mac" button, and — last, as in every Mac
-/// menu — Settings… and Quit. It is read-only status plus those actions; every setting lives in the
+/// The menu-bar panel: the phone's status first, then what is in flight, what plays and the last copy, a primary
+/// "Open Link to Mac" button, and — last, as in every Mac menu — Settings… and Quit. It is read-only status plus those actions; every setting lives in the
 /// Settings window. Width is fixed at 340; the height follows the content.
 struct MenuPanel: View {
     let client: RelayClient
@@ -17,10 +16,9 @@ struct MenuPanel: View {
 
     var body: some View {
         Group {
-            if targeted || client.outgoingBatch != nil {
-                // Dragging files over the panel (or sending): the panel becomes the drop target.
-                PanelDropContent(phoneName: client.phoneName ?? "your phone", targeted: targeted,
-                                 outgoing: client.outgoingBatch)
+            if targeted {
+                // Dragging files over the panel: the panel becomes the drop target, until the drag leaves or drops.
+                PanelDropContent(phoneName: client.phoneName ?? "your phone", outgoing: client.outgoingBatch)
                     .padding(14)
                     .frame(width: 340)
             } else {
@@ -31,117 +29,59 @@ struct MenuPanel: View {
     }
 
     private var content: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            identity
-            if client.isLinked {
-                chips
-                if appearance.showMedia { MediaPanelRow(client: client) }
-                if let clip = client.lastClip, !clip.isEmpty { lastCopy(clip) }
-                if let incoming = client.incomingFile { incomingCard(incoming) }
-                dropHint
-            } else {
-                waitingCard
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            VStack(spacing: 8) {
+                // A transfer is an extra section, never a replacement: it also shows while the link is away for a moment.
+                transfers
+                if client.isLinked {
+                    if appearance.showMedia { MediaPanelRow(client: client) }
+                    if let clip = client.lastClip, !clip.isEmpty { PanelCopyRow(text: Self.display(clip)) }
+                } else {
+                    waitingCard
+                }
             }
-            openButton
+            .padding(.top, hasCards ? 18 : 0)
+            openButton.padding(.top, hasCards ? 16 : 18)
+            if client.isLinked, !isTransferring { dropHint.padding(.top, 10) }
         }
-        .padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 12)
+        .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 14)
         .frame(width: 340, alignment: .leading)
         .safeAreaInset(edge: .bottom, spacing: 0) { menuItems }
     }
 
-    // MARK: - Identity
+    private var isTransferring: Bool { client.outgoingBatch != nil || client.incomingFile != nil }
 
-    private var identity: some View {
-        HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .fill(client.isLinked ? M3.primary : M3.surfaceContainerHigh)
-                .frame(width: 46, height: 46)
-                .overlay(Image(systemName: "iphone").font(.system(size: 21))
-                    .foregroundStyle(client.isLinked ? M3.onPrimary : M3.onSurfaceVariant))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(client.phoneName ?? "Android")
-                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(M3.onSurface).lineLimit(1)
-                HStack(spacing: 6) {
-                    Circle().fill(status.color).frame(width: 8, height: 8)
-                    Text(status.text).font(.system(size: 12)).foregroundStyle(M3.onSurfaceVariant)
-                }
-            }
-            Spacer(minLength: 0)
-        }
+    /// Whether anything stands between the header and the button, which decides the spacing around it.
+    private var hasCards: Bool {
+        !client.isLinked || isTransferring || client.lastClip?.isEmpty == false || (appearance.showMedia && client.nowPlaying != nil)
     }
 
-    /// Transport, phone battery and distance — each hidden until it has a real value.
-    private var chips: some View {
-        HStack(spacing: 6) {
-            chip(icon: client.lanPeerConnected ? "wifi" : "cloud.fill", text: client.lanPeerConnected ? "LAN" : "Relay")
-            if let level = client.phoneBatteryLevel {
-                chip(icon: client.phoneCharging == true ? "battery.100.bolt" : "battery.75", text: "\(level)%")
-            }
-            if let distance = proximity.distanceText {
-                chip(icon: "dot.radiowaves.left.and.right", text: distance.hasPrefix("Nearby") ? "Nearby" : distance)
-            }
-            Spacer(minLength: 0)
-        }
+    // MARK: - Sections
+
+    private var header: some View {
+        PanelHeader(name: client.phoneName ?? "Android", connected: client.isLinked, status: statusLine, statusColor: status.color,
+                    batteryLevel: client.isLinked ? client.phoneBatteryLevel : nil, charging: client.phoneCharging == true,
+                    link: client.isLinked ? (client.lanPeerConnected ? "LAN" : "Relay") : nil)
     }
 
-    private func chip(icon: String, text: String) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon).font(.system(size: 11))
-            Text(text).font(.system(size: 12, weight: .medium))
-        }
-        .foregroundStyle(M3.onSurface)
-        .padding(.horizontal, 8).frame(height: 24)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(M3.surfaceContainer))
+    /// "Connected · Nearby": the distance without its signal strength, which is for the Overview page.
+    private var statusLine: String {
+        guard client.isLinked, let distance = proximity.distanceText else { return status.text }
+        return "\(status.text) · \(distance.prefix { $0 != " " })"
     }
 
-    // MARK: - Cards
-
-    /// "Last copy" and the transfer card form one connected pair when both show.
-    private func lastCopy(_ clip: String) -> some View {
-        let shown = Self.display(clip)
-        return HStack(spacing: 10) {
-            DSCircleIcon(icon: "doc.on.clipboard", size: 30, fill: M3.surface, ink: M3.primary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Last copy").font(.system(size: 11.5)).foregroundStyle(M3.onSurfaceVariant)
-                Text(shown).font(.system(size: 12.5)).foregroundStyle(M3.onSurface).lineLimit(1).truncationMode(.middle)
-            }
-            Spacer(minLength: 0)
-            Image(systemName: "doc.on.doc").font(.system(size: 13)).foregroundStyle(M3.outline)
+    @ViewBuilder private var transfers: some View {
+        if let batch = client.outgoingBatch { PanelTransferCard(batch: batch) { client.cancelOutgoing() } }
+        if let file = client.incomingFile {
+            PanelTransferCard(sending: false, name: file.name, detail: "\(file.percent)%", fraction: file.fraction,
+                              onCancel: file.cancellable ? { client.cancelIncoming() } : nil)
         }
-        .padding(.horizontal, 12).frame(height: 52)
-        .background(UnevenRoundedRectangle(topLeadingRadius: 12, bottomLeadingRadius: client.incomingFile == nil ? 12 : 5,
-                                           bottomTrailingRadius: client.incomingFile == nil ? 12 : 5, topTrailingRadius: 12,
-                                           style: .continuous).fill(M3.surfaceContainer))
-        .padding(.bottom, client.incomingFile == nil ? 0 : -9) // sit 3 pt above the transfer card
-    }
-
-    private func incomingCard(_ file: TransferProgress) -> some View {
-        HStack(spacing: 10) {
-            DSCircleIcon(icon: "arrow.down", size: 30, fill: M3.surface, ink: M3.primary)
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text(file.name).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(M3.onSurface)
-                        .lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 6)
-                    Text("\(file.percent)%").font(.system(size: 12.5)).foregroundStyle(M3.onSurfaceVariant).monospacedDigit()
-                }
-                DSProgressBar(fraction: file.fraction, height: 3)
-            }
-        }
-        .padding(.horizontal, 12).frame(height: 50)
-        .background(UnevenRoundedRectangle(topLeadingRadius: client.lastClip?.isEmpty == false ? 5 : 12,
-                                           bottomLeadingRadius: 12, bottomTrailingRadius: 12,
-                                           topTrailingRadius: client.lastClip?.isEmpty == false ? 5 : 12,
-                                           style: .continuous).fill(M3.surfaceContainer))
     }
 
     private var dropHint: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "tray.and.arrow.down").font(.system(size: 15)).foregroundStyle(M3.primary)
-            Text("Drop files on the menu icon to send").font(.system(size: 12.5)).foregroundStyle(M3.onSurfaceVariant)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14).frame(height: 41)
+        Text("Drop files on the menu icon to send").font(.system(size: 12)).foregroundStyle(M3.onSurfaceVariant)
+            .frame(maxWidth: .infinity)
     }
 
     private var waitingCard: some View {

@@ -415,7 +415,7 @@ struct QuicProductionClientIntegrationTests {
         h.server.request(.echo, onLan: true)
         var asked: String?
         #expect(waitFor(5) {
-            for case let .request(sid, kind) in h.actions.all where kind == .echo { asked = sid }
+            for case let .request(sid, kind, _) in h.actions.all where kind == .echo { asked = sid }
             return asked != nil
         })
         let sid = try #require(asked)
@@ -429,6 +429,112 @@ struct QuicProductionClientIntegrationTests {
         })
         let result = h.run("happy", try #require(offer), production: true)
         #expect(result.passed, "\(result.line)")
+    }
+
+    /// The Mac asks for the phone's screen and the phone says yes: the offer a client connects with.
+    private func castOffer(_ h: Harness) throws -> QuicOffer {
+        h.server.requestCast(VideoWish(), onLan: true) { _ in }
+        var asked: String?
+        #expect(waitFor(5) {
+            for case let .request(sid, kind, _) in h.actions.all where kind == .cast { asked = sid }
+            return asked != nil
+        })
+        h.server.receive(.accept(sid: try #require(asked)), onLan: true)
+        var offer: QuicOffer?
+        #expect(waitFor(5) {
+            for case let .offer(o) in h.actions.all { offer = o }
+            return offer != nil
+        })
+        return try #require(offer)
+    }
+
+    private final class Frames: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [VideoFrame] = []
+        func add(_ frame: VideoFrame) { lock.withLock { items.append(frame) } }
+        var all: [VideoFrame] { lock.withLock { items } }
+    }
+
+    private func castHarness() throws -> (Harness, Frames) {
+        var config = QuicSession.Config()
+        config.askedKinds = [.cast]
+        let h = try Harness(config: config), frames = Frames()
+        h.server.onVideoFrame = { frames.add($0) }
+        return (h, frames)
+    }
+
+    /// Stage 3.4: three times what Network.framework allows by itself (4096 streams), every frame whole and in order.
+    @Test func twelveThousandFramesArriveInOrderWithoutRunningOutOfStreams() throws {
+        let (h, frames) = try castHarness()
+        defer { h.close() }
+        let process = h.client("frames", try castOffer(h), extra: ["--count", "12000", "--wait", "20"], production: true)
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        #expect(waitFor(60) { frames.all.count == 12000 }, "\(frames.all.count) of 12000 frames, state \(h.state())")
+        h.server.endCast()
+        #expect(waitFor(10) { !process.isRunning })
+        let line = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(line.contains(" PASS "), "\(line)")
+        let all = frames.all
+        #expect(all.map(\.number) == Array(0 ..< 12000))
+        #expect(all.allSatisfy { $0.isKey == ($0.number % 600 == 0) && $0.data.count == ($0.isKey ? 20_000 : 2_000) })
+        #expect(all.allSatisfy { frame in frame.data.prefix(50).enumerated().allSatisfy { $1 == UInt8(truncatingIfNeeded: $0 * 31 + Int(frame.number)) } })
+    }
+
+    @Test func aFrameTakenBackHalfWayIsNotShownAndAKeyFrameIsAskedFor() throws {
+        let (h, frames) = try castHarness()
+        defer { h.close() }
+        let offer = try castOffer(h)
+        let process = h.client("frame-cut", offer)
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        #expect(waitFor(10) { frames.all.count == 2 }, "\(frames.all.map(\.number))")
+        h.server.endCast()
+        #expect(waitFor(15) { !process.isRunning })
+        let line = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(line.contains(" PASS "), "\(line)")
+        #expect(frames.all.map(\.number) == [0, 3])
+    }
+
+    @Test func whatThePhoneSaysAboutItsPictureArrivesBeforeTheEndItExplains() throws {
+        let (h, _) = try castHarness()
+        let said = Locked<[String]>([])
+        h.server.onCastSaid = { state in said.mutate { $0.append(state.line) } }
+        h.server.onCastState = { state in if case .ended = state { said.mutate { $0.append("ended") } } }
+        let process = h.client("say", try castOffer(h), extra: ["--wait", "10"], production: true)
+        try process.run()
+        #expect(waitFor(15) { said.value.last == "ended" }, "\(said.value)")
+        #expect(said.value == [#"STATE {"visible":false}"#, #"STATE {"end":"screen_off"}"#, "ended"], "a line nobody knows is left out")
+        #expect(waitFor(10) { !process.isRunning })
+    }
+
+    @Test func anotherWishReachesThePhoneWhileItShowsItsScreen() throws {
+        let (h, _) = try castHarness()
+        defer { h.close() }
+        let process = h.client("wish", try castOffer(h), extra: ["--wait", "10"], production: true)
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        h.server.changeCast(VideoWish())   // not shown yet: goes nowhere
+        try process.run()
+        #expect(h.waitForState(10, .connected))
+        var wish = VideoWish()
+        (wish.maxRes, wish.adapt) = (720, false)
+        h.server.changeCast(wish)
+        #expect(waitFor(10) { !process.isRunning })
+        let line = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(line.contains(" PASS ") && line.contains(#"WISH {"adapt":false,"codecs":["h264"],"fps":60,"max_res":720}"#), "\(line)")
+    }
+
+    /// Only a session that shows the screen takes frames; elsewhere their streams are read to the end, counted and dropped.
+    @Test func framesInAnotherKindOfSessionGoNowhere() throws {
+        let h = try Harness(), frames = Frames()
+        defer { h.close() }
+        h.server.onVideoFrame = { frames.add($0) }
+        let result = h.run("streams", try #require(h.request()), extra: ["--count", "50"], production: true)
+        #expect(result.passed, "\(result.line)")
+        #expect(frames.all.isEmpty)
     }
 
     @Test func everyStateChangeIsReportedOnceAndInOrder() throws {
@@ -771,7 +877,7 @@ private final class PhoneSim: @unchecked Sendable {
     private func play() {
         var sid: String?
         _ = waitFor(10) {
-            for case let .request(requested, kind) in harness.actions.all where kind == .file { sid = requested }
+            for case let .request(requested, kind, _) in harness.actions.all where kind == .file { sid = requested }
             return sid != nil
         }
         guard let sid else { return end((false, "the Mac never asked for a file session")) }

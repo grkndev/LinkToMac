@@ -413,6 +413,89 @@ import Testing
         #expect(idle.localRequestRefusal(.cast, onLan: true) == .unsupported)
     }
 
+    // MARK: the phone's screen (stage 3.2)
+
+    private var castConfig: QuicSession.Config {
+        var config = QuicSession.Config()
+        config.askedKinds = [.cast]
+        return config
+    }
+
+    private func castReady() -> QuicSession { make(kinds: [.file], config: castConfig) }
+
+    /// An open `file` session the phone asked for, as it is left after a transfer.
+    private func openFile() -> QuicSession {
+        let s = castReady()
+        _ = s.receive(request(.file), onLan: true, nowMs: 0)
+        _ = s.listenerReady(port: 53125, nowMs: 0)
+        _ = s.connectionArrived(1, nowMs: 0)
+        _ = s.sessionStreamOpened(1, token: Array(0 ..< 32), isBidirectional: true, nowMs: 0)
+        #expect(s.state == .connected)
+        return s
+    }
+
+    @Test func theMacAsksForTheScreenButNeverServesOne() {
+        let s = castReady()
+        #expect(s.receive(request(.cast), onLan: true, nowMs: 0) == [.sendAction(.reject(sid: sid, reason: .unsupported))])
+        let wish = VideoWish(codecs: [.hevc], fps: 30, maxRes: 720)
+        #expect(s.ask(.cast, sid: sid, video: wish, transferring: false, onLan: true, nowMs: 0) == .asked([.sendAction(.request(sid: sid, kind: .cast, video: wish))]))
+        #expect(s.kind == .cast)
+    }
+
+    @Test func aScreenThatDoesNotChangeStaysOpenWhileAnIdleFileSessionEnds() {
+        let cast = castReady()
+        _ = cast.ask(.cast, sid: sid, transferring: false, onLan: true, nowMs: 0)
+        _ = cast.receive(.accept(sid: sid), onLan: true, nowMs: 0)
+        _ = cast.listenerReady(port: 53125, nowMs: 0)
+        _ = cast.connectionArrived(1, nowMs: 0)
+        _ = cast.sessionStreamOpened(1, token: Array(0 ..< 32), isBidirectional: true, nowMs: 0)
+        #expect(cast.state == .connected)
+        #expect(cast.nextDeadlineMs == nil)
+        #expect(cast.tick(nowMs: 3_600_000) == [])
+        #expect(cast.state == .connected)
+
+        let file = openFile()
+        #expect(file.nextDeadlineMs == 30_000)
+        #expect(file.tick(nowMs: 30_000) != [])
+    }
+
+    @Test func anIdleFileSessionMakesRoomAndThePhoneHearsThatFirst() {
+        let s = openFile()
+        guard case let .asked(effects) = s.ask(.cast, sid: otherSid, transferring: false, onLan: true, nowMs: 5) else { Issue.record("not asked"); return }
+        #expect(effects.first == .sendAction(.end(sid: sid)))
+        #expect(effects.last == .sendAction(.request(sid: otherSid, kind: .cast)))
+        #expect(s.state == .requested)
+    }
+
+    @Test func aTransferIsNeverInterruptedForTheScreen() {
+        let moving = openFile()
+        #expect(moving.ask(.cast, sid: otherSid, transferring: true, onLan: true, nowMs: 5) == .occupied)
+        #expect(moving.state == .connected)
+        // A file session that is still opening: the file is about to go.
+        let opening = castReady()
+        _ = opening.receive(request(.file), onLan: true, nowMs: 0)
+        #expect(opening.ask(.cast, sid: otherSid, transferring: false, onLan: true, nowMs: 5) == .occupied)
+        #expect(opening.state == .accepted)
+    }
+
+    @Test func anEndThatComesOverTheRelayIsALostLinkNotAStop() {
+        for onLan in [true, false] {
+            let s = openFile()
+            _ = s.receive(.end(sid: sid), onLan: onLan, nowMs: 5)
+            #expect(s.state == .ended(onLan ? .peerEnded : .connectionLost))
+        }
+    }
+
+    @Test func offTheLanOrAskedTwiceNothingIsTouched() {
+        let far = openFile()
+        #expect(far.ask(.cast, sid: otherSid, transferring: false, onLan: false, nowMs: 5) == .refused(.relay))
+        #expect(far.state == .connected)
+        let twice = castReady()
+        _ = twice.ask(.cast, sid: sid, transferring: false, onLan: true, nowMs: 0)
+        #expect(twice.ask(.cast, sid: otherSid, transferring: false, onLan: true, nowMs: 5) == .refused(.busy))
+        #expect(twice.state == .requested)
+    }
+
     @Test func thePhoneRefusingEndsTheSessionWithItsReason() {
         let s = make()
         _ = s.request(.echo, sid: sid, onLan: true, nowMs: 0)

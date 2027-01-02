@@ -1025,145 +1025,326 @@ yavaşlık banttan. **Açık not:** geçiş anında aktarım bir kez 6–8 dk ne
 
 ---
 
-## [ ] Faz 3 — Ekran yansıtma (video pipeline)
+## [x] Faz 3 — Ekran yansıtma (video pipeline)
 
 Bu fazda kurulan video pipeline'ı (encoder → framing → stream → decoder) Faz 5'teki kamera da aynen kullanır. Büyüklük: **L**.
 Bağımlılık: Faz 1; Faz 0 kapıları ("60 stream/sn", "encode ≤ 30 ms"), ikisi de **geçti** (0.12). Yalnız LAN-direct.
 
-### [ ] 3.1 Servis kararı ve manifest
+### [x] 3.1 Servis kararı ve manifest
 
 **Amaç.** Ekran yakalama için gereken foreground service tipini ve izinleri eklemek (mevcut servis `specialUse|connectedDevice`).
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-01.)*
+
+**Kararlar.**
+1. Medya oturumları için **ayrı bir servis**. Mevcut servis `START_STICKY` ile kendiliğinden yeniden başlar, yakalama ise onaysız başlayamaz; ayrı olunca yakalamadaki bir hata pano ve dosya
+   aktarımına dokunamaz, tip de iş bitince bırakılır.
+2. Adı **`CaptureService`** (`MediaSessionService` değil): projede `MediaSessionTracker` / `MediaMirror` "telefonda çalan müzik" demek, Android'in de o adda başka bir sınıfı var.
+3. **`startForegroundService` ile değil `startService` ile başlatılır**, servis ön plana kendisi geçer. Tip reddedilirse `startForegroundService` sözü tutulamaz ve sistem bütün süreci kapatır (pano ve dosya dahil).
+4. `MediaProjection` bu aşamada alınır ve bırakılır (sıranın kanıtı); görüntü alınmaz.
 
 **Yapılacaklar.**
-1. Karar (bu aşamada verilir, plana yazılır): medya oturumları için **ayrı bir servis** (`MediaSessionService`) — onay olmadan medya tipinin başlatılamaması kuralını ve oturum bitince tipin bırakılmasını sadeleştirir (ilk tercih). Alternatif: mevcut servise `startForeground(..., type)` ile tip eklemek.
-2. Manifest: `foregroundServiceType="mediaProjection"` servisi; izinler `FOREGROUND_SERVICE_MEDIA_PROJECTION` (kamera/mikrofon tipleri ve izinleri Faz 5'te eklenir).
-3. Android 14+: önce onay (`createScreenCaptureIntent` sonucu), sonra servisin `startForeground(MEDIA_PROJECTION)` çağrısı; sırayı bozan çağrı reddedilir.
-4. `ClipForegroundService`'in mevcut tipi ve ömrü değişmez.
+1. Manifest: `FOREGROUND_SERVICE_MEDIA_PROJECTION` ve `foregroundServiceType="mediaProjection"` servisi (kamera/mikrofon tipleri ve izinleri Faz 5'te eklenir).
+2. `CaptureStart` (saf): onay sonucu, onay verisi, zaten çalışıyor mu → `Start` / `NoConsent` / `Busy`. Onaysız istek servise ulaşmaz.
+3. `CaptureService`: bildirim → `startForeground(MEDIA_PROJECTION)` → `getMediaProjection` → `registerCallback`; her hata yakalanır. `START_NOT_STICKY`. Durma tek yerden: bildirimdeki Stop, `stop()`, `onStop`, servisin kapanması.
+4. Yalnız debug: onay penceresini açan `CaptureProbeActivity`, alıcıda `CAPTURE_BARE` (onaysız deneme) ve `CAPTURE_STATUS`.
+5. `ClipForegroundService`'in mevcut tipi, ömrü ve kodu değişmez.
 
-**Dosyalar.** `modules/selfadb/android/src/main/AndroidManifest.xml`, `quic/MediaSessionService.kt`.
+**Dosyalar.** `modules/selfadb/android/src/main/AndroidManifest.xml`, `quic/CaptureStart.kt`, `quic/CaptureService.kt`, `src/debug/`.
 
-**Testler (beklenen sonuç).** `./gradlew :selfadb:assembleDebug` ve uygulama manifest birleştirmesi hatasız; cihazda onay vermeden servis başlatma denemesi uygulamayı çökertmez (kontrollü hata); mevcut FGS davranışı (yeniden başlama, bildirim) regresyonsuz.
+**Testler (beklenen sonuç).** Birim: `CaptureStart`'ın bütün dalları; release manifest'te yalnız 1 yeni izin, debug parçaları yok. Cihaz: onaysız başlatma servise ulaşmaz; denetim atlanınca sistem reddeder ve 20 sn sonra süreç
+aynıdır; vazgeçince hiçbir şey başlamaz; onayla servis `mediaProjection` tipiyle ön planda, pano servisinin tipi aynı; bildirimden Stop ve ekran kilidi yakalamayı bitirir, pano servisi sürer; süreç ölürse yakalama geri
+gelmez, pano servisi gelir; sonunda doğrudan bağlantı ve iki yönde metin çalışır.
 
 **Bitti ölçütü.** Medya servisi manifestte ve doğru sırayla başlatılabilir; karar yazılı.
 
-### [ ] 3.2 Oturum ve izin akışı
+*(Sonuç, 2027-01-01, Galaxy S24 Ultra, Android 17: **geçti.** JVM 431 (2 atlanan = elle kanıt), `lint`, `tsc`, log gizliliği 137 dosya; release manifest'te yalnız `FOREGROUND_SERVICE_MEDIA_PROJECTION` yeni, debug parçası yok. Cihazda:
+onaysız istek servise ulaşmadı; denetim atlanınca Android `SecurityException` ile reddetti ve 20 sn sonra süreç aynıydı; vazgeçince hiçbir şey başlamadı; onayla servis tip `0x20` ile ön planda, pano servisi `0x40000000`'da kaldı;
+bizim Stop'umuz, Android'in kendi durdurma düğmesi ve ekran kilidi (1 sn) yakalamayı bitirdi; süreç ölünce pano servisi geri geldi, yakalama gelmedi. Çökme yok.
+**3.2'ye kalan bulgular:** (1) ekran kilidi yalnız **sanal ekranı olan** bir yakalamayı bitirir: onay ile ilk `createVirtualDisplay` arasında kilitlenen telefonda yakalama açık kalır, 3.2 bu aralığı kendisi kapatmalı;
+(2) Android bildirim panelinde kendi durdurma düğmesini de gösteriyor, bizim Stop'umuz onun yanında ikinci düğme oluyor: gerekli mi, 3.2'de karar verilir. Bizim Stop'umuz debug komutuyla, bildirimin kendi eylemi
+tetiklenerek denendi.)*
 
-**Amaç.** Mac'in ekran yansıtma isteği → telefonda bildirim → kullanıcı onayı → oturum.
+### [x] 3.2 Oturum ve izin akışı
+
+**Amaç.** Mac'in ekran yansıtma isteği → telefonda bildirim → kullanıcı onayı → oturum. Görüntü yok (3.3–3.6).
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-01.)*
+
+**Kararlar.**
+1. Cast, faz bitene kadar **yalnız debug derlemelerde**: release'de Mac düğmesi "Soon" kalır, telefon isteği `unsupported` ile reddeder.
+2. Boşta duran `file` oturumunu Mac kapatıp `cast` ister; gerçekten bir dosya gidiyorsa aktarım bozulmaz, istek açık mesajla yapılmaz. Yayın açıkken dosyalar aynı oturumdan gider.
+3. Onay penceresi yalnız tüm ekranı sunar; "tek uygulama" 3.7'de.
+4. `max_res`, `fps`, `codecs` bu aşamada `q.req`'e **girmez**, onları kullanan kodla birlikte 3.3'te tasarlanır. Tel biçimi değişmez.
+5. Bizim bildirimimizdeki Stop yalnız API 36 altında: üstünde Android kendi düğmesini gösterir.
+6. Görüntü başlamadan ekran kapanırsa yakalama biter (3.1 bulgusu: kilit, sanal ekranı olmayan yakalamayı durdurmuyor).
 
 **Yapılacaklar.**
-1. Mac `cmd` ile `q.req {kind:"cast", max_res, fps, codecs[]}` gönderir. Aktif link LAN-direct değilse telefon `q.reject {reason:"relay"}` döner; Mac "aynı Wi-Fi gerekli" der.
-2. Telefon bir bildirim gösterir; dokununca `createScreenCaptureIntent()` onay penceresi (şeffaf activity) açılır. Onaydan sonra telefon isteği kabul eder (`q.accept`), Mac `q.offer` gönderir, QUIC oturumu açılır. Arka plandan activity açma kısıtı nedeniyle bildirim dokunuşu zorunlu.
-3. Onaydan sonra `mediaProjection` tipli servis başlatılır; `createVirtualDisplay`'den **önce** `MediaProjection.Callback` kaydedilir; kullanıcı durum çubuğundan durdurursa `onStop` → `q.end`.
-4. Onay penceresinde "tek uygulama" seçilirse çözünürlük/oran değişir; pipeline buna dayanıklı olmalı (3.7).
-5. Mac, telefon 5 sn içinde cevap vermezse "Telefonda Link To Mac'i aç" ipucunu gösterir; toplam bekleme 60 sn sonra `timeout` ile bırakılır.
-6. **Sonlandırma yönü (0.3 bulgu 5):** Mac yayını kapattığında (pencere, düğme, Unpair) bağlantıyı kendisi kapatmaya güvenmez; `q.end` `cmd` + oturum stream'inde `END\n` ile telefona söyler ve **telefon** bağlantıyı kapatıp yakalamayı durdurur. Telefon yönündeki sonlandırma (durum çubuğu, `onStop`) zaten telefonun kendi kapatmasıdır. Yayın stream'leri hep telefon tarafından başlatıldığı için 0.3'teki fazladan sunucu stream'inden etkilenmez.
+1. Telefon: `QuicSession`'a `AwaitingUser`, `consentKinds`, `AskUser` / `StopAsking`, `userAnswered`. Ret `denied`, cevapsızlık 60 sn'de `timeout`; `q.end` soruyu kapatır. `CastPrompt`: yüksek önemli bildirim (1007, **Decline**),
+   yakalama ile oturumu birbirine bağlar. `CastConsentActivity`: bildirim dokunuşuyla açılır (arka plandan activity açma kısıtı), istek düşerse kapanır.
+2. Sıra: onay → `CaptureService.start` → yakalama başladı → `q.accept`. Başlamazsa `denied`; onay geç kalırsa yakalama hemen bırakılır.
+3. Mac: oturum türünü bilir, `cast` için 30 sn boşta kuralı yok (duran ekran veri üretmez; kopmayı QUIC keep-alive yakalar). `QuicServer.requestCast`, `CastStatus` (saf cümleler), `CastController` (istek, durdurma, 5 sn sonra
+   ipucu), Overview'daki "Cast Screen" kutusu.
+4. **Sonlandırma yönü (0.3 bulgu 5):** Mac kapattığında `q.end` `cmd` + oturum stream'inde `END\n`; bağlantıyı **telefon** kapatır ve yakalamayı durdurur. Telefon yönündeki sonlandırma telefonun kendi kapatmasıdır.
 
-**Dosyalar.** `quic/CastConsentActivity.kt`, `quic/MediaSessionService.kt`, `quic/QuicManager.kt`, Mac `Quic/CastController.swift`, Mac "Cast screen" düğmesi (dashboard).
+**Dosyalar.** `quic/QuicSession.kt`, `quic/QuicManager.kt`, `quic/CastPrompt.kt`, `quic/CastConsentActivity.kt`, `quic/CaptureService.kt`; Mac `Quic/QuicSession.swift`, `Quic/QuicListener.swift`, `Quic/CastStatus.swift`,
+`Quic/CastController.swift`, `OverviewPage.swift`; `mobile/scripts/quic-device-test.sh cast`.
 
-**Testler (beklenen sonuç).** Durum makinesi birim testi (Kotlin ve Swift): `idle → requested → consent → accepted → offered → streaming → ended`, `reject relay`, 5 sn ipucu, 60 sn zaman aşımı, onay verilmeden `q.end`. Cihaz: bildirim → onay → bağlantı kurulur; durum çubuğundan durdurma Mac'te "yayın durdu" gösterir; onay verilmezse Mac zaman aşımı mesajı gösterir; Mac penceresi kapatılınca telefon ≤ 2 sn içinde yakalamayı durdurur ve QUIC bağlantısını kapatır.
+**Testler (beklenen sonuç).** Birim: Kotlin sorma / evet / hayır / 60 sn sınırı / Mac'in vazgeçmesi / yinelenen istek / bağlantı kopması / geç onay / beklerken dosya isteği; Swift `cast` 30 sn'de kapanmaz `file` kapanır, boşta dosya oturumunun
+yerini alma, her bitişin cümlesi. Cihaz: onayla oturum açılır; 40 sn boşta açık kalır; yayında iki yönde dosya; Mac'ten durdurma ≤ 2 sn; telefondan durdurma Mac'te görünür; Decline ve iptal; 60 sn cevapsız; Mac'in vazgeçmesi ≤ 2 sn'de
+soruyu kaldırır; onaydan sonra ekran kapanınca biter; Wi-Fi kapanınca iki uç da biter, Wi-Fi yokken istek telefona gitmez; dosyadan hemen sonra istek çalışır, dosya giderken açıkça reddedilir; beta.2 telefonda "güncelle" mesajı.
 
 **Bitti ölçütü.** İstek → onay → QUIC oturumu zinciri çalışıyor; durdurma iki yönde temiz.
 
-### [ ] 3.3 Encoder (Android)
+*(Sonuç, 2027-01-01, Galaxy S24 Ultra (Android 17) ve Mac Debug, <campus Wi-Fi>: **geçti.** Birim: JVM 447 (2 atlanan = elle kanıt), Mac 490, bun 148, `lint`, `tsc`, log gizliliği 139 dosya. Cihaz (`quic-device-test.sh cast`, `castold`): dosyadan
+hemen sonra istek boşta oturumun yerini aldı; 42 sn boşta açık kaldı; yayında iki yönde 50 MB, SHA-256 eşit; Mac'ten durdurma 0,5 sn; telefondan durdurma, iptal, Decline, ekran kapanması ve Wi-Fi kopması Mac'te doğru cümleyle
+göründü; Mac vazgeçince Android'in onay penceresi 0,1–0,4 sn'de kapandı; 60 sn cevapsızda iki taraf da bıraktı; dosya giderken istek geri çevrildi, 300 MB sağlam; beta.2 telefonda "güncelle" mesajı. Release manifest'te onay
+ekranı dışarıya kapalı, debug parçası yok.
+**Yapılırken eklenenler:** telefondan durdurunca bağlantı `q.end`'den 300 ms sonra kapanıyor (hemen kapanınca Mac "bağlantı koptu" sanıyordu); `q.end` LAN dışından gelirse Mac bunu kopma sayıyor. Yedekleme işareti testi
+(`theFlagIsSetAgain…`) yük altında kalıyordu: macOS işareti çağrıdan ~10 ms sonra yazıyor, test artık kısa süre bekliyor; uygulama değişmedi. Mac'teki Cast kutusunun görünümüne gözle bakılmadı.)*
 
-**Amaç.** Düşük gecikmeli H.264 üretmek.
+### [x] 3.3 Encoder (Android)
 
-**Yapılacaklar.**
-1. MediaCodec H.264 High, Surface girişi. `KEY_LOW_LATENCY=1`, `KEY_PRIORITY=0`, `KEY_PREPEND_HEADER_TO_SYNC_FRAMES=1`. *(0.12, 0.8 bulgu 72: bu kodlayıcılarda `FEATURE_LowLatency` desteklenmiyor, `KEY_LOW_LATENCY`/`KEY_PRIORITY` ölçülebilir etki yaratmıyor; zararsız.)* Kare hızı sınırı `max-fps-to-encoder` **`setFloat`** ile verilir: ekran 120 Hz üretir, `setInteger` yok sayılır ve kodlayıcıya 120,1 fps girer (medyan 25,7 vs 21,5 ms; bulgu 69).
-2. Uzun I-frame aralığı (10 sn); gerektiğinde `PARAMETER_KEY_REQUEST_SYNC_FRAME` ile anında keyframe.
-3. Statik ekran: `KEY_REPEAT_PREVIOUS_FRAME_AFTER=100 ms` tekrar kareleri yalnız **~1,2 sn (10 tekrar) boyunca** üretir, sonra akış durur (0.8 bulgu 71). Alıcı son kareyi tutar, oturum canlılığını QUIC keep-alive (5 sn) sağlar; ekran değişince akış kendiliğinden sürer (S2 ölçümü: boştan uyanma medyan 22,0 ms, en büyük 27,7). Tam statik ekrandan ani harekete geçiş Faz 3 cihaz testinde doğrulanır.
-4. Ekran döndüğünde ya da boyut değiştiğinde VirtualDisplay ve encoder yeniden kurulur; Mac'e `ConfigChange` gider (yeni çözünürlük/oran).
-5. HEVC opsiyonu **açık** (`codecs[]` ile pazarlık): Faz 0'da kodlama gecikmesi H.264 ile aynı (medyan 21,7 vs 22,2 ms, p99 42,5 vs 42,9; bulgu 73). HEVC **çözme** gecikmesi ölçülmedi (3.6'da ölçülür).
+**Amaç.** Düşük gecikmeli H.264 üretmek. Kareler bu aşamada telefonda üretilir ve ölçülür, Mac'e gitmez (3.4).
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-01.)*
 
-**Dosyalar.** `quic/ScreenEncoder.kt`, `src/test/.../ScreenEncoderConfigTest.kt` (yalnız konfigürasyon üretimi saf Kotlin).
-
-**Testler (beklenen sonuç).** Birim: verilen `max_res/fps/codecs` için üretilen `MediaFormat` anahtarları doğru; yeniden kurulum durum makinesi. Cihaz: 1080p60'ta 3 dk encode, medyan encode süresi 0.8'deki ölçümle uyumlu (medyan ≈ 22 ms, p99 ≈ 43 ms; kapı: medyan ≤ 30 ms), frame düşmesi yok; döndürme sonrası yeni `ConfigChange` üretilir.
-
-**Bitti ölçütü.** Encoder kararlı, anahtar kare isteğine anında cevap veriyor.
-
-### [ ] 3.4 Framing ve akış kontrolü
-
-**Amaç.** Frame'leri QUIC stream'leriyle taşımak, kuyruk büyüyünce gecikmeyi sınırlamak.
+**Kararlar.**
+1. Mac'in isteği `q.req`'e girer: `codecs`, `fps`, `max_res` (kısa kenar, px). Üçü de isteğe bağlı; eksik ya da bozuk alan varsayılanla geçer (h264, 60, 1080), istek bu yüzden reddedilmez. Son söz telefonun.
+2. Mac h264, 1080, 60 ister. HEVC çalışır durumda ama istenmez; çözme gecikmesi 3.6'da ölçülünce karar verilir.
+3. Yayın sürerken telefonun ekranı kendiliğinden kapanmaz, kararır (`WAKE_LOCK`, normal izin).
+4. Ekranın güç tuşuyla kapanması yayını her Android sürümünde bitirir.
+5. Kodlayıcı hatası yayını temiz bitirir; kendiliğinden yeniden deneme 3.7'de.
 
 **Yapılacaklar.**
-1. Her frame tip `0x02` olan ayrı bir uni stream: başlık `{session_id, frame_no, pts_us, flags(key, config)}` + NAL verisi (başlık biçimi vektörle sabit). `pts_us` **monotonik saatten** gelir (`System.nanoTime()`: Surface damgası CLOCK_MONOTONIC; `elapsedRealtimeNanos` bu cihazda 6,15 gün farklı, 0.8 bulgu 68).
-2. Gönderen: uçuştaki frame sayısı eşiği aşarsa keyframe olmayan frame'leri bir sonraki keyframe'e kadar düşürür; eski stream'leri `RESET` eder.
-3. *(Silindi, 0.12, kullanıcı onaylı 2026-11-19: Faz 0'da "60 stream/sn" kapısı geçti, tek akışlı yedek yol gerekmedi.)*
-4. Alıcı: decode hatası ya da kayıp referans frame'de oturum stream'inden `RequestKeyframe` gönderir; gönderen anında keyframe üretir.
-5. Oturum stream'i (bidi): `RequestKeyframe`, `Bitrate`, `ConfigChange` ack, oturum sonu mesajları (biçim vektörle sabit).
-6. **Stream kredisi (0.5 bulgusu, onaylı 2026-11-15).** Kare başına stream, bağlantı ömrü boyunca on binlerce stream demektir (60/sn ile saatte 216 000) ve Network.framework yeni kredi vermez; Mac alıcısı 1.6 madde 8'deki kredi yükseltmesini kullanır (`VideoReceiver` kendi başına kredi yönetmez, 1.6'daki `StreamCredit`'i çağırır). Gönderen `open_uni()` çağrısını **zaman aşımıyla** sarar (örn. 2 sn); aşılırsa bunu "alıcı kredi vermiyor" hatası sayıp oturumu sonlandırır, sessizce beklemez.
+1. MediaCodec H.264 High / HEVC Main, Surface girişi. `KEY_LOW_LATENCY=1`, `KEY_PRIORITY=0`, `KEY_PREPEND_HEADER_TO_SYNC_FRAMES=1` (0.8 bulgu 72: ilk ikisi ölçülebilir etki yapmıyor, zararsız). Kare hızı sınırı `max-fps-to-encoder`
+   **`setFloat`** ile (bulgu 69), isteğin 2 üstünde (60 için 62). `KEY_OPERATING_RATE=32767`; reddeden kodlayıcı bu anahtar olmadan bir kez daha açılır. I-frame aralığı 10 sn.
+2. `EncoderConfig` (saf): ekran + istek + kodlayıcı sınırları → boyut ve anahtarlar; oran korunur, büyütme yok.
+3. `ScreenEncoder`: sanal ekran + kodlayıcı, kare ve ayar alıcısı (`FrameSink`). Boyut değişince sanal ekran korunur (`resize` + `setSurface`), kodlayıcı yenilenir; API 34+ `onCapturedContentResize`, altında `DisplayListener`.
+4. `requestKeyFrame()` duran ekranda da sonuç verir: tekrar kareler ~1,2 sn sonra durur (bulgu 71), kare gelmezse sanal ekran yeniden çizdirilir.
+5. Kodlayıcı oturum açıldıktan sonra başlar. Saat `System.nanoTime()` (bulgu 68).
 
-**Dosyalar.** `quic-core/src/video.rs`, `quic/VideoSender.kt`, Mac `Quic/VideoReceiver.swift`, `protocol-vectors/quic-control.json` (video başlığı bölümü).
+**Dosyalar.** `protocol-vectors/quic-control.json`, `quic/QuicControl.kt`, `Quic/QuicControl.swift`, `quic/EncoderConfig.kt`, `quic/ScreenEncoder.kt`, `quic/EncodeStats.kt`, `quic/CaptureService.kt`, `quic/CastPrompt.kt`, `src/debug/`,
+`mobile/scripts/quic-device-test.sh castenc`.
 
-**Testler (beklenen sonuç).** Vektör: frame başlığı ve oturum stream mesajları iki platformda aynı. Rust birim: düşürme politikası (eşik aşılınca delta frame düşer, keyframe düşmez, sonraki keyframe'e kadar delta yok); `open_uni()` zaman aşımı kredi hatası olarak raporlanır. Cihaz/localhost: 10 000'den fazla frame (4096 sınırını aşan) kredi tıkanması olmadan akar. UDP proxy ile %2 yapay kayıp: görüntü ≤ 1 sn içinde toparlanır (3.10'da ölçülür; burada politika testi).
+**Testler (beklenen sonuç).** Birim: vektörler iki dilde; `EncoderConfig` boyut ve anahtarları; yenileme kararı; `EncodeStats` (0.8'den). Cihaz: 3 dk 1080p60 medyan ≤ 30 ms (0.8: 22), 60 fps, düşen kare yok; duran ekranda tam kare
+≤ 200 ms; durandan harekete ilk kare ≤ 50 ms; 4 döndürmede birer yenileme, doğru boyut, akış ≤ 1 sn'de sürer; ekran zaman aşımından uzun bekleme; güç tuşu; HEVC 720p; sonunda ekran süresi eski hâlinde.
+
+**Bitti ölçütü.** Encoder kararlı, anahtar kare isteğine duran ekranda da anında cevap veriyor.
+
+*(Sonuç, 2027-01-01, Galaxy S24 Ultra (Android 17) ve Mac Debug, <campus Wi-Fi>: **geçti.** Birim: JVM 473 (2 atlanan = elle kanıt), Mac 490, bun 152, Rust vektörleri 14, `lint`, `tsc`, log gizliliği 143 dosya. Cihaz (`quic-device-test.sh castenc`):
+3 dk 1080p60 medyan 14,5 ms, p99 35,2, 62 fps, düşen kare 0; duran ekranda tam kare 10/10, 75–103 ms; durandan harekete 15 deneme, medyan 21,7, en yavaş 30,6 ms; 4 döndürmede birer yenileme, 74–107 ms; 15 sn'lik ekran
+süresinde 40 sn sonra ekran açık, süre geri kondu; güç tuşunda Mac "Stopped on your phone.", kodlayıcı, sanal ekran ve wake lock gitti; HEVC 720p medyan 11,4 ms. Son parça (HEVC) ayrı koşuda: ilk koşuda onay verilmedi. `cast` senaryosunun
+otomatik yarısı da yeniden geçti.
+**Yapılırken öğrenilenler:** (a) duran ekranda yüzeyi aynı anda alıp vermek bazen hiçbir şey çizdirmiyor (5 istekten 1'i cevapsız kaldı); araya 20 ms kondu, tam kare gelene kadar yineleniyor. (b) Kare sınırı tam 60 iken 60 Hz'de çalışan
+ekranda karelerin %1–2'si atılıyordu; 62 ile binde 4–5'e indi, sıfırlanmadı (120 Hz'de 0). (c) `KEY_OPERATING_RATE=32767` üç turda, 120 ve 60 Hz'de her seferinde kazandı: durandan ilk kare ~35 yerine ~18 ms; 120 değerinin ölçülebilir etkisi yok.
+**Denenmeyenler:** anahtarı reddeden bir kodlayıcı (S24 reddetmiyor), pil tüketimi (3 dk'da sıcaklık artışı iki ayarda da 0,9 °C), başka bir telefon.)*
+
+### [x] 3.4 Framing ve akış kontrolü
+
+**Amaç.** Kareleri QUIC akışlarıyla Mac'e taşımak; ağ yetişemeyince görüntünün giderek geride kalmasını önlemek. Pencere 3.6'da.
+*(Ayrıntılandı ve üç noktada değişti, kullanıcı onaylı 2027-01-01.)*
+
+**Kararlar.**
+1. Mac'e ulaşmamış en eski kare 150 ms'yi geçerse aradaki kareler bırakılır, görüntü yeni bir tam kareyle sürer (eski ölçüt kare sayısıydı; süre 30 ve 60 fps'de aynı davranır).
+2. Eksik karede Mac 100 ms bekler, sonra tam kare ister. Eksik kare o arada gelirse sırayla sürer, gelmezse ilk tam kareye atlar.
+3. **Çıkarılanlar:** `ConfigChange` mesajı (her tam kare kendi boyutunu ve kodlayıcısını taşır), `Bitrate` mesajı (3.5'te kararı yalnız telefon verir), başlıktaki `session_id` (bağlantı başına tek oturum var).
+4. Öncelik: oturum mesajları > kareler (eski kare önce) > dosya. Mac → telefon dosyanın ayarı 6.1'de.
+5. Mac 2 sn boyunca yeni akış kabul etmezse yayın hata cümlesiyle biter (`NoCredit`), sessizce donmaz.
+
+**Yapılacaklar.**
+1. Biçim (vektörle sabit, `quic-control.json` `video` bölümü): kare başına uni akış `0x02` ‖ bayraklar u8 (bit 0 tam kare) ‖ `frame_no` u32 ‖ `pts_us` u64 ‖ uzunluk u32 ‖ tam karede kodlayıcı u8, genişlik u16, yükseklik u16 ‖ Annex-B verisi.
+   Big-endian; veri ≤ 8 MiB. `pts_us` `System.nanoTime()` saatinden (0.8 bulgu 68). Kamera (5.2) aynı biçimi `0x03` ile kullanır. Oturum akışında yeni satır: `KEY` (Mac → telefon).
+2. Rust `video.rs`: başlık + `DropPolicy` (saf). Atılan kare de numara alır. Atma başlayınca eski kareler `RESET` edilir; kuyruk boşalınca, en geç 500 ms'de bir tam kare istenir; tam kare hiç atılmaz. `client.rs`: kare başına görev, ulaştı bilgisi `stopped()`.
+3. Kotlin `VideoSender` (`FrameSink`); `KeyFrameWanted` → `CastPrompt.requestKeyFrame()`. `EncodeMeter` yalnız debug'da yanında çalışır.
+4. Mac `VideoStream` (başlık), `VideoReceiver` (sıra, boşluk, `KEY`; en çok 120 kare / 16 MiB), `QuicListener`'da ekran rolü (yalnız `cast` oturumunda), `QuicServer.onVideoFrame`.
+5. **Stream kredisi (0.5 bulgusu, onaylı 2026-11-15).** Kare başına akış saatte 216 000 akış demektir ve Network.framework yeni kredi vermez; alıcı 1.6'daki `StreamCredit`'i kullanır. Gönderen `open_uni()` çağrısını 2 sn ile sınırlar.
+
+**Dosyalar.** `protocol-vectors/quic-control.json`, `quic-core/src/video.rs`, `client.rs`, `jni_api.rs`, `quic/VideoSender.kt`, `QuicCore.kt`, `QuicManager.kt`, `CastPrompt.kt`, Mac `Quic/VideoStream.swift`, `Quic/VideoReceiver.swift`, `Quic/QuicListener.swift`,
+`mobile/scripts/quic-device-test.sh castvideo`.
+
+**Testler (beklenen sonuç).** Vektörler Rust ve Swift'te. Birim: atma kuralı; sıraya koyma (sırasız, eksik, geç, yarım, art arda boyut değişimi). Rust: test içi UDP aktarıcıyla 2 sn band boğma ve %2 kayıp → teslim edilen karenin yaşı sınırlı, band açılınca ≤ 1 sn'de
+görüntü sürer; kredi vermeyen sunucu → `NoCredit`. Gerçek Mac alıcısı + Rust istemcisi: 12 000 kare takılmadan, sırayla. Cihaz (tek onay, ~2 dk; kısaltıldı, kullanıcı onaylı 2027-01-01): 1 dk hareketli ekranda eksik kare ≤ %1; duran ekranda 3 tam kare isteği ≤ 500 ms (ikisi de ölçümden sonra gerçek ağa göre değiştirildi, kullanıcı onaylı: önce 0 ve 300 ms idi);
+yatay ve geri döndürme ≤ 1 sn; 10 sn'lik kayıt hatasız çözülür; Mac'ten temiz durdurma. 3 dk'lık ölçüm, 10 tam kare isteği, 4 döndürme, yayın sırasında telefondan 300 MB dosya (`castvideo`, `VIDEO_FULL=1`), uçtan uca gecikme ve gerçek ağda kayıp 3.10'da.
 
 **Bitti ölçütü.** Frame taşıma ve düşürme politikası testli; keyframe isteği çalışıyor.
 
-### [ ] 3.5 Adaptif bitrate
+*(Sonuç, 2027-01-01, Galaxy S24 Ultra (Android 17) ve Mac Debug, <campus Wi-Fi>, telefon 2,4 GHz'de: **geçti (değişen ölçütle).** Birim: Rust 159, JVM 476 (2 atlanan), Mac 506, bun 153, `lint`, `tsc`, clippy, log gizliliği; Release Mac ikilisinde
+deneme parçası yok. Gerçek Mac alıcısı: 12 000 kare eksiksiz, sırayla; yarıda kesilen kare gösterilmedi, `KEY` istendi. Test içi aktarıcı: 2 sn 1 Mbit/sn'de 2 kare geç (kural kapalıyken 109 kare, 1,9 sn), band açılınca < 0,1 sn; %2 kayıpta 360/360, en uzun
+duruş 36 ms. Cihaz (`quic-device-test.sh castvideo`): 1 dk'da 3711 kare geldi, 17 eksik (%0,5); en düşük gecikmenin üstünde medyan 16, p95 92, p99 126, en çok 232 ms; tam kare isteği 186, 386, 353 ms; döndürme 199 ve 205 ms; kayıt 624/624 kare hatasız.
+**Öğrenilenler:** (a) Ağ kendisi duraklıyordu: modeme ping Mac'ten 151, telefondan 111 ms'ye çıktı; 150 ms kuralı dakikada 11 kez çalıştı. (b) Her seferinde bırakılan 10–15 karenin çoğu aslında Mac'e varmıştı, yalnız onayı gecikmişti. (c) Bitrate sabit
+(12 Mbit/sn): daha yavaş ağda görüntü sık atlar, 3.5'in işi. **Bakılmayanlar:** en uzun duruşun süresi, telefon Wi-Fi'ının yayın sırasında uykuya geçip geçmediği (ikisi 3.5'te).)*
 
-**Amaç.** Ağ koşuluna göre bitrate'i ayarlamak.
+### [x] 3.5 Adaptif bitrate ve elle ayarlar
+
+**Amaç.** Yavaş ya da duraklayan ağda (2,4 GHz dahil) görüntünün düzgün sürmesi: kalite ağa uyar, kullanıcı isterse Mac'ten seçer.
+*(Genişletildi ve ayrıntılandı, kullanıcı onaylı 2027-01-01.)*
+
+**Kararlar.**
+1. Otomatik (varsayılan), sırayla: 1080p60 12 → 5 Mbit/sn, 1080p30 5 → 3, 720p30 3 → 0,6 (alt sınır 1'den indirildi, kullanıcı onaylı 2027-01-01: 1 Mbit/sn'lik hatta eksik kare %49'dan 0'a indi). Düşüş hızlı, çıkış yavaş; tutmayan çıkıştan sonra sonraki deneme gecikir. 0,6 Mbit/sn'nin altında görüntü atlayarak sürer.
+2. Elle: Mac Settings ▸ **Screen**: *Adapt to the network* (açık), *Resolution* (1080p / 720p), *Frame rate* (60 / 30), *Quality* (High / Medium / Low). Uyum açıkken üst sınır, kapalıyken sabit değer. Yayın sürerken hemen uygulanır. Faz 3 bitene kadar yalnız debug.
+3. Denetleyici Kotlin yerine Rust'ta (karelerin varış süresi orada; gerçek, daraltılmış bir bağlantıda telefonsuz denenir). Mac yalnız isteği bildirir, kararı gönderen verir.
+4. 3.4'teki 150 ms sınırı ölçülerek 150–250 ms arasında yeniden seçilir.
+5. Telefonun Wi-Fi kilidi (`WIFI_MODE_FULL_LOW_LATENCY`) denenir, ölçülebilir yararı yoksa eklenmez (belge: yalnız uygulama öndeyken etkin).
 
 **Yapılacaklar.**
-1. Rust çekirdeği her 500 ms'de RTT, cwnd ve kayıp istatistiğini verir (`stats()`, 1.7).
-2. Kotlin denetleyicisi (saf Kotlin) bitrate'i `PARAMETER_KEY_VIDEO_BITRATE` ile ayarlar: kayıp/RTT artışında azaltır, sakin dönemde kademeli artırır. Başlangıç değeri ve alt/üst sınırlar 3.10'daki ölçümle ayarlanır (başlangıç önerisi 8 Mbps).
-3. Mac, Network.framework cwnd vermediği için yalnız gönderen (Android) tarafı karar verir.
+1. `q.req`'e isteğe bağlı `max_kbps`, `adapt`; oturum akışında `WISH {…}` satırı (Mac → telefon). Bozuk ya da eksik alan varsayılan.
+2. Rust `rate.rs` (saf) `RateController`: 500 ms'de bir, karelerin ortanca varış süresi, sakin seviye, üretilen ve ulaşan bayt → bitrate + basamak. Dar hat ile duraklayan hat ayrılır (Faz 0 `DelayRateController` dersi). `EncodeAs { kbps, fps, max_res }` olayı.
+3. Kotlin: yalnız bitrate değiştiyse `PARAMETER_KEY_VIDEO_BITRATE`, değilse yeni kodlayıcı. Mac: `VideoWish`, `CastSettings`, Settings sekmesi.
+4. Debug: `examples/narrow_link.rs` (Mac'te telefonla alıcı arasında hat daraltıcı), ölçerlere en uzun duruş ve basamak.
 
-**Dosyalar.** `quic/BitrateController.kt`, `src/test/.../BitrateControllerTest.kt`.
+**Dosyalar.** `protocol-vectors/quic-control.json`, `quic-core/src/rate.rs`, `client.rs`, `video.rs`, `jni_api.rs`, `quic/QuicControl.kt`, `QuicManager.kt`, `ScreenEncoder.kt`, `EncoderConfig.kt`, Mac `Quic/QuicControl.swift`, `Quic/CastSettings.swift`, `SettingsWindow.swift`.
 
-**Testler (beklenen sonuç).** Birim: sentetik istatistik dizileriyle — kayıp %2 üstü → azaltma, sakin 5 sn → artış, sınırlar aşılmaz, salınım yok (ardışık yön değişimi sınırı). Cihaz: `tc`/Network Link Conditioner ile bant daraltılınca bitrate düşer, açılınca yükselir.
+**Testler (beklenen sonuç).** Telefonsuz, gerçek gönderme çekirdeği daraltılmış bağlantıda: 3 Mbit/sn → ≤ 5 sn'de uyar, sonra eksik kare ≤ %2, en uzun duruş ≤ 0,5 sn; 1 Mbit/sn → 720p30, en uzun duruş ≤ 1 sn; açılınca ≤ 60 sn'de 1080p60, gidip gelme yok;
+dakikada 10 kez 100–200 ms duraklayan hatta bitrate ≥ 8 Mbit/sn; uyum kapalıyken seçilen değer korunur. Birim + vektörler. Cihaz (`castadapt`, tek onay, ~5 dk): bu ağda 1 dk eksik ≤ %1, duruş ≤ 0,5 sn; hat 3 ve 1 Mbit/sn'ye daraltılıp açılınca basamak iner ve çıkar;
+yayın sırasında 720p30 seçimi ≤ 1 sn; Wi-Fi kilidi açık/kapalı 10'ar tam kare isteği.
 
-**Bitti ölçütü.** Bitrate ağa uyum sağlıyor, testli ve sınırlı.
+**Bitti ölçütü.** Kalite ağa uyum sağlıyor, testli ve sınırlı; elle ayar çalışıyor.
 
-### [ ] 3.6 Mac decoder ve pencere
+*(Sonuç, 2027-01-02, Galaxy S24 Ultra (Android 17) ve Mac Debug, <campus Wi-Fi>: **geçti.** Birim: Rust 182, JVM 480 (2 atlanan), Mac 511, bun 153, `lint`, `tsc`, clippy, log gizliliği; Release'te deneme parçası yok. Telefonsuz ağlar (`tests/rate.rs`, 10'ar koşu, hepsi geçti): 3 Mbit/sn eksik
+≤ %0,3 (sabit 12 Mbit/sn'de ~%93), duruş ≤ 0,35 sn; 1 Mbit/sn 720p30, eksik ≤ %6,6, duruş ≤ 0,34 sn; açılınca 23–30 sn'de 1080p60; duraklayan ve yoğun (kalibre 2,4 GHz) hatta 12 Mbit/sn korunur, eksik ≤ %0,6.
+Cihaz (`castadapt`, kaydırılan sayfa, telefon 5 GHz'de): olduğu gibi 1868 karede 0 eksik; yoğun 2,4 GHz taklidi 4 eksik / 2794, duruş 194 ms, tam kalite; 3 Mbit/sn %2,2 eksik, duruş 586 ms; 1 Mbit/sn %1,1 eksik, 215 ms; 720p30 seçimi 358 ms.
+Açılınca dönüş bu koşuda 61 sn'ydi (sınır 60); nedeni düzeltildi ve yeni hâl telefonda yakalamasız doğrulandı (`SYNTH_NARROW=1 videosynth`, iki koşu: 34 ve 41 sn). Yakalamalı koşu son kodla yinelenmedi.
+**Öğrenilenler:** (a) İlk cihaz koşusu (2027-01-01) kötüydü, betiğin sınırları geçtiği hâlde: kalite 720p'ye düştü, 3 Mbit'te %63 eksik. Nedenler: küçük karelerin Wi-Fi gecikmesi darlık sanıldı; ilk tam kare 14 KB'lık başlangıç penceresiyle saniyeler sürdü (artık 256 KB); tam kare ötekilerin
+~12 katı, geç kalınca yenisi isteniyor ve döngüye giriyordu (artık 800 ms tanınır); 25 ms bekletilen onaylar kuyruk sanıldı. Masadaki ağ bunları ancak tam kare boyu ve gecikme gerçeğe göre ayarlanınca gösterdi. (b) Geç sayma sınırı 250 ms seçildi (150 / 200 / 250 yan yana).
+(c) Wi-Fi kilidi etkisiz (kilitli ve kilitsiz ortalama 279 ms), eklenmedi. (d) Gürültü deseni ~3 Mbit/sn'nin altına sıkışmıyor; düşük hızda kaydırılan sayfayla ölçülür.
+**Bakılmayanlar:** son kodla gerçek bir 2,4 GHz ağ (telefon 5 GHz'deydi; 3.10'da); Settings sekmesi yalnız çizilmiş resminden görüldü.)*
 
-**Amaç.** Gelen H.264'ü düşük gecikmeyle göstermek.
+### [x] 3.6 Mac decoder ve pencere
+
+**Amaç.** Telefonun ekranını Mac'te düşük gecikmeyle canlı göstermek. Yalnız izleme: pencereden telefonu yönetmek kapsam dışı.
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-02.)*
+
+**Kararlar.**
+1. Çerçevesiz, köşeleri yuvarlak pencere (kullanıcı seçimi); ilk kare gelince, telefonun oranında, ekranın en çok %80'i yükseklikte açılır. Boyutunu ve yerini hatırlar, resmin her yerinden sürüklenir.
+2. Pencereyi kapatmak paylaşımı durdurur. Paylaşım başka nedenle biterse son görüntü kararır, neden yazılır; birkaç saniye sonra ya da tıklayınca kapanır.
+3. Telefon dönünce pencere de döner: aynı büyüklük ve merkez, ekrana sığmazsa küçülür.
+4. Üst çubuk yalnız fare üstündeyken, resmin üstüne biner: kapat / küçült / tam ekran, telefonun adı, **hep üstte tut**, **görüntüyü kopyala** (⌘C). Esc tam ekrandan çıkar. Kopyalanan görüntü telefona geri gönderilmez (`PasteboardWatcher.writeImage`).
+5. HEVC: çözme süresi H.264'ten en çok 3 ms uzunsa ve hata yoksa varsayılan olur (yalnız donanım çözücü varsa), yoksa H.264 kalır.
+6. "Cast Screen" kutusu ve pencere Faz 3 bitene kadar yalnız debug.
+7. *(Eklendi, kullanıcı onaylı 2027-01-02.)* Kareler geldiği an değil, **eşit aralıkla** gösterilir: kullanıcı denemesinde görüntü takılmadı ama akıcı da gelmedi (57–59 kare/sn geliyordu, Mac ekranı 60 Hz). Bekletme ağın o anki dalgalanmasına göre ayarlanır ve sınırlıdır; yavaş ya da duraklayan ağda gecikme birikmez.
 
 **Yapılacaklar.**
-1. İlk sürümde `AVSampleBufferDisplayLayer` (decode ve gösterimi kendisi yapar), `kCMSampleAttachmentKey_DisplayImmediately` ile. NAL (Annex-B/AVCC dönüşümü) → `CMSampleBuffer`; `config` bayrağıyla gelen SPS/PPS'ten `CMVideoFormatDescription`.
-2. Gerekirse sonra `VTDecompressionSession` + Metal.
-3. Pencere: en-boy oranını koruyan, yeniden boyutlanabilen, tam ekran destekli. `ConfigChange`'de format ve oran güncellenir.
-4. Dashboard'daki "Cast screen" karosu (mevcut "Soon" yer tutucusu) oturumu başlatır/durdurur.
-5. HEVC açıksa (3.3 madde 5) Mac **çözme + gösterim** gecikmesi H.264 ile karşılaştırmalı ölçülür; Faz 0 yalnız kodlama tarafını ölçtü (0.8 bulgu 73).
+1. `VideoUnits` (saf): Annex-B → parametre setleri + AVCC/HVCC, `CMVideoFormatDescription`, `CMSampleBuffer` (`DisplayImmediately`).
+2. `CastPicture`: `AVSampleBufferDisplayLayer` + `sampleBufferRenderer`, ana iş parçacığı dışında. Çözme hatası, `requiresFlush` ya da hazır olmama → `flush` ve `askForKeyFrame()`. `QuicServer.onVideoFrame`'e bağlanır.
+3. `CastGeometry` (saf): ilk boyut, dönme, sığdırma. `CastWindow`: pencere, üst çubuk, bitiş görünümü.
+4. `FramePacer` (saf): karenin telefondaki zamanından ve Mac ekranının yenilenme anlarından gösterim anını hesaplar; katman kareyi o anda gösterir. Önce/sonra karşılaştırması: aynı karenin iki kez göründüğü ve hiç görünmeyen kare sayısı.
+5. Gerekirse sonra `VTDecompressionSession` + Metal. Debug: `VideoDecodeMeter` çözme süresini ölçer.
 
-**Dosyalar.** `Quic/VideoReceiver.swift`, `Quic/CastWindow.swift`, `DashboardWindow.swift`/`FeaturePanel.swift`.
+**Dosyalar.** Mac `Quic/VideoUnits.swift`, `Quic/CastPicture.swift`, `Quic/CastGeometry.swift`, `Quic/CastWindow.swift`, `Quic/CastController.swift`, `Quic/CastSettings.swift`, `Quic/VideoDecodeMeter.swift`, `mobile/scripts/quic-device-test.sh castwindow`.
 
-**Testler (beklenen sonuç).** Birim: NAL ayrıştırma ve `CMVideoFormatDescription` kurulumu (örnek SPS/PPS vektörüyle); `ConfigChange` sonrası oran hesabı. Cihaz: pencere yeniden boyutlanır, oran korunur, tam ekran çalışır; keyframe kaybında görüntü `RequestKeyframe` ile toparlanır; HEVC açıksa çözme gecikmesi H.264'ünkiyle birlikte kaydedilir.
+**Testler (beklenen sonuç).** Birim: testin macOS kodlayıcısıyla ürettiği gerçek H.264 ve HEVC dönüştürülür, boyutu okunur, çözülür; bozuk veri çökertmez; geometri (dikey, yatay, küçük ekran, dönüp gelme); çözme hatasından sonra tam kare istenir ve sürer.
+Görünümün resmi telefon denemesinden önce kullanıcıya gönderilir. Cihaz (tek onay): kaydırılan sayfa 1080p60 ≥ 59 kare/sn, çözme hatası 0; H.264 ve HEVC çözme süresi; döndürme ≤ 1 sn; çözücü bozulunca ≤ 1 sn'de toparlanma; işlemci ≤ tek çekirdeğin %25'i;
+ardından kullanıcı pencereyi dener (boyut, tam ekran, döndürme, hep üstte, kopyalama, kapatma). Uçtan uca gecikme 3.10'da.
 
 **Bitti ölçütü.** Mac'te telefon ekranı akıcı görünüyor; pencere davranışı doğru.
 
-### [ ] 3.7 Dayanıklılık: döndürme, tek uygulama, FLAG_SECURE
+*(Ara sonuç, 2027-01-02, Galaxy S24 Ultra, Mac Debug, mevcut Wi-Fi ağı. Cihaz `castwindow`, tek onay: kaydırılan sayfa 1080p60 **61,8** (H.264, 1 eksik / 1241) ve **62,0** kare/sn (HEVC, 0 / 1247); pencerede 3980 karede çözme hatası 0
+(tek hata bilerek bozulan kare); çözme süresi ortanca / p95: HEVC **1,9 / 2,5 ms**, H.264 **2,4 / 3,6 ms** → 5. karara göre **varsayılan HEVC** (Mac donanımla çözebiliyorsa; yedeği H.264). Döndürme 810 ve 699 ms; bozulan çözücü 69 ms'de toparlandı;
+işlemci tek çekirdeğin %15'i; pencere kapanınca paylaşım ve kodlayıcı durdu. Betik ilk koşuda H.264 için 450 hata yazdı: `VideoDecodeMeter` akışın ortasında başlıyordu. Aynı oturumda tam kareyle başlatılınca 746 karede 0; ölçüm aracı artık tam kareyi bekliyor.
+Telefonsuz denemede çıkıp düzeltilenler: pencere her döndürmede yarım nokta kayıyordu (artık kullanıcının bıraktığı yer saklanır), kenardaki pencere dönüp gelince eski yerine dönmüyordu, bitişten hemen sonraki yeni paylaşım kararmış başlıyordu,
+üst çubuk görünmez başlık çubuğunun altında kalıyordu.)*
+*(Kullanıcı denemesi, 2027-01-02: boyut, tam ekran, döndürme, hep üstte, kopyalama ve kapatma çalıştı; görüntü takılmadı ama **akıcı gelmedi** → 7. karar. Neden ekranda sayıldı (numaralı kareler, ölçülen gecikmelerin taklidi):
+geldiği an gösterilince saniyede 14,5 kare hiç görünmüyordu, `FramePacer` ile 1,3; ek gecikme ≈ 14 ms. Duraklayan 2,4 GHz taklidinde 19 → 4 (son ayardan önce). Gösterim payı (12 ms) üç ayarın sırası değiştirilerek üçer kez ölçülmesiyle seçildi.
+Ekran yakalama bazı koşularda yalnız 30 resim/sn verdi; sıradan bir katman da yarım göründüğü için o koşular sayılmadı.)*
+*(Sonuç, 2027-01-02: **geçti, 3.6 kapandı.** `castpace`, telefonun hotspot'u (5 GHz), tek onay: 62,0 kare/sn, 0 eksik; hiç görünmeyen kare saniyede **10,7 → 2,0** (kalan 2, telefonun 62, Mac ekranının 60 olmasından; 62 sınırının nedeni 3.3'te), ek gecikme 17 ms.
+Kullanıcı eski ve yeni hâli arka arkaya gördü: **yeni hâli akıcı.** Birim: 537 Mac testi; Release'te deneme metni yok; log gizliliği temiz. Uçtan uca gecikme 3.10'da ölçülür.)*
+
+### [x] 3.7 Dayanıklılık: döndürme, tek uygulama, FLAG_SECURE
+
+**Amaç.** Telefonda tüm ekran yerine tek bir uygulamanın paylaşılabilmesi; korumalı (siyah) ekranların hata sanılmaması; kodlayıcı hatasından kendiliğinden toparlanma; bitiş nedeninin doğru yazılması.
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-02.)* Döndürme 3.3–3.6'da yapıldı; burada yalnız bozulmadığına bakılır.
+
+**Kararlar.**
+1. Onay penceresi iki seçeneği de sunar; hangisinin önden geldiğini telefon belirler. Seçim telefonda yapılır, Mac'e yeni ayar eklenmez. *(Değişti, kullanıcı kararı 2027-01-02: "önden tüm ekran" şartı kalktı. One UI'ın penceresi "tek uygulama"yı her zaman öne koyuyor ve `setInitiallySelectedSource`'u okumuyor; kullanıcı zaten seçebildiği için önemli değil.)*
+2. Paylaşılan uygulamadan çıkınca paylaşım sürer; Mac'te son görüntü kararır ve "The app you share is not on your phone's screen." yazar, dönünce görüntü geri gelir.
+3. Resim ≈ 2 sn simsiyah kalırsa pencerenin altında "Nothing to see? Some apps, such as banking apps, hide their screen." çıkar, görüntü gelince kaybolur.
+4. Kodlayıcı hata verirse telefon onu kendiliğinden yeniden kurar: 30 saniyede en çok 3 kez, sonra paylaşım biter. Yeni onay gerekmez.
+5. Yeni bitiş cümleleri: "Your phone's screen went off.", "Your phone could not go on sharing its screen."; öbür durumlarda bugünkü.
+6. Telefon Mac'e hangi uygulamanın paylaşıldığını söylemez.
 
 **Yapılacaklar.**
-1. Ekran döndürmede yayın kopmaz: VirtualDisplay + encoder yeniden kurulur, `ConfigChange` ile Mac'te format/oran güncellenir.
-2. "Tek uygulama" paylaşımı: çözünürlük/oran değişimi aynı yolla ele alınır.
-3. `FLAG_SECURE` kullanan uygulamalar (bankacılık, bazı video servisleri) siyah görünür: **beklenen davranış, hata değil**; Mac penceresinde açıklayıcı not ya da tek seferlik ipucu.
-4. Kullanıcı yayını durdurunca (durum çubuğu, bildirim) iki uç temiz kapanır.
+1. Telefon: `CastConsentActivity` (iki kaynak, `createConfigForUserChoice`), `CaptureService` (görünürlük, bitiş nedeni), `CastPrompt` (oturum satırı, mevcut `sendSessionLine`), `ScreenEncoder` + `EncoderRetry` (saf), `EncoderPlan` en küçük boyut.
+2. Ortak satır `STATE {…}` (telefon → Mac, oturum stream'i): `visible` (bool), `end` (`screen_off` | `failed`, `END`'den hemen önce); hepsi isteğe bağlı, tanınmayan yok sayılır. Vektörler: `cast_state`.
+3. Mac: satırın okunması, `CastStatus` cümleleri, `CastWindow` (uygulama ekranda değil görünümü, ipucu), `BlackPicture` (saf: noktaların ≥ %99,5'i siyah; sistem çubukları sayılmaz). Resim önce gösterim katmanından okunur; olmazsa 10 saniyede bir gelen küçük tam kareler çözülür.
+4. Debug: `MotionActivity --es secure on`, kodlayıcıyı düşüren komut, `quic-device-test.sh castapp`.
 
-**Testler (beklenen sonuç).** Cihaz: dikey ↔ yatay döndürme sırasında yayın kopmaz, Mac oranı günceller; tek uygulama seçimi çalışır; `FLAG_SECURE` uygulaması siyah görünür ve uygulama çökmez; durdurma iki uçta temiz.
+**Testler (beklenen sonuç).** Birim: vektörler iki dilde, `EncoderRetry`, `EncoderPlan` küçük/bölünmüş pencere, `BlackPicture`, `CastStatus`. Görünümlerin resmi telefon denemesinden önce kullanıcıya gönderilir.
+Cihaz (2 onay, ~5 dk): **tek uygulama** → Mac yalnız onu gösterir; döndürme ≤ 1 sn; ana ekrana çıkınca ≤ 1 sn'de "ekranda değil", dönünce ≤ 1 sn'de görüntü; uygulama kapanınca iki uç temiz (davranış kaydedilir).
+**Tüm ekran** → korumalı sayfa siyah, ipucu ≤ 4 sn (yedek yolda ≤ 12), çökme yok; düşürülen kodlayıcı ≤ 2 sn'de döner; güç tuşu → paylaşım biter, neden doğru.
 
 **Bitti ölçütü.** Pipeline ekran değişimlerine dayanıklı.
 
-### [ ] 3.8 Doze ve ekran kapalı başlatma
+*(Sonuç, 2027-01-02, Galaxy S24 Ultra, Android 17, ofis Wi-Fi'ı, `castapp`, 2 onay: **tek uygulama** çalışıyor (1080x2340 HEVC, 0 eksik); döndürme 712 ve 692 ms; uygulamadan çıkınca Mac 246 ms'de söyledi, paylaşım sürdü, dönüşte 237 ms ve görüntü geldi;
+uygulama kapatılınca **Android paylaşımı kendisi bitiriyor** (≈ 0,9 sn), iki uç temiz. **Tüm ekran:** korumalı sayfada ipucu 2,5 sn'de çıktı, sayfa açılınca 0,5 sn'de kayboldu; ekran kapanınca Mac "Your phone's screen went off." yazdı.
+Bulgular: (a) bağlantı hemen kapanınca son satır yolda kayboluyordu; telefon nedeni yazıp 200 ms sonra bitiriyor. (b) One UI onay penceresi "tek uygulama"yı hep öne koyuyor → 1. karar değişti. (c) Gösterim katmanı görünen resmi yayın sürerken de veriyor ama Apple garanti etmiyor; vermezse
+küçük tam kareler çözülür, ekran duruyorsa bir kez tam kare istenir. İlk telefonsuz denemede ipucu bir kez hiç çıkmadı, sonraki 15'ten fazla denemede ve telefonda çıktı; nedeni bulunamadı. (d) Yeni derlenen Debug Mac uygulamasında Anahtar Zinciri penceresi 5 saniyeden uzun açık kalırsa telefon bağlantıdan vazgeçiyor.
+**Telefonda ölçülmeyen, kullanıcı kararıyla 3.10'a taşınan iki madde** (son koşudan sonra iletişimi etkileyen değişiklik yok): düşürülen kodlayıcının ≤ 2 sn'de dönmesi (betiğin ilk komutu onu hatasız susturuyordu, komut düzeltildi; sayım kuralı birim testli) ve tek uygulama paylaşılırken
+bildirim panelinin Mac'te görünmemesi. İkisi de `CAST_PART=rest quic-device-test.sh castapp`, tek onay, ~40 sn.)*
 
-**Amaç.** Başlatma isteğinin telefon uyurken de ulaştığını doğrulamak. İstek, foreground service'in tuttuğu WS bağlantısından gelir ve pil optimizasyonu muafiyetiyle Doze'da da ulaşır (Mac → telefon `mediaCmd` bugün böyle çalışıyor). FCM push-wake ön koşul değil; One UI'ın servisi öldürmesi (#29–#31) ayrı bir güvenilirlik işi.
+### [x] 3.8 Doze ve ekran kapalı başlatma
 
-**Yapılacaklar.** Telefon ekranı kapalı, 30 dk bekletilir; Mac'ten `q.req cast` gönderilir; bildirim gelmesi doğrulanır. Muafiyet kapalı/açık iki durumda sonuç kaydedilir.
+**Amaç.** Mac'teki ekran isteğinin, uzun süredir dokunulmamış ve uyuyan telefona ulaştığını ölçmek. Ağırlıklı olarak ölçüm aşaması; kod ancak ölçüm gerektirirse değişir.
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-02.)* FCM push-wake ön koşul değil; One UI'ın servisi öldürmesi (#29–#31) ayrı bir güvenilirlik işi.
 
-**Testler (beklenen sonuç).** Muafiyet açıkken 30 dk sonra bildirim ≤ 5 sn içinde gelir; muafiyet kapalıyken sonuç kaydedilir (başarısız olması riskler tablosundaki #29–#31 kaydıyla uyumlu).
+**Kararlar.**
+1. Önce ölçülür; istek her durumda ≤ 5 sn'de ulaşıyorsa kod değişmez.
+2. LAN kopmuş ama telefon relay'deyse (ölçüm gösterirse) Mac vazgeçmez: `stat.lan` ipucunu relay'den yollar, "Reaching your phone…" yazar, LAN'ı en çok 15 sn bekler; gelirse ister, gelmezse bugünkü cümle. Görüntü yine yalnız LAN'dan.
+3. Pil muafiyeti kapalıyken ulaşmaması hata sayılmaz, belgelenir.
+4. Muafiyet ayarı yalnız deneme uygulamasında kapatılıp açılır, sonda eski hâline döner.
+
+**Yapılacaklar.**
+1. `quic-device-test.sh castsleep` (kabloyla, taklit): ekran kapalı, hafif ve derin Doze (`battery unplug`, `deviceidle force-idle`), muafiyet açık ve kapalı; bildirimin çıkma süresi. Betik ayarları her durumda geri alır.
+2. `quic-device-test.sh castnight` (kablosuz, gerçek): 10, 20 ve 35. dakikada birer istek; süreler telefonun log'undan, iki saatin farkı düzeltilerek.
+3. Yalnız 2. karar gerekirse Mac: `QuicService.startCast`, `CastStatus.reaching`, saf bekleme kuralı ve testleri.
+
+**Testler (beklenen sonuç).** Ekran kapalı, taklit hafif ve derin uyku (muafiyet açık): bildirim ≤ 5 sn. Muafiyet kapalı: sonuç kaydedilir. Gerçek 10 / 20 / 35. dakika (muafiyet açık): her biri ≤ 5 sn (2. karar devreye girerse ≤ 20 sn).
 
 **Bitti ölçütü.** Davranış ölçüldü ve belgelendi.
 
-### [ ] 3.9 Dokümantasyon güncellemesi (Faz 3)
+*(Ara sonuç, 2027-01-02, Galaxy S24 Ultra, Android 17, ofis Wi-Fi'ı. **Kabloyla, taklit** (`castsleep`): ekran kapalı 355 ms, hafif uyku 480 ms, derin uyku 226 ms, iki dakikadır derin uyku 340 ms, aynısı pil muafiyeti **kapalıyken** 227 ms. LAN bağlantısı hiç kopmadı, 2. karara gerek kalmadı.
+**Kablosuz, gerçek** (`castnight`): 10. dakikada telefon hafif uykudaydı (17.25'ten beri), bildirim 631 ms'de geldi. 20. ve 35. dakikada 157 ve 146 ms, ama telefonun kilidi 17.32'de açılmıştı ve bir daha uyumadı: bu ikisi **uykuyu ölçmez**. Betik bunu görmüyordu, artık her istekte Android'in uyku kaydını da yazıyor.
+Ölçülmeyen: saatlerce dokunulmamış, kablosuz telefon.)*
+*(Sonuç, 2027-01-02: **3.8 kapandı, kullanıcı kararıyla.** Uygulama kodu değişmedi (1. karar). Uzun gerçek uyku için ayrı test yapılmayacak: en kötü sonuç ilk isteğin ulaşmaması, veri kaybı beklenmez. Özellik günlük uygulamaya gelince bir sabah telefona dokunmadan bir kez denenecek; bildirim gelmezse 2. karar uygulanır.)*
 
-**Yapılacaklar.** `mobile/CLAUDE.md` (MediaSessionService, ScreenEncoder, VideoSender, BitrateController), `mac/CLAUDE.md` (`Quic/Video*`, `CastWindow`, Cast karosu), kök `CLAUDE.md`, `TECHNICAL.md` (video başlığı, oturum stream'i), `protocol-vectors/README.md`, `RoadMap.md` ("Mirror your Android screen to Mac" maddesi).
+### [x] 3.9 Dokümantasyon güncellemesi (Faz 3)
+
+**Yapılacaklar.** `mobile/CLAUDE.md` (CaptureService, ScreenEncoder, VideoSender, BitrateController), `mac/CLAUDE.md` (`Quic/Video*`, `CastWindow`, Cast karosu), kök `CLAUDE.md`, `TECHNICAL.md` (video başlığı, oturum stream'i), `protocol-vectors/README.md`, `RoadMap.md` ("Mirror your Android screen to Mac" maddesi).
 
 **Testler (beklenen sonuç).** Atıflar gerçek; RoadMap maddesi durumu yansıtıyor.
 
 **Bitti ölçütü.** Dokümanlar kodla uyumlu.
 
-### [ ] 3.10 Faz 3 genel testi
+*(Sonuç, 2027-01-02: **geçti.** `TECHNICAL.md`'de ekran kendi bölümünde (§5.7: istek ve onay, oturum satırlarının tablosu, görüntünün yolu, kalite, pencere, tek uygulama, uyuyan telefon); §5.6'dan taşınan hiçbir ölçüm kaybolmadı. Faz 3'ün 29 uygulama dosyası hem bir `CLAUDE.md`'de hem `TECHNICAL.md` haritasında.
+Kök `CLAUDE.md`'ye iki uygulamayı bağlayan kurallar, `mobile/CLAUDE.md`'ye deneme senaryolarının tablosu eklendi; eskimiş bir cümle düzeltildi (kodlayıcı hatası artık paylaşımı hemen bitirmiyor). `README.md` yayına kadar değişmez. Açılış listesi 3.10'un sonunda. Kod değişmedi, testler 3.10'da koşulur.)*
 
-**Beklenen sonuç.** Tüm bileşen testleri geçer; cihazda: (1) 1080p 60 fps yayın, **uçtan uca gecikme ≤ 120 ms** (iki ekran aynı karede kronometreyle çekilerek ölçülür); (2) %2 yapay paket kaybında görüntü 1 sn içinde toparlanır; (3) ekran dönünce yayın kopmaz; (4) telefon 30 dk ekranı kapalı bekledikten sonra Mac'ten başlatma isteği bildirimi gelir; (5) `FLAG_SECURE` siyah, çökme yok; (6) bitrate ağa uyum sağlar; (7) mevcut özellikler regresyonsuz. Hedefe ulaşılamazsa (0.8 kapısına göre) hedef 1080p 30 fps / 720p'ye iner — bu değişiklik kullanıcı onayıyla plana yazılır.
+### [x] 3.10 Faz 3 genel testi
+
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-02.)* Önceki aşamalarda geçen maddeler tekrarlanmaz: korumalı ekran (3.7), yavaş ağda kalite (3.5), uyuyan telefon (3.8).
+
+**Kararlar.**
+1. Uçtan uca gecikme kamerayla değil **saatle** ölçülür: karenin telefonda çizildiği an (`pts`) ile Mac'in onu gösterdiği yenilenme anı, iki saatin farkı (adb) çıkarılarak. Panellerin yanma süresi dahil değil. Sınır: ortanca ≤ 120 ms.
+2. Uzun deneme "tek uygulama" onayıyla koşulur; 3.7'den kalan iki madde de aynı onaya sığar.
+3. Uzun yayında desen yerine kaydırılan sayfa.
+4. Gerçek 2,4 GHz denemesi kalır (telefonun hotspot'u 2,4 GHz'e alınarak).
+
+**Yapılacaklar (yalnız deneme araçları).** Gecikme ölçümü (`PaceMeter`, `cast-latency`, telefonda saat satırı); `castfinal` (her şey tek onayda, `narrow_link` üzerinden); `castreal` (gerçek ağ, 60 sn, tek onay); `castvideo` ve `castadapt` HEVC'yi de kabul eder.
+
+**Beklenen sonuç.**
+- **Telefonsuz:** tüm bileşen testleri, `quic-it.sh`, lint, `tsc`, log gizliliği; iki Release sürümünde deneme parçası yok.
+- **`castfinal`** (1 onay, ~10 dk): bildirim paneli Mac'te görünmez; düşürülen kodlayıcı ≤ 2 sn'de döner; 3 dk 1080p60 eksik ≤ %1, duruş ≤ 0,5 sn; gecikme ortanca ≤ 120 ms; 10 tam kare isteği ≤ 0,5 sn; 4 döndürme ≤ 1 sn; yayın sürerken 300 MB dosya sağlam ve ≥ 30 kare/sn; %2 kayıpta duruş ≤ 1 sn.
+- **Regresyon:** pano iki yönde, pano resmi, bildirim, pil, Mac → telefon dosya.
+- **`castreal`, gerçek 2,4 GHz** (1 onay, ~2 dk): kopmaz, duruş ≤ 1 sn, eksik ≤ %5.
+Hedefe ulaşılamazsa hedef 1080p 30 fps / 720p'ye iner; bu değişiklik kullanıcı onayıyla plana yazılır.
+
+*(Sonuç, 2027-01-02: **Faz 3 kullanıcı kararıyla kapandı.** **Telefonsuz kısım geçti:** Mac 547, telefon JVM 484 (2 atlanan), Rust 182, bun 154, lint, `tsc`, clippy, log gizliliği 145 dosya; Mac Release'te 18 deneme metninden 0, telefonun release modülünde deneme sınıfı 0; telefonun QUIC kütüphanesi kaynağıyla birebir aynı.
+**Telefonlu kısım (`castfinal`, regresyon, `castreal`) koşulmadı:** kullanıcı "bu testleri zaten defalarca yaptık, günlük kullanımda sorun yaşarsam bildiririm" dedi. Parçaların çoğu kendi aşamasında telefonda geçti. **Telefonda hiç ölçülmeyenler:** uçtan uca gecikme, 3 dk kesintisiz yayın ve yanında dosya, %2 kayıp, düşürülen kodlayıcının dönüşü,
+tek uygulamada bildirim paneli, uyumlu hâliyle gerçek 2,4 GHz, Faz 3 sonrası pano / bildirim regresyonu. Senaryolar hazır; biri sorun çıkarırsa oradan başlanır. Yan bulgu: saat karşılaştırması 24 ms şaşıyordu, düzeltildi (3.8'in süreleri o kadar uzar, sonuç aynı).)*
+
+**Açılış listesi (3.9'da çıkarıldı).** *(Yapıldı, 2027-01-02, kullanıcı kararı: özellik 0.14.0-beta.3 ön sürümüyle açılır. 1, 2, 4 ve 5 `release/v0.14.0-beta.3` dalında; `README.md` kararlı sürümü anlattığı için tam anlatım 0.14.0 ile gelir. 3 yayınla, 6 yayından sonra. Kullanıcı iki yayın derlemesini 2027-01-02'de kurdu, denedi ve yayınlanmasını istedi.)* Özelliği deneme sürümünden herkese açmak için değişecek yerler:
+1. Mac: `CastController.isAvailable` (karo, Ayarlar ▸ Screen ve `QuicService`'teki `askedKinds` buna bağlı).
+2. Telefon: `ClipForegroundService.quic()` içindeki `consentKinds` (bugün yalnız `debuggable`).
+3. İki uygulama birlikte çıkar: eski telefon uygulaması `unsupported` döner, Mac "Update Link to Mac on your phone" der.
+4. Dokümanlar: `README.md` (özellik tablosu, kullanım, gizlilik, "roadmap" cümlesi), `RoadMap.md` maddesi `[x]`, `TECHNICAL.md` §5.7 durum notu, `CLAUDE.md` dosyalarındaki "debug builds only" cümleleri, sürüm notu.
+5. Release denetimi: `mac/scripts/quic-it.sh --release` işaretleri (`[CastTest]`, `cast-…`) Release'te yine 0 olmalı; telefonda `EncodeMeter` yalnız debug kalır.
+6. Yayından sonra: kullanıcı bir sabah telefona dokunmadan "Cast Screen"e bir kez basar (3.8).
 
 ---
 
@@ -1195,7 +1376,7 @@ oturum `q.req {kind:"audio"}` ile açılır. Büyüklük: **M**. Bağımlılık:
 2. Ekran yansıtma aktifse **aynı** `MediaProjection` örneği kullanılır; ikinci onay istenmez. Yalnız ses istense bile Android ekran paylaşımı onay penceresini gösterir (AudioPlaybackCapture bir MediaProjection ister): bildirim metni bunu açıklar.
 3. PCM, 20 ms'lik bloklar halinde çekirdeğe verilir.
 
-**Dosyalar.** `quic/AudioCapture.kt`, `quic/MediaSessionService.kt`, Mac `Quic/CastController.swift` (ses isteği).
+**Dosyalar.** `quic/AudioCapture.kt`, `quic/CaptureService.kt`, Mac `Quic/CastController.swift` (ses isteği).
 
 **Testler (beklenen sonuç).** Birim: 20 ms blok bölücü (verilen PCM akışı tam 960 örnekli bloklara bölünür, artık bir sonrakine taşınır). Cihaz: ses isteği onay penceresini açar; ekran yansıtma açıkken ikinci onay istenmez; `RECORD_AUDIO` reddedilince anlaşılır mesaj.
 
@@ -1301,9 +1482,9 @@ yalnız LAN'da çalışır; Faz 3/4 pipeline'larını kullanır. Büyüklük: **
 **Yapılacaklar.**
 1. Akış: Mac `q.req {kind:"cam"}` → Android bildirimi → kullanıcı dokunur → şeffaf activity `camera` (5b'de `microphone`) tipli foreground service'i başlatır ve kapanır.
 2. Manifest: `FOREGROUND_SERVICE_CAMERA`, `FOREGROUND_SERVICE_MICROPHONE`, `CAMERA`, `RECORD_AUDIO` (çalışma zamanı izinleri lazily, `blocked` açıklamasıyla).
-3. Servis kararı Faz 3.1'deki `MediaSessionService`'e uyar (ya da ayrı servis, orada verilen karara göre).
+3. Servis kararı Faz 3.1'deki `CaptureService`'e uyar (ya da ayrı servis, orada verilen karara göre).
 
-**Dosyalar.** `quic/CamLaunchActivity.kt`, `AndroidManifest.xml`, `quic/MediaSessionService.kt`.
+**Dosyalar.** `quic/CamLaunchActivity.kt`, `AndroidManifest.xml`, `quic/CaptureService.kt`.
 
 **Testler (beklenen sonuç).** Cihaz: bildirim dokunuşu kamera servisini başlatır; izin reddi/`blocked` anlaşılır mesajla biter; bildirim dokunulmazsa Mac zaman aşımı mesajı gösterir; servis oturum bitince durur. `bun run lint` ve JVM testleri geçer.
 

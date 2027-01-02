@@ -12,6 +12,87 @@ enum QuicKind: String, Sendable, Equatable {
 
 enum QuicRejectReason: String, Sendable, Equatable { case relay, busy, denied, unsupported, timeout }
 
+enum VideoCodec: String, CaseIterable, Sendable { case h264, hevc }
+
+/// What the side that wants to see a picture asks for (stage 3.3), inside the `q.req` of a video kind. A wish, not a demand: the phone has the last
+/// word. Every field is optional on the wire and an unusable one takes its default, so a wish never spoils a request.
+struct VideoWish: Equatable, Sendable {
+    /// Best first, never empty.
+    var codecs: [VideoCodec] = [.h264]
+    var fps = 60
+    /// The SHORT side in pixels: 1080 is "1080p" whichever way the phone is held.
+    var maxRes = 1080
+    /// The most the picture may take, in kbit/s; nil = what such a picture typically takes. (stage 3.5)
+    var maxKbps: Int?
+    /// True: the above are the most, and the phone goes below them when the link is slow. False: exactly that.
+    var adapt = true
+
+    /// The line on the session stream that changes the wish while the picture is shown. Canonical: see the `wish` vectors.
+    var line: String { Self.lineStart + "{" + fields.map { "\"\($0.key)\":\($0.value)" }.joined(separator: ",") + "}" }
+
+    /// In alphabetical order; `adapt` only when it is off, `max_kbps` only when it is given.
+    fileprivate var fields: [(key: String, value: String)] {
+        var fields: [(key: String, value: String)] = adapt ? [] : [("adapt", "false")]
+        fields.append(("codecs", "[" + codecs.map { "\"\($0.rawValue)\"" }.joined(separator: ",") + "]"))
+        fields.append(("fps", "\(fps)"))
+        if let maxKbps { fields.append(("max_kbps", "\(maxKbps)")) }
+        fields.append(("max_res", "\(maxRes)"))
+        return fields
+    }
+
+    fileprivate static let lineStart = "WISH "
+    static let maxKbpsRange = 300 ... 50_000
+
+    /// 12 Mbit/s for 1080 at 60 (phase 0 measured with that), in proportion to the area and the frame rate.
+    static func typicalKbps(maxRes: Int, fps: Int) -> Int {
+        let reference = 1080 * 1080 * 60
+        return min(max((12_000 * maxRes * maxRes * fps + reference / 2) / reference, maxKbpsRange.lowerBound), maxKbpsRange.upperBound)
+    }
+
+    static let fpsRange = 1 ... 120
+    static let maxResRange = 240 ... 4320
+    static let kinds: Set<QuicKind> = [.cast, .cam]
+}
+
+extension VideoWish {   // here, so that the struct keeps its memberwise initializer
+    /// A line of the session stream; nil when it is no wish. The phone reads it; here it keeps the two sides' vectors the same.
+    init?(line: String) {
+        guard line.hasPrefix(Self.lineStart), line.utf8.count <= QuicControl.maxActionBytes,
+              let o = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(Self.lineStart.count).utf8)) as? [String: Any] else { return nil }
+        self = QuicControl.videoWish(o)
+    }
+}
+
+/// What the phone says about its picture while it is shown (stage 3.7): the line `STATE {…}` on the session stream. Every field is optional and says
+/// nothing when it is missing. Which app is shared is never said. Canonical: see the `cast_state` vectors.
+struct CastState: Equatable, Sendable {
+    /// Why the sharing is about to end, when it is not the user's own stop. Right before the end.
+    enum End: String, Sendable { case screenOff = "screen_off", failed }
+
+    /// False: the one app that is shared is not on the phone's screen right now.
+    var visible: Bool?
+    var end: End?
+
+    private static let lineStart = "STATE "
+
+    /// As the phone writes it; here it keeps the two sides' vectors the same.
+    var line: String {
+        let fields = [end.map { "\"end\":\"\($0.rawValue)\"" }, visible.map { "\"visible\":\($0)" }].compactMap { $0 }
+        return Self.lineStart + "{" + fields.joined(separator: ",") + "}"
+    }
+}
+
+extension CastState {
+    /// nil when it is no such line.
+    init?(line: String) {
+        guard line.hasPrefix(Self.lineStart), line.utf8.count <= QuicControl.maxActionBytes,
+              let o = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(Self.lineStart.count).utf8)) as? [String: Any] else { return nil }
+        // `as? Bool` alone would take the number 0 for a no.
+        visible = (o["visible"] as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil }
+        end = (o["end"] as? String).flatMap(End.init)
+    }
+}
+
 /// The Mac's answer to a request: where to connect (`port`), which certificate to pin (`fp`) and the one-time session token (`tok`).
 struct QuicOffer: Equatable, Sendable {
     let sid: String
@@ -21,7 +102,7 @@ struct QuicOffer: Equatable, Sendable {
 }
 
 enum QuicAction: Equatable, Sendable {
-    case request(sid: String, kind: QuicKind)
+    case request(sid: String, kind: QuicKind, video: VideoWish? = nil)
     case accept(sid: String)
     case offer(QuicOffer)
     case reject(sid: String, reason: QuicRejectReason)
@@ -29,7 +110,7 @@ enum QuicAction: Equatable, Sendable {
 
     var sid: String {
         switch self {
-        case let .request(sid, _), let .accept(sid), let .reject(sid, _), let .end(sid): return sid
+        case let .request(sid, _, _), let .accept(sid), let .reject(sid, _), let .end(sid): return sid
         case let .offer(offer): return offer.sid
         }
     }
@@ -63,7 +144,7 @@ enum QuicControl {
         case "q.req":
             guard let sid = sid(object) else { return .invalid("sid") }
             guard let kind = kind(object, allowEcho: allowEcho) else { return .invalid("kind") }
-            return .action(.request(sid: sid, kind: kind))
+            return .action(.request(sid: sid, kind: kind, video: videoWish(object, kind)))
         case "q.accept":
             guard let sid = sid(object) else { return .invalid("sid") }
             return .action(.accept(sid: sid))
@@ -89,8 +170,11 @@ enum QuicControl {
     /// phone write the same bytes for the same action. A session id is lower-cased. Callers pass validated values.
     static func encode(_ action: QuicAction) -> String {
         switch action {
-        case let .request(sid, kind):
+        case let .request(sid, kind, nil):
             return #"{"a":"q.req","kind":"\#(kind.rawValue)","sid":"\#(sid.lowercased())"}"#
+        case let .request(sid, kind, video?):
+            let fields = video.fields + [("a", "\"q.req\""), ("kind", "\"\(kind.rawValue)\""), ("sid", "\"\(sid.lowercased())\"")]
+            return "{" + fields.sorted { $0.key < $1.key }.map { "\"\($0.key)\":\($0.value)" }.joined(separator: ",") + "}"
         case let .accept(sid):
             return #"{"a":"q.accept","sid":"\#(sid.lowercased())"}"#
         case let .offer(o):
@@ -123,13 +207,35 @@ enum QuicControl {
     }
 
     /// A JSON integer literal 1024...65535. Not a boolean, not a float (`53125.0` and `5.3125e4` are floats), not a string.
-    private static func port(_ o: [String: Any]) -> Int? {
-        guard let n = o["port"] as? NSNumber,
+    private static func port(_ o: [String: Any]) -> Int? { integer(o, "port", 1024 ... 65535) }
+
+    private static func integer(_ o: [String: Any], _ key: String, _ range: ClosedRange<Int>) -> Int? {
+        guard let n = o[key] as? NSNumber,
               CFGetTypeID(n) != CFBooleanGetTypeID(),
               !CFNumberIsFloatType(n) else { return nil }
         let d = n.doubleValue
-        guard d >= 1024, d <= 65535, d == d.rounded() else { return nil }
+        guard d >= Double(range.lowerBound), d <= Double(range.upperBound), d == d.rounded() else { return nil }
         return Int(d)
+    }
+
+    /// Nil for a kind without a picture, and when none of the fields is there: the defaults are then the receiver's to take.
+    private static func videoWish(_ o: [String: Any], _ kind: QuicKind) -> VideoWish? {
+        VideoWish.kinds.contains(kind) && ["codecs", "fps", "max_res", "max_kbps", "adapt"].contains { o[$0] != nil } ? videoWish(o) : nil
+    }
+
+    fileprivate static func videoWish(_ o: [String: Any]) -> VideoWish {
+        var wish = VideoWish()
+        var codecs: [VideoCodec] = []
+        for case let raw as String in o["codecs"] as? [Any] ?? [] {
+            if let codec = VideoCodec(rawValue: raw), !codecs.contains(codec) { codecs.append(codec) }
+        }
+        if !codecs.isEmpty { wish.codecs = codecs }
+        if let fps = integer(o, "fps", VideoWish.fpsRange) { wish.fps = fps }
+        if let maxRes = integer(o, "max_res", VideoWish.maxResRange) { wish.maxRes = maxRes }
+        wish.maxKbps = integer(o, "max_kbps", VideoWish.maxKbpsRange)
+        // `as? Bool` would take the numbers 0 and 1 as well.
+        if let adapt = o["adapt"] as? NSNumber, CFGetTypeID(adapt) == CFBooleanGetTypeID() { wish.adapt = adapt.boolValue }
+        return wish
     }
 
     /// Exactly 64 lower-case hex characters (the SHA-256 of the Mac's certificate).

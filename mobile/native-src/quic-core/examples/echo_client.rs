@@ -23,6 +23,7 @@
 //!                `(i*31+7)%251`, --id (default 0a1b2c3d), --name (default test.bin), --expect ok|<code> (default ok; a code is one of
 //!                space busy bad-id write too-many bad-header size: the Mac must refuse with exactly that). Prints `have=<n> bytes=<n>` on ok.
 //!   file-many    (stage 2.4) three files at once: the first two headers get a `have`, the third is refused `too-many`; the first two then finish `ok`
+//!   frame-cut  three encoded frames, the second taken back half way (stage 3.4): the Mac asks for a key frame within a second
 //!   file-cut     (stage 2.4) sends half of --size N (default 8 MiB) and then closes the CONNECTION (not the stream): the Mac must keep what it got
 //!                (a `.qpart` to resume from), free its slot and save nothing
 //!   file-stall   (stage 2.4) --size N (default 1 MiB): header, a third of the body, then NOTHING for --wait SECS (default 5), then the rest: the
@@ -41,12 +42,14 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use quic_core::channel::QuicChannel;
 use quic_core::file::{
     classify_incoming, encode_header, message_length, parse_have, parse_result, pattern_byte, receive_file, refuse, send_file, FinalResult, HaveResult, Header, Incoming, PatternReader,
     ReceiveError, Refusal, SendError, WireError,
 };
 use quic_core::params::decode_token;
 use quic_core::pin::{client_config, parse_fingerprint_hex, FINGERPRINT_LEN, SERVER_NAME};
+use quic_core::video::{encode_header as encode_frame_header, FrameHeader, Picture, VideoCodec, KEY_REQUEST};
 use tokio::time::timeout;
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -555,6 +558,39 @@ async fn file_many(args: &Args) -> Res<String> {
     Ok("two accepted and finished, the third refused too-many".into())
 }
 
+/// A frame that is taken back half way (stage 3.4): the Mac must not hand it on, must ask for a key frame within a second, and go on with that one.
+async fn frame_cut(args: &Args) -> Res<String> {
+    let (addr, fp, tok) = need(args)?;
+    let mut s = authenticate(addr, &fp, &tok).await?;
+    let picture = Picture { codec: VideoCodec::H264, width: 1080, height: 2340 };
+    let head = |frame_no, key: bool| encode_frame_header(&FrameHeader { channel: QuicChannel::Screen, frame_no, pts_us: 1, length: 50_000, picture: key.then_some(picture) });
+    for (frame_no, key, bytes) in [(0, true, 50_000), (1, false, 20_000), (2, false, 50_000)] {
+        let mut stream = s.conn.open_uni().await?;
+        stream.write_all(&head(frame_no, key)).await?;
+        stream.write_all(&vec![frame_no as u8; bytes]).await?;
+        if bytes < 50_000 {
+            tokio::time::sleep(Duration::from_millis(50)).await; // let the half cross first
+            stream.reset(1u32.into())?;
+        } else {
+            stream.finish()?;
+        }
+    }
+    let sent = Instant::now();
+    let asked = timeout(Duration::from_secs(1), read_line(&mut s.recv, &mut s.lines)).await??;
+    if asked != KEY_REQUEST {
+        return Err(format!("the Mac said {asked:?}").into());
+    }
+    let after = sent.elapsed().as_millis();
+    let mut stream = s.conn.open_uni().await?;
+    stream.write_all(&head(3, true)).await?;
+    stream.write_all(&[3; 50_000]).await?;
+    stream.finish()?;
+    let _ = timeout(Duration::from_secs(5), stream.stopped()).await?;
+    let _ = timeout(Duration::from_secs(10), read_line(&mut s.recv, &mut s.lines)).await; // END
+    shutdown(&s.conn, &s.endpoint, 0, b"").await;
+    Ok(format!("asked for a key frame after {after} ms"))
+}
+
 async fn file_cut(args: &Args) -> Res<String> {
     let (addr, fp, tok) = need(args)?;
     let size = args.size.unwrap_or(8 * 1_048_576);
@@ -661,6 +697,7 @@ fn main() -> ExitCode {
             "file-many" => file_many(&args).await,
             "file-short" => file_short(&args).await,
             "file-cut" => file_cut(&args).await,
+            "frame-cut" => frame_cut(&args).await,
             "file-stall" => file_stall(&args).await,
             "recv" => recv(&args).await,
             other => Err(format!("unknown scenario {other}").into()),

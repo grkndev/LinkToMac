@@ -367,7 +367,7 @@ struct MediaPanelRow: View {
                 MediaVolume(client: client, track: track, iconSize: 12, barHeight: 3, spacing: 8)
             }
             .padding(14)
-            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(M3.surfaceContainer))
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(M3.surfaceContainer))
         }
     }
 }

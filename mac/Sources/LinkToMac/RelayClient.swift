@@ -39,6 +39,9 @@ final class RelayClient {
     /// The one gate for anything that needs QUIC: the phone is on the LAN-direct link AND speaks `q1`. (The UI uses it from stage 1.8.)
     var quicAvailable: Bool { peerCaps.quicAvailable(onLan: lanPeerConnected) }
 
+    /// The phone's screen on this Mac, set once by `QuicService`; here so that the pages reach it.
+    var cast: CastController?
+
     /// Most recent clipboard text received from the peer (decrypted via `ClipCodec`).
     private(set) var lastClip: String?
 
@@ -1068,6 +1071,9 @@ final class RelayClient {
         pasteboard?.write(text)
         lastClip = text
     }
+
+    /// The phone's screen, copied in its window (stage 3.6). Goes to this Mac's clipboard only: the phone has it already.
+    func copyPhoneScreen(_ png: Data) { pasteboard?.writeImage(png, mime: "image/png") }
 
     func clearClipHistory() { clipHistory.removeAll() }
 

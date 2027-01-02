@@ -22,9 +22,9 @@
 - [ ] Send folders from the phone's **share sheet** — Android's share sheet never offers a folder, so today a folder goes through the Files screen's picker only.
 - [x] Gate the Mac's `linktomac://send` URL scheme — the URL no longer names a file: the Finder Share extension records the path in its own sandbox container and the URL carries a one-shot id (`ShareHandoff`), so opening it from anywhere else sends nothing. To check on the next Developer-ID build (the extension doesn't run ad-hoc): share a file from Finder, then `open "linktomac://send?path=/etc/hosts"` must send nothing.
 - [ ] Direct link on the phone's own Mobile Hotspot: files, clipboard and notifications without the relay and without mobile data (built, phase 2b of the QUIC plan; its general test has passed; ships in 0.14.0-beta.2).
-- [ ] Mac menu bar during a file transfer (next Mac update): the icon turns into a circular progress ring that shows how far the transfer is, and the panel keeps its usual content with the transfer as an extra section, instead of showing only the transfer.
+- [ ] Mac menu bar during a file transfer: the icon turns into a circular progress ring, and the panel keeps its usual content with the transfer as an extra section (built, with a calmer panel layout; in 0.14.0-beta.3).
 - [ ] Send without a shared network, AirDrop / Quick Share style: the phone opens a temporary network for the transfer and the Mac joins it. Needs its own spike first (joining takes the Mac off its Wi-Fi); Apple's AWDL is not open to other devices, so this would be our own link, not AirDrop.
 - [ ] FCM push-wake for minimum background battery — while the Mac is offline, drop the persistent relay socket (no idle ping all day) and let a high-priority push wake the phone when the Mac reconnects. Only way to reach ~0 idle battery; relay-path only (not LAN). Big lift: GMS/FCM dependency + the relay must be able to push.
-- [ ] Mirror your Android screen to Mac
+- [ ] Mirror your Android screen to Mac (built, phase 3 of the QUIC plan: the whole screen or a single app in a window, quality that follows the network; watching only, no sound; in 0.14.0-beta.3).
 - [ ] Access Phone Gallery from Mac
 - [ ] Make Call from Mac (Review your call history, search contacts, or dial to make calls—from your Mac.)

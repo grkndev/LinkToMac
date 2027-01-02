@@ -33,44 +33,25 @@ struct DropOverlay: View {
     }
 }
 
-/// The menu panel's drop state: a tinted zone to drop on and, under it, the batch in flight.
+/// The menu panel while a drag hovers: a tinted zone to drop on and, under it, the batch in flight (a drop joins it).
 struct PanelDropContent: View {
     let phoneName: String
-    let targeted: Bool
     let outgoing: BatchProgress?
 
     var body: some View {
-        VStack(spacing: 12) {
-            if targeted || outgoing == nil {
-                VStack(spacing: 10) {
-                    Circle().fill(M3.primary).frame(width: 52, height: 52)
-                        .overlay(Image(systemName: "arrow.down").font(.system(size: 24, weight: .medium))
-                            .foregroundStyle(M3.onPrimary))
-                    Text("Drop to send to \(phoneName)").font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(M3.onSurface).multilineTextAlignment(.center)
-                    Text("Opens by itself while you drag").font(.system(size: 12)).foregroundStyle(M3.onSurfaceVariant)
-                }
-                .frame(maxWidth: .infinity).frame(height: 204)
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(M3.primaryContainer.opacity(0.55)))
+        VStack(spacing: 8) {
+            VStack(spacing: 10) {
+                Circle().fill(M3.primary).frame(width: 52, height: 52)
+                    .overlay(Image(systemName: "arrow.down").font(.system(size: 24, weight: .medium))
+                        .foregroundStyle(M3.onPrimary))
+                Text("Drop to send to \(phoneName)").font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(M3.onSurface).multilineTextAlignment(.center)
+                Text("Opens by itself while you drag").font(.system(size: 12)).foregroundStyle(M3.onSurfaceVariant)
             }
-            if let outgoing {
-                VStack(spacing: 8) {
-                    HStack {
-                        Text("Sending \(outgoing.currentName)").font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(M3.onSurface).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 8)
-                        Text(Self.detail(outgoing)).font(.system(size: 12.5)).foregroundStyle(M3.onSurfaceVariant).monospacedDigit()
-                    }
-                    DSProgressBar(fraction: outgoing.overallFraction, height: 4)
-                }
-            }
+            .frame(maxWidth: .infinity).frame(height: 204)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(M3.primaryContainer.opacity(0.55)))
+            if let outgoing { PanelTransferCard(batch: outgoing) }
         }
-    }
-
-    private static func detail(_ b: BatchProgress) -> String {
-        let pct = Int((b.overallFraction * 100).rounded())
-        let base = b.count > 1 ? "\(b.index) / \(b.count) · \(pct)%" : "\(pct)%"
-        return b.waitingLabel.map { "\(base) · \($0)" } ?? base
     }
 }
 

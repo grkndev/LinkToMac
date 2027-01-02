@@ -21,6 +21,8 @@ use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+/// How much may be on its way before the first acknowledgement.
+const INITIAL_WINDOW: u64 = 256 * 1024;
 /// The ALPN protocol id of the Link To Mac data plane. Version changes bump the suffix.
 pub const ALPN: &[u8] = b"ltm/1";
 
@@ -179,6 +181,11 @@ pub fn client_config_with_flag(expected: &[u8]) -> Result<(quinn::ClientConfig, 
 
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    // The usual start (14 KB) is for the open internet. This link is one Wi-Fi, and the first thing on it is a key frame of 100 KB and more, which took
+    // seconds with the usual start (seen on the phone, stage 3.5).
+    let mut cubic = quinn::congestion::CubicConfig::default();
+    cubic.initial_window(INITIAL_WINDOW);
+    transport.congestion_controller_factory(Arc::new(cubic));
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().map_err(|_| PinError::Config)?));
     config.transport_config(Arc::new(transport));
     Ok((config, flag))

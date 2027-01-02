@@ -23,6 +23,8 @@ struct SettingsRoot: View {
                 .tabItem { Label("Notifications", systemImage: "bell") }
             MediaSettingsTab(appearance: appearance)
                 .tabItem { Label("Media", systemImage: "music.note") }
+            ScreenSettingsTab(settings: quic.cast.settings)
+                .tabItem { Label("Screen", systemImage: "iphone") }
             SecuritySettingsTab(client: client, proximity: proximity)
                 .tabItem { Label("Security", systemImage: "lock") }
             ConnectionSettingsTab(client: client, onApplyLan: onApplyLan)
@@ -242,6 +244,36 @@ private struct MediaSettingsTab: View {
                 }
                 .opacity(appearance.showMedia ? 1 : 0.45)
                 .allowsHitTesting(appearance.showMedia)
+            }
+        }
+    }
+}
+
+// MARK: - Screen
+
+/// How the phone's screen should look on this Mac (QUIC plan, stage 3.5). A change applies at once, also to a picture that is being shown.
+struct ScreenSettingsTab: View {
+    @Bindable var settings: CastSettings
+
+    var body: some View {
+        SettingsPage(height: 330) {
+            DSSection(title: "Your phone's screen on this Mac") {
+                DSRow(label: "Adapt to the network",
+                      note: settings.adapt ? "When the connection is slow the picture gets simpler, then sharp again."
+                                           : "Always as chosen below. On a slow connection the picture will jump.", divider: false) {
+                    DSSwitch(isOn: $settings.adapt)
+                }
+            }
+            DSSection(title: settings.adapt ? "At most" : "Always") {
+                DSRow(label: "Resolution", divider: false) {
+                    DSSegmented(selection: $settings.resolution, options: CastSettings.Resolution.allCases, label: { $0.label })
+                }
+                DSRow(label: "Frame rate") {
+                    DSSegmented(selection: $settings.frameRate, options: CastSettings.FrameRate.allCases, label: { $0.label })
+                }
+                DSRow(label: "Quality", note: "Higher needs more of your Wi-Fi.") {
+                    DSSegmented(selection: $settings.quality, options: CastSettings.Quality.allCases, label: { $0.label })
+                }
             }
         }
     }

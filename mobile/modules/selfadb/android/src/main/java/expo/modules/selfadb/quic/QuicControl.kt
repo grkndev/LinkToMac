@@ -17,13 +17,93 @@ enum class QuicRejectReason(val wire: String) {
   RELAY("relay"), BUSY("busy"), DENIED("denied"), UNSUPPORTED("unsupported"), TIMEOUT("timeout"),
 }
 
+enum class VideoCodec(val wire: String) { H264("h264"), HEVC("hevc") }
+
+/**
+ * What the side that wants to see a picture asks for (stage 3.3), inside the `q.req` of a video kind. A wish, not a demand: the phone has the last
+ * word. Every field is optional on the wire and an unusable one takes its default, so a wish never spoils a request.
+ */
+data class VideoWish(
+  /** Best first, never empty. */
+  val codecs: List<VideoCodec> = listOf(VideoCodec.H264),
+  val fps: Int = 60,
+  /** The SHORT side in pixels: 1080 is "1080p" whichever way the phone is held. */
+  val maxRes: Int = 1080,
+  /** The most the picture may take, in kbit/s; null = what such a picture typically takes. (stage 3.5) */
+  val maxKbps: Int? = null,
+  /** True: the above are the most, and the phone goes below them when the link is slow. False: exactly that. */
+  val adapt: Boolean = true,
+) {
+  val kbps: Int get() = maxKbps ?: typicalKbps(maxRes, fps)
+
+  /** What follows `WISH ` on the session stream, and the same fields as inside a `q.req`. Canonical: see the `wish` vectors. */
+  fun line(): String = "$LINE{${fields().joinToString(",") { (key, value) -> "\"$key\":$value" }}}"
+
+  /** In alphabetical order; `adapt` only when it is off, `max_kbps` only when it is given. */
+  internal fun fields(): List<Pair<String, String>> = listOfNotNull(
+    if (adapt) null else "adapt" to "false",
+    "codecs" to codecs.joinToString(",", "[", "]") { "\"${it.wire}\"" },
+    "fps" to "$fps",
+    maxKbps?.let { "max_kbps" to "$it" },
+    "max_res" to "$maxRes",
+  )
+
+  companion object {
+    private const val LINE = "WISH "
+    val MAX_KBPS = 300L..50_000L
+
+    /** 12 Mbit/s for 1080 at 60 (phase 0 measured with that), in proportion to the area and the frame rate. */
+    fun typicalKbps(maxRes: Int, fps: Int): Int {
+      val reference = 1080L * 1080 * 60
+      return ((12_000L * maxRes * maxRes * fps + reference / 2) / reference).coerceIn(MAX_KBPS).toInt()
+    }
+
+    /** A line of the session stream; null when it is no wish. */
+    fun fromLine(line: String): VideoWish? = if (line.startsWith(LINE)) QuicControl.videoWish(line.removePrefix(LINE)) else null
+
+    val FPS = 1L..120L
+    val MAX_RES = 240L..4320L
+    val KINDS = setOf(QuicKind.CAST, QuicKind.CAM)
+  }
+}
+
+/**
+ * What the phone says about its picture while it is shown (stage 3.7): the line `STATE {…}` on the session stream. Every field is optional and says
+ * nothing when it is missing. Which app is shared is never said. Canonical: see the `cast_state` vectors.
+ */
+data class CastState(
+  /** False: the one app that is shared is not on the phone's screen right now. */
+  val visible: Boolean? = null,
+  /** Why the sharing is about to end, when it is not the user's own stop. Right before the end. */
+  val end: End? = null,
+) {
+  enum class End(val wire: String) { SCREEN_OFF("screen_off"), FAILED("failed") }
+
+  fun line(): String = LINE + listOfNotNull(end?.let { "\"end\":\"${it.wire}\"" }, visible?.let { "\"visible\":$it" }).joinToString(",", "{", "}")
+
+  companion object {
+    private const val LINE = "STATE "
+
+    /** The Mac reads it; here it keeps the two sides' vectors the same. Null when it is no such line. */
+    fun fromLine(line: String): CastState? {
+      if (!line.startsWith(LINE) || line.length > QuicControl.MAX_ACTION_BYTES) return null
+      val said = try {
+        JSONObject(line.removePrefix(LINE).also { if (!it.startsWith("{")) return null })
+      } catch (e: org.json.JSONException) {
+        return null
+      }
+      return CastState(said.opt("visible") as? Boolean, End.values().firstOrNull { it.wire == said.opt("end") as? String })
+    }
+  }
+}
+
 /** The Mac's answer to a request: where to connect (`port`), which certificate to pin (`fp`) and the one-time session token (`tok`). */
 data class QuicOffer(val sid: String, val port: Int, val fp: String, val tok: String)
 
 sealed class QuicAction {
   abstract val sid: String
 
-  data class Request(override val sid: String, val kind: QuicKind) : QuicAction()
+  data class Request(override val sid: String, val kind: QuicKind, val video: VideoWish? = null) : QuicAction()
   data class Accept(override val sid: String) : QuicAction()
   data class Offer(val offer: QuicOffer) : QuicAction() {
     override val sid: String get() = offer.sid
@@ -67,7 +147,7 @@ object QuicControl {
       "q.req" -> {
         val sid = sid(o) ?: return QuicParse.Invalid("sid")
         val kind = kind(o, allowEcho) ?: return QuicParse.Invalid("kind")
-        QuicParse.Action(QuicAction.Request(sid, kind))
+        QuicParse.Action(QuicAction.Request(sid, kind, videoWish(o, kind)))
       }
       "q.accept" -> QuicParse.Action(QuicAction.Accept(sid(o) ?: return QuicParse.Invalid("sid")))
       "q.end" -> QuicParse.Action(QuicAction.End(sid(o) ?: return QuicParse.Invalid("sid")))
@@ -94,7 +174,16 @@ object QuicControl {
    * validated values.
    */
   fun encode(action: QuicAction): String = when (action) {
-    is QuicAction.Request -> """{"a":"q.req","kind":"${action.kind.wire}","sid":"${action.sid.lowercase()}"}"""
+    is QuicAction.Request -> {
+      val sid = action.sid.lowercase()
+      when (val v = action.video) {
+        null -> """{"a":"q.req","kind":"${action.kind.wire}","sid":"$sid"}"""
+        else -> {
+          val fields = (v.fields() + listOf("a" to "\"q.req\"", "kind" to "\"${action.kind.wire}\"", "sid" to "\"$sid\"")).sortedBy { it.first }
+          fields.joinToString(",", "{", "}") { (key, value) -> "\"$key\":$value" }
+        }
+      }
+    }
     is QuicAction.Accept -> """{"a":"q.accept","sid":"${action.sid.lowercase()}"}"""
     is QuicAction.Offer -> {
       val o = action.offer
@@ -126,13 +215,39 @@ object QuicControl {
   }
 
   /** A JSON integer literal 1024..65535. Not a boolean, not a float (`53125.0` and `5.3125e4` are floats), not a string. */
-  private fun port(o: JSONObject): Int? {
-    val n = when (val v = o.opt("port")) {
+  private fun port(o: JSONObject): Int? = integer(o, "port", 1024L..65535L)
+
+  private fun integer(o: JSONObject, key: String, range: LongRange): Int? {
+    val n = when (val v = o.opt(key)) {
       is Int -> v.toLong()
       is Long -> v
       else -> return null
     }
-    return if (n in 1024L..65535L) n.toInt() else null
+    return if (n in range) n.toInt() else null
+  }
+
+  /** Null for a kind without a picture, and when none of the fields is there: the defaults are then the receiver's to take. */
+  private fun videoWish(o: JSONObject, kind: QuicKind): VideoWish? =
+    if (kind in VideoWish.KINDS && listOf("codecs", "fps", "max_res", "max_kbps", "adapt").any(o::has)) videoWish(o) else null
+
+  /** The object of a `WISH` line; null when it is none. */
+  internal fun videoWish(json: String): VideoWish? = try {
+    if (json.startsWith("{") && json.length <= MAX_ACTION_BYTES) videoWish(JSONObject(json)) else null
+  } catch (e: org.json.JSONException) {
+    null
+  }
+
+  private fun videoWish(o: JSONObject): VideoWish {
+    val default = VideoWish()
+    val asked = o.optJSONArray("codecs")
+    val codecs = (0 until (asked?.length() ?: 0)).mapNotNull { i -> VideoCodec.values().firstOrNull { it.wire == asked?.opt(i) as? String } }.distinct()
+    return VideoWish(
+      codecs = codecs.ifEmpty { default.codecs },
+      fps = integer(o, "fps", VideoWish.FPS) ?: default.fps,
+      maxRes = integer(o, "max_res", VideoWish.MAX_RES) ?: default.maxRes,
+      maxKbps = integer(o, "max_kbps", VideoWish.MAX_KBPS),
+      adapt = o.opt("adapt") as? Boolean ?: default.adapt,
+    )
   }
 
   /** Exactly 64 lower-case hex characters (the SHA-256 of the Mac's certificate). */

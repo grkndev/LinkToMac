@@ -2,6 +2,8 @@ package expo.modules.selfadb
 
 import expo.modules.selfadb.quic.ConnectRefusal
 import expo.modules.selfadb.quic.ConnectResult
+import expo.modules.selfadb.quic.EncoderConfig
+import expo.modules.selfadb.quic.FrameSink
 import expo.modules.selfadb.quic.QuicAction
 import expo.modules.selfadb.quic.QuicChannel
 import expo.modules.selfadb.quic.QuicError
@@ -15,6 +17,9 @@ import expo.modules.selfadb.quic.QuicFileStream
 import expo.modules.selfadb.quic.QuicSession
 import expo.modules.selfadb.quic.SendStart
 import expo.modules.selfadb.quic.QuicTransport
+import expo.modules.selfadb.quic.VideoCodec
+import expo.modules.selfadb.quic.VideoSender
+import expo.modules.selfadb.quic.VideoWish
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -48,6 +53,11 @@ class QuicManagerTest {
     override fun openUni(handle: Long, channel: QuicChannel): Long? { calls += "openUni:$handle:${channel.typeId}"; return 11L }
     override fun streamWrite(handle: Long, id: Long, bytes: ByteArray): Boolean { calls += "streamWrite:$handle:$id"; return true }
     override fun streamFinish(handle: Long, id: Long): Boolean { calls += "streamFinish:$handle:$id"; return true }
+    override fun sendFrame(handle: Long, channel: QuicChannel, data: java.nio.ByteBuffer, ptsUs: Long, config: EncoderConfig?): Boolean {
+      calls += "sendFrame:$handle:${channel.typeId}:${data.remaining()}:$ptsUs:${config?.let { "${it.codec.wire} ${it.width}x${it.height}" } ?: "-"}"
+      return true
+    }
+    override fun limitVideo(handle: Long, wish: VideoWish): Boolean { calls += "limit:$handle:${wish.maxRes}:${wish.fps}:${wish.kbps}:${wish.adapt}"; return true }
     var fileDecideResult = true
     override fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean { calls += "fileDecide:$handle:$key:$have:$fd:$err"; return fileDecideResult }
     override fun fileFinish(handle: Long, key: Long, err: Int): Boolean { calls += "fileFinish:$handle:$key:$err"; return true }
@@ -69,7 +79,9 @@ class QuicManagerTest {
     override fun cancel() { scheduledDelay = null; task = null }
   }
 
-  private class Rig(val transport: FakeTransport = FakeTransport(), kinds: Set<QuicKind> = setOf(QuicKind.ECHO, QuicKind.FILE)) {
+  private class Rig(
+    val transport: FakeTransport = FakeTransport(), kinds: Set<QuicKind> = setOf(QuicKind.ECHO, QuicKind.FILE), consent: Set<QuicKind> = emptySet(),
+  ) {
     var clock = 1_000L
     var lanHost: String? = "192.168.1.10"
     var onLan = true
@@ -84,6 +96,7 @@ class QuicManagerTest {
       onLan = { onLan },
       supportedKinds = kinds,
       autoAcceptKinds = kinds,
+      consentKinds = consent,
       log = { logs += it },
       post = { it.run() },
       ticker = ticker,
@@ -282,6 +295,86 @@ class QuicManagerTest {
     rig.transport.events!!.onPeerEnded()
     assertEquals(QuicSession.State.Ended(QuicSession.End.PeerEnded), rig.manager.state)
     assertEquals(before, rig.sent.size)
+    assertEquals("close:7:0", rig.transport.calls.last())
+  }
+
+  // ---- the screen's frames (stage 3.4) ----
+
+  private val portrait = EncoderConfig(VideoCodec.H264, 1080, 2340, 60, 12_000_000)
+
+  @Test fun framesGoOutOnlyWhileASessionIsOpenAndOnlyAKeyFrameSaysItsSize() {
+    val rig = Rig()
+    val seen = mutableListOf<String>()
+    val meter = object : FrameSink {
+      override fun onConfig(config: EncoderConfig) { seen += "config" }
+      override fun onFrame(data: java.nio.ByteBuffer, ptsUs: Long, key: Boolean) { seen += "$ptsUs" }
+    }
+    val sender = VideoSender({ data, ptsUs, config -> rig.manager.sendFrame(data, ptsUs, config) }, also = meter)
+    val frame = java.nio.ByteBuffer.allocateDirect(10).apply { position(2); limit(7) }
+    sender.onConfig(portrait)
+    sender.onFrame(frame, 1, true)
+    assertTrue(rig.transport.calls.none { it.startsWith("sendFrame") })
+    connected(connecting(rig))
+    sender.onFrame(frame, 2, true)
+    sender.onFrame(frame, 3, false)
+    sender.onConfig(portrait.copy(width = 2340, height = 1080))
+    sender.onFrame(frame, 4, true)
+    assertEquals(
+      listOf("sendFrame:7:2:5:2:h264 1080x2340", "sendFrame:7:2:5:3:-", "sendFrame:7:2:5:4:h264 2340x1080"),
+      rig.transport.calls.filter { it.startsWith("sendFrame") },
+    )
+    assertEquals(listOf("config", "1", "2", "3", "config", "4"), seen)
+  }
+
+  @Test fun aWantedKeyFrameReachesTheEncoderAndFramesLeftOutAreLoggedOnce() {
+    val rig = connected()
+    var wanted = 0
+    rig.manager.onKeyFrameWanted = { wanted++ }
+    val events = rig.transport.events!!
+    events.onKeyFrameWanted(0) // the Mac just asks
+    assertTrue(rig.logs.none { it.startsWith("video:") })
+    events.onKeyFrameWanted(12)
+    events.onKeyFrameWanted(12) // asked again: nothing new was left out
+    events.onKeyFrameWanted(20)
+    assertEquals(4, wanted)
+    assertEquals(listOf("video: the link fell behind, 12 frames left out", "video: the link fell behind, 8 frames left out"), rig.logs.filter { it.startsWith("video:") })
+  }
+
+  /** The Mac asked for the screen, the user agreed, the session is open. */
+  private fun casting(wish: VideoWish?): Rig {
+    val rig = Rig(consent = setOf(QuicKind.CAST))
+    val sid = "223e4567-e89b-12d3-a456-426614174000"
+    rig.manager.handle(QuicAction.Request(sid, QuicKind.CAST, wish))
+    rig.manager.userAnswered(true)
+    rig.manager.handle(offerFor(sid))
+    rig.transport.events!!.onConnected()
+    return rig
+  }
+
+  @Test fun thePictureFollowsTheMacsWishAndWhatTheLinkCarries() {
+    val rig = casting(VideoWish(codecs = listOf(VideoCodec.HEVC), fps = 30, maxKbps = 4000))
+    val told = mutableListOf<VideoWish>()
+    rig.manager.onEncodeAs = { told += it }
+    assertEquals(listOf("limit:7:1080:30:4000:true"), rig.transport.calls.filter { it.startsWith("limit") })
+    rig.transport.events!!.onEncodeAs(1500, 30, 720)
+    assertEquals(VideoWish(codecs = listOf(VideoCodec.HEVC), fps = 30, maxRes = 720, maxKbps = 1500), told.single())
+    rig.transport.events!!.onSessionLine(VideoWish(maxRes = 720, adapt = false).line())
+    rig.transport.events!!.onSessionLine("SOMETHING NEW")
+    assertEquals(listOf("limit:7:1080:30:4000:true", "limit:7:720:60:5333:false"), rig.transport.calls.filter { it.startsWith("limit") })
+  }
+
+  @Test fun aWishInAnotherKindOfSessionIsNoWish() {
+    val rig = connected()
+    rig.transport.events!!.onSessionLine(VideoWish().line())
+    assertTrue(rig.transport.calls.none { it.startsWith("limit") })
+  }
+
+  @Test fun aMacThatTakesNoMoreFramesEndsTheSession() {
+    val rig = connected()
+    rig.transport.events!!.onClosed(QuicError.NoCredit.code)
+    assertEquals(QuicSession.State.Ended(QuicSession.End.Failed(QuicError.NoCredit)), rig.manager.state)
+    assertTrue(rig.logs.contains("quic: the Mac takes no more frames"))
+    assertTrue("a `q.end` would read as: stopped on your phone", rig.sent.none { it is QuicAction.End })
     assertEquals("close:7:0", rig.transport.calls.last())
   }
 
@@ -652,5 +745,99 @@ class QuicManagerTest {
     rig.manager.cancelFile(1L)
     val log = rig.logs.joinToString("\n")
     for (secret in listOf("payroll", "Secret", "0a1b2c3d", "xlsx")) assertFalse("the log must not hold $secret", log.contains(secret))
+  }
+
+  // ---- the Mac asks for the screen (stage 3.2) ----
+
+  private class CastRig {
+    var clock = 0L
+    val sent = mutableListOf<QuicAction>()
+    val logs = mutableListOf<String>()
+    val told = mutableListOf<String>()
+    val waiting = mutableListOf<Pair<Long, Runnable>>()
+    val transport = FakeTransport()
+    val manager = QuicManager(
+      transport = transport, sendAction = { sent += it }, lanHost = { "192.168.1.10" }, onLan = { true },
+      supportedKinds = setOf(QuicKind.FILE), autoAcceptKinds = setOf(QuicKind.FILE), consentKinds = setOf(QuicKind.CAST),
+      log = { logs += it }, post = { it.run() }, ticker = ManualTicker(), now = { clock }, later = { ms, task -> waiting += ms to task },
+    ).also {
+      it.onAskUser = { kind -> told += "ask:${kind.wire}" }
+      it.onStopAsking = { told += "stop" }
+      it.onCastEnded = { told += "ended" }
+      it.onCastConnected = { wish -> told += "picture:${wish.codecs.joinToString { c -> c.wire }}@${wish.fps}/${wish.maxRes}" }
+    }
+  }
+
+  private val castSid = "00000000-0000-4000-8000-0000000000ca"
+
+  @Test fun theUserIsAskedOnceAndTheYesOpensTheSession() {
+    val rig = CastRig()
+    rig.manager.handle(QuicAction.Request(castSid, QuicKind.CAST))
+    assertEquals(listOf("ask:cast"), rig.told)
+    assertTrue(rig.sent.isEmpty())
+    var late = false
+    rig.manager.userAnswered(true) { late = true }
+    assertEquals(listOf<QuicAction>(QuicAction.Accept(castSid)), rig.sent)
+    assertFalse(late)
+    rig.manager.handle(offerFor(castSid))
+    rig.transport.events!!.onConnected()
+    assertEquals(listOf("ask:cast", "stop", "picture:h264@60/1080"), rig.told)
+    assertEquals(QuicSession.State.Connected, rig.manager.state)
+    assertTrue("a file travels on the open share", rig.manager.ensureFileSession(0))
+  }
+
+  @Test fun theMacsWishReachesTheEncoderAndOnlyOnce() {
+    val rig = CastRig()
+    rig.manager.handle(QuicAction.Request(castSid, QuicKind.CAST, VideoWish(listOf(VideoCodec.HEVC), fps = 30, maxRes = 720)))
+    rig.manager.userAnswered(true)
+    rig.manager.handle(offerFor(castSid))
+    assertFalse("nothing to draw for before the session is open", rig.told.any { it.startsWith("picture") })
+    rig.transport.events!!.onConnected()
+    rig.transport.events!!.onConnected()
+    assertEquals(listOf("picture:hevc@30/720"), rig.told.filter { it.startsWith("picture") })
+  }
+
+  @Test fun aYesForARequestThatIsGoneIsReportedAsTooLate() {
+    val rig = CastRig()
+    rig.manager.handle(QuicAction.Request(castSid, QuicKind.CAST))
+    rig.manager.handle(QuicAction.End(castSid))
+    var late = false
+    rig.manager.userAnswered(true) { late = true }
+    assertTrue(late)
+    assertEquals(listOf("ask:cast", "stop", "ended"), rig.told)
+    assertTrue(rig.sent.isEmpty())
+  }
+
+  @Test fun aFileWhileTheUserIsAskedDoesNotWaitForTheAnswer() {
+    val rig = CastRig()
+    rig.manager.handle(QuicAction.Request(castSid, QuicKind.CAST))
+    assertFalse(rig.manager.ensureFileSession(5_000))
+    assertEquals(QuicSession.State.AwaitingUser, rig.manager.state)
+  }
+
+  @Test fun stoppingHereTellsTheMacFirstAndClosesAMomentLater() {
+    val rig = CastRig()
+    rig.manager.handle(QuicAction.Request(castSid, QuicKind.CAST))
+    rig.manager.userAnswered(true)
+    rig.manager.handle(offerFor(castSid))
+    rig.transport.events!!.onConnected()
+    rig.manager.end()
+    assertEquals(QuicAction.End(castSid), rig.sent.last())
+    assertFalse("closed at once", rig.transport.calls.any { it.startsWith("close") })
+    val (delay, task) = rig.waiting.single()
+    assertEquals(300L, delay)
+    task.run()
+    assertEquals("close:7:0", rig.transport.calls.last())
+    assertEquals("ended", rig.told.last())
+  }
+
+  @Test fun nothingTheShareLogsNamesTheSessionOrTheMac() {
+    val rig = CastRig()
+    rig.manager.handle(QuicAction.Request(castSid, QuicKind.CAST))
+    rig.manager.userAnswered(true)
+    rig.manager.handle(offerFor(castSid))
+    rig.transport.events!!.onConnected()
+    rig.manager.end()
+    for (secret in listOf(castSid, host, fp, tok, port.toString())) assertFalse(rig.logs.any { secret in it })
   }
 }

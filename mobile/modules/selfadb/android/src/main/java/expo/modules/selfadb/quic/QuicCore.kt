@@ -1,5 +1,7 @@
 package expo.modules.selfadb.quic
 
+import java.nio.ByteBuffer
+
 /**
  * Loader and thin JNI facade for the Rust QUIC core (`mobile/native-src/quic-core`, built into
  * `libquic_core.so` by `build-so.sh`).
@@ -16,7 +18,7 @@ package expo.modules.selfadb.quic
  * `QuicErrorTest` and by `tests/params.rs` on the Rust side. A code never carries data.
  */
 enum class QuicError(val code: Int) {
-  FpMismatch(1), TokenRejected(2), Timeout(3), LinkLost(4), Protocol(5), Internal(6);
+  FpMismatch(1), TokenRejected(2), Timeout(3), LinkLost(4), Protocol(5), Internal(6), NoCredit(7);
 
   companion object {
     fun fromCode(code: Int): QuicError? = entries.firstOrNull { it.code == code }
@@ -39,6 +41,12 @@ interface QuicEvents {
   /** [channel] is a [QuicChannel] type id. */
   fun onUniStream(id: Long, channel: Int)
   fun onStreamData(id: Long, bytes: ByteArray, fin: Boolean)
+  /** (stage 3.4) Ask the encoder for a key frame: the Mac wants one, or frames were left out ([leftOut] since the start). */
+  fun onKeyFrameWanted(leftOut: Long) {}
+
+  /** (stage 3.5) How the encoder should work from now on: as much as the link carries within what [QuicCore.limitVideo] allows. */
+  fun onEncodeAs(kbps: Int, fps: Int, maxRes: Int) {}
+
   fun onStats(rttMs: Long, cwnd: Long, lostPackets: Long, congestionEvents: Long)
 
   /** 0 = ended cleanly (by us or the peer), otherwise a [QuicError] number (a lost connection is `LinkLost`). */
@@ -163,6 +171,26 @@ object QuicCore {
   fun streamFinish(handle: Long, id: Long): Boolean = guarded(false) { nativeStreamFinish(handle, id) }
 
   /**
+   * (stage 3.4) Sends one encoded frame (what lies between the buffer's position and limit) on a stream of its own. [config] for a key frame and only
+   * then. Returns at once; when the link does not keep up the core leaves frames out and asks for a key frame. [data] must be a direct buffer, which
+   * is what an encoder hands out. False = not taken: no session, or nothing that can be a frame.
+   */
+  fun sendFrame(handle: Long, channel: QuicChannel, data: ByteBuffer, ptsUs: Long, config: EncoderConfig?): Boolean = guarded(false) {
+    nativeSendFrame(
+      handle, channel.typeId.toInt(), data, data.position(), data.remaining(), ptsUs, config?.codec?.let(::codecNumber) ?: 0, config?.width ?: 0, config?.height ?: 0,
+    )
+  }
+
+  /** (stage 3.5) What the picture may take; from then on [QuicEvents.onEncodeAs] says how to encode. Again at any time. */
+  fun limitVideo(handle: Long, wish: VideoWish): Boolean = guarded(false) { nativeLimitVideo(handle, wish.maxRes, wish.fps, wish.kbps, wish.adapt) }
+
+  /** As the frame's header says it (the `video` vectors; written by the Rust core). */
+  private fun codecNumber(codec: VideoCodec): Int = when (codec) {
+    VideoCodec.H264 -> 1
+    VideoCodec.HEVC -> 2
+  }
+
+  /**
    * Answers an [QuicFileEvents.onFileOffer]. [err] 0 = accept: [fd] is the file to write (detached, it is the core's from this call on: it
    * is closed even when the answer is too late) and [have] the bytes it already holds; otherwise a [QuicFileStream.WireError] number and
    * no file ([fd] -1). False = too late or no such session.
@@ -241,6 +269,12 @@ object QuicCore {
   @JvmStatic private external fun nativeStreamWrite(handle: Long, id: Long, bytes: ByteArray): Boolean
 
   @JvmStatic private external fun nativeStreamFinish(handle: Long, id: Long): Boolean
+
+  @JvmStatic private external fun nativeSendFrame(
+    handle: Long, channel: Int, data: ByteBuffer, offset: Int, size: Int, ptsUs: Long, codec: Int, width: Int, height: Int,
+  ): Boolean
+
+  @JvmStatic private external fun nativeLimitVideo(handle: Long, maxRes: Int, fps: Int, maxKbps: Int, adapt: Boolean): Boolean
 
   @JvmStatic private external fun nativeFileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean
 

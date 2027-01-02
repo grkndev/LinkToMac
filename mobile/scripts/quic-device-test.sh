@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castenc|castenc2|castvideo|castadapt|videosynth|castwindow|castpace|castapp|castsleep|castnight|castfinal|castreal|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -74,6 +74,42 @@
 #   regress   (stage 2.11) what QUIC must not have broken: clipboard text both ways, a clipboard image, a mirrored notification, the battery.
 #             It overwrites both clipboards.
 #   MEM=1 with send2mac / send2phone samples both apps' memory every 5 s and fails when it grows; STAGE_DIR=<dir> stages big files on another disk.
+#   cast      (stage 3.2) seeing the phone's screen: the request, the user's consent and every way to end it; no picture yet. First what needs nobody
+#             (no LAN, Decline, the Mac giving up, nobody answering for 60 s, a file under way), then what needs A PERSON AT THE PHONE: a
+#             notification on the Mac says each time what to tap (yes four times, no once, Android's own stop button once, unlock once).
+#             CAST_PART=auto or =user runs one half. About 6 minutes. Uses little mobile data (a few KB over the relay).
+#   castenc   (stage 3.3) the encoder, measured on the phone: ENC_SECONDS (default 180) of a moving 1080p60 pattern, key frames asked for on a still
+#             screen, still -> moving, four turns, a wait longer than the screen's timeout, the power key; then HEVC at 720. Two yeses on the phone
+#             and one unlock; nobody touches the phone in between. The screen timeout is set to 15 s for a moment and put back.
+#             ENC_PART=hevc runs the last part alone (one yes, half a minute).
+#   castenc2  (stage 3.3) within ONE yes: the moving screen, the key frames, the wake-ups and a panel at 60 Hz; with ENC_ROUNDS=2 also rounds of
+#             20 s each of h264 and hevc at 1080 and 720, with the panel's refresh rate beside them.
+#   castvideo (stage 3.4) the frames' way to the Mac, within ONE yes: a minute of a moving 1080p60 pattern with at most 1 in 100 missing, key frames the
+#             Mac asks for on a still screen, turning the phone, and ten seconds kept as
+#             /tmp/linktomac-cast-record.h264 that ffmpeg must decode without an error (the test pattern only; remove it afterwards).
+#             VIDEO_FULL=1 (stage 3.10) measures three minutes, asks ten times, turns four times and sends a 300 MB file phone -> Mac at the same time.
+#   castadapt (stage 3.5) quality that follows the network, within ONE yes: half a minute on the network as it is; then `narrow_link` (start the Mac Debug app
+#             with LTM_QUIC_OFFER_PORT=53126) plays a busy 2.4 GHz Wi-Fi, gives the phone 3, then 1 Mbit/s, then everything again; then 720p at 30 chosen on the Mac during the
+#             picture; then the Mac stops it. Measured with a page that scrolls (`MotionActivity --es mode page`): noise does not get
+#             smaller than 3 Mbit/s whatever the encoder is told.
+#   videosynth (stage 3.5) the same rules on the REAL network, with made-up frames over a file session: no capture, nobody has to tap. SYNTH_SECONDS
+#             (default 60); prints how the quality moved. SYNTH_NARROW=1 goes through `narrow_link` instead: 1 Mbit/s, then open again. Good for tuning.
+#   castwindow (stage 3.6) the window on the Mac, within ONE yes: a scrolling page at 1080p60, how long this Mac decodes H.264 and HEVC, turning the phone, a
+#             decoder that loses its state, the app's CPU; then the person tries the window by hand and closes it, which must end the sharing.
+#   castpace  (stage 3.6) whether the picture is even, within ONE yes, about 2 minutes: counts the frames that are never seen, shows the same page as it
+#             was before and as it is now, then the person looks around and closes the window.
+#   castapp   (stage 3.7) TWO yeses, about 5 minutes. First a single app (the person picks LinkToMac (Dev) in Android's window): turning it, leaving it and
+#             coming back, the notification shade, closing it. Then the whole screen: a page that hides itself, an encoder that is taken away, the screen going off
+#             (the phone has to be unlocked afterwards). CAST_PART=app or CAST_PART=screen does only one of them, CAST_PART=rest the shade and the encoder within one yes.
+#   castsleep (stage 3.8) no touch, no consent, about 7 minutes: the screen goes off, then Android is told to sleep lightly and deeply (`deviceidle force-idle`,
+#             `battery unplug`), with and without the debug app's battery exemption. How long the Mac's request needs to become a notification. Puts everything back.
+#   castnight (stage 3.8) the same for real: the person unplugs the phone and leaves it alone; the Mac asks after NIGHT_AT minutes (10 20 35), then the cable goes
+#             back in and the phone's own log says when each request arrived.
+#   castfinal (stage 3.10) the phase's general test within ONE yes, about 8 minutes, the person is needed for the first: a single app is shared through
+#             `narrow_link` (Mac app started with LTM_QUIC_OFFER_PORT=53126). The notification shade, an encoder that is taken away, three minutes at 1080p60 with
+#             the whole way of a frame in ms, ten key frames, four turns, 300 MB from the phone beside the picture, two packets in a hundred lost.
+#   castreal  (stage 3.10) a minute on the network as it really is, within ONE yes. For 2.4 GHz; prints the band.
+#   castold   (stage 3.2) the same request to the RELEASED app on the phone (PKG_OLD, default com.grkndev.linktomac): the Mac says to update it.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
 #
@@ -117,7 +153,11 @@ mac_locked() {
 let d = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
 print((d["CGSSessionScreenIsLocked"] as? Bool) == true ? "locked" : "unlocked")' 2>/dev/null | tail -1
 }
-phone_log() { "${ADB[@]}" logcat -d -s LinkToMac:I; }
+# The phone's own log buffer forgets within minutes on a busy phone: a long scenario streams our lines into a file instead (`stream_log`).
+STREAM=""; STREAM_FROM=1; STREAM_PID=""
+phone_log() { if [[ -n "$STREAM" ]]; then tail -n +"$STREAM_FROM" "$STREAM"; else "${ADB[@]}" logcat -d -s LinkToMac:I; fi; }
+stream_log() { STREAM="$(mktemp)"; "${ADB[@]}" logcat -c; "${ADB[@]}" logcat -s LinkToMac:I >"$STREAM" 2>/dev/null </dev/null & STREAM_PID=$!; }
+forget_log() { if [[ -n "$STREAM" ]]; then STREAM_FROM=$(( $(wc -l <"$STREAM") + 1 )); else "${ADB[@]}" logcat -c; fi; }
 keep_log() { phone_log >>"$LOG"; }
 wifi() { "${ADB[@]}" shell svc wifi "$1" >/dev/null 2>&1; }
 mobile_data() { "${ADB[@]}" shell svc data "$1" >/dev/null 2>&1; }
@@ -126,8 +166,20 @@ thaw() {
   [[ -n "$FROZEN_MAC" ]] && kill -CONT "$FROZEN_MAC" 2>/dev/null; FROZEN_MAC=""
   [[ -n "$FROZEN_PHONE" ]] && "${ADB[@]}" shell "run-as $PKG kill -CONT $FROZEN_PHONE" >/dev/null 2>&1; FROZEN_PHONE=""
 }
-restore_wifi() { thaw; wifi enable; mobile_data enable; }
-trap restore_wifi EXIT
+SCREEN_TIMEOUT=""
+screen_timeout_back() { [[ -n "$SCREEN_TIMEOUT" ]] && "${ADB[@]}" shell settings put system screen_off_timeout "$SCREEN_TIMEOUT" >/dev/null 2>&1; SCREEN_TIMEOUT=""; }
+restore_wifi() { thaw; [[ -n "$STREAM_PID" ]] && kill "$STREAM_PID" 2>/dev/null; screen_timeout_back; wifi enable; mobile_data enable; }
+# What the sleep scenarios (stage 3.8) change on the phone. Only what was changed is put back; PUT_BACK_EXEMPT is how the debug app was before.
+PUT_BACK_SLEEP=""; PUT_BACK_EXEMPT=""; AWAKE_PID=""
+restore_sleep() {
+  [[ -n "$AWAKE_PID" ]] && kill "$AWAKE_PID" 2>/dev/null; AWAKE_PID=""
+  [[ -n "$PUT_BACK_SLEEP" ]] || return 0
+  "${ADB[@]}" shell dumpsys deviceidle unforce >/dev/null 2>&1; "${ADB[@]}" shell dumpsys battery reset >/dev/null 2>&1
+  [[ "$PUT_BACK_EXEMPT" == yes ]] && "${ADB[@]}" shell dumpsys deviceidle whitelist "+$PKG" >/dev/null 2>&1
+  [[ "$PUT_BACK_EXEMPT" == no ]] && "${ADB[@]}" shell dumpsys deviceidle whitelist "-$PKG" >/dev/null 2>&1
+  PUT_BACK_SLEEP=""
+}
+trap 'restore_sleep; restore_wifi' EXIT
 wait_for_lan() { # up to 60 s
   for _ in $(seq 1 120); do phone_log | grep -q 'lan authenticated' && return 0; sleep 0.5; done
   return 1
@@ -1287,6 +1339,626 @@ scenario_folder2phone() {
   "${ADB[@]}" shell "rm -f '$DOWNLOADS/$dir'/file-*.bin; rmdir '$DOWNLOADS/$dir'" >/dev/null 2>&1
 }
 
+# ---- stage 3.2: the phone's screen ----
+
+cast_from() { CAST_FROM=$(( $(MAC_LOG_LINES) + 1 )); }
+cast_line() { tail -n +"$CAST_FROM" "$MAC_LOG" | grep -o '\[CastTest\] .*' | grep -vE '\] (VIDEO|KEY|RECORDED|WINDOW|DECODE|PICTURE|PACE|LATENCY|APP|HINT) ' | tail -1 | cut -c12-; }
+cast_says() { # text, seconds: until the Mac says it (only what was said since cast_from counts)
+  for _ in $(seq 1 $(($2 * 4))); do tail -n +"$CAST_FROM" "$MAC_LOG" | grep -qF "[CastTest] $1" && return 0; sleep 0.25; done; return 1
+}
+cast_ask() { forget_log; cast_from; mac_url "cast${CAST_QUERY:-}"; }
+phone_says() { for _ in $(seq 1 $(($2 * 4))); do phone_log | grep -qF "$1" && return 0; sleep 0.25; done; return 1; }
+notif_up() { "${ADB[@]}" shell cmd notification list | grep -qF "|$PKG|$1|"; }   # the ones that are up; dumpsys also lists those that are gone
+capture_up() { [[ -n "$("${ADB[@]}" shell dumpsys activity services "$PKG" | grep 'ServiceRecord.*CaptureService')" ]]; }
+consent_up() { "${ADB[@]}" shell dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | grep -qE 'MediaProjection|CastConsent'; }
+within() { # seconds, command...: until the command FAILS; prints how long it took
+  local n="$1" t0; shift; t0="$(python3 -c 'import time; print(time.time())')"
+  for _ in $(seq 1 $((n * 5))); do "$@" || { python3 -c "import time; print(round(time.time()-$t0,1))"; return 0; }; sleep 0.1; done; return 1
+}
+tell() { echo "   >> $1"; osascript -e "display notification \"$1\" with title \"Link to Mac testi\" sound name \"Glass\"" >/dev/null 2>&1; }
+open_consent() { "${ADB[@]}" shell am start -n "$PKG/expo.modules.selfadb.quic.CastConsentActivity" >/dev/null 2>&1; }
+cast_yes() { # what the person should do: asks, gets a yes, checks that it is open
+  cast_ask; phone_says 'quic: asking the user' 10 || { bad "the phone never asked"; return 1; }
+  [[ "${2:-}" == tap ]] || open_consent
+  tell "$1"
+  cast_says 'Connected. Your phone is sharing its screen.' 60 && ok "yes: the session is open" || { bad "the Mac says '$(cast_line)'"; return 1; }
+  capture_up && phone_log | grep -q 'cast: sharing' && ok "the capture runs" || bad "no capture on the phone"
+}
+cast_over() { # what the Mac must say, what ended it
+  cast_says "$1" 15 && ok "$2: the Mac says '$1'" || bad "$2: the Mac says '$(cast_line)'"
+  phone_says 'capture: ended' 5; capture_up && bad "$2: the capture still runs" || ok "$2: the capture is over ($(phone_log | grep -o 'capture: ended.*' | tail -1))"
+  phone_says 'quic: session closed' 5 && ok "$2: the session is closed on the phone" || bad "$2: the phone still holds the session"
+}
+
+cast_auto() {
+  local name size from v t
+  echo "-- no LAN"; wifi disable; relay_settle; cast_ask
+  cast_says 'Needs your phone on the same Wi-Fi.' 5 && ok "off the LAN the Mac says so at once" || bad "the Mac says '$(cast_line)'"
+  phone_log | grep -q 'quic request received' && bad "the phone was asked anyway" || ok "the phone hears nothing"
+  wifi enable; wait_for_lan_up 60 || { bad "the LAN link did not come back"; return; }; sleep 2
+
+  echo "-- Decline"; cast_ask; phone_says 'quic: asking the user' 10; sleep 1; notif_up 1007 && ok "the phone shows the request" || bad "no request notification"
+  debug_broadcast expo.modules.selfadb.NOTIF_ACTION --ei id 1007 --es title Decline
+  cast_says 'Declined on your phone.' 5 && ok "Decline reaches the Mac" || bad "the Mac says '$(cast_line)'"
+  sleep 1; notif_up 1007 && bad "the request is still shown" || ok "the request is gone"; capture_up && bad "something captures" || ok "nothing captures"
+
+  echo "-- the Mac gives up"; cast_ask; phone_says 'quic: asking the user' 10; open_consent; sleep 2.5; consent_up && ok "Android's consent screen is open" || bad "the consent screen did not open"
+  mac_url cast-stop; t="$(within 5 consent_up)" && ok "the consent screen closed by itself after ${t} s" || bad "the consent screen stayed"
+  notif_up 1007 && bad "the request is still shown" || ok "the request is gone"; cast_says 'Idle' 3 && ok "the Mac is idle again" || bad "the Mac says '$(cast_line)'"; capture_up && bad "something captures" || ok "nothing captures"
+
+  echo "-- nobody answers (60 s)"; cast_ask; cast_says 'Tap the notification on your phone. No notification?' 9 && ok "after 5 s the Mac says what to do" || bad "no hint"
+  cast_says 'Nobody answered on your phone.' 62 && ok "after 60 s the Mac gives up" || bad "the Mac says '$(cast_line)'"
+  sleep 1.5; notif_up 1007 && bad "the request is still shown" || ok "the request is gone"
+
+  echo "-- a file is under way"; name="ltm-cast-${RUN}.bin"; size=300000000; from=$(( $(MAC_LOG_LINES) + 1 )); "${ADB[@]}" logcat -c; mac_send_test "$name" "$size"
+  wait_size "phone_pending_size $name" 5000000 60 >/dev/null; cast_from; mac_url cast
+  cast_says 'A file is being transferred. Try again when it is done.' 5 && ok "a running transfer is not interrupted" || bad "the Mac says '$(cast_line)'"
+  v="$(wait_mac_done "$from" 300)"; [[ "$v" == *"1 sent, 0 failed"* ]] && ok "the file arrived" || bad "the Mac's sender says '$v'"
+  check_phone_named "$name" "$size" "the file beside the request"; "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name'" >/dev/null 2>&1
+}
+
+cast_user() {
+  local name size from v t
+  echo "-- yes, right after a file (its idle session makes room)"; name="ltm-cast-${RUN}w.bin"; from=$(( $(MAC_LOG_LINES) + 1 )); mac_send_test "$name" 1000000; wait_mac_done "$from" 60 >/dev/null
+  cast_yes "1/5: Telefondaki 'Your Mac wants to see this screen' bildirimine dokun, sonra Şimdi başlat" tap || return
+  sleep 42; [[ "$(cast_line)" == Connected* ]] && capture_up && ok "still open after 42 s of nothing" || bad "it did not last: the Mac says '$(cast_line)'"
+  size=50000000; name="ltm-cast-${RUN}d.bin"; from=$(( $(MAC_LOG_LINES) + 1 )); mac_send_test "$name" "$size"; v="$(wait_mac_done "$from" 120)"; [[ "$v" == *"1 sent, 0 failed"* ]] || bad "Mac -> phone during the share: '$v'"
+  check_phone_named "$name" "$size" "Mac -> phone during the share"; "${ADB[@]}" shell "rm -f '$DOWNLOADS/$name' '$DOWNLOADS/ltm-cast-${RUN}w.bin'" >/dev/null 2>&1
+  name="ltm-cast-${RUN}u.bin"; stage_phone_file "$name" "$size" && { phone_send_staged "$name"; wait_send_line 120 >/dev/null; check_mac_named "$name" "$size" "phone -> Mac during the share"; rm -f "$(mac_save)/$name"; "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null; }
+  [[ "$(cast_line)" == Connected* ]] && ok "the share went on through both files" || bad "the Mac says '$(cast_line)'"
+  mac_url cast-stop; t="$(within 5 capture_up)" && ok "stopped on the Mac: the capture ended after ${t} s (limit 2)" || bad "stopped on the Mac: the capture goes on"
+  python3 -c "import sys; sys.exit(0 if ${t:-9} <= 2.3 else 1)" || bad "that took too long"; phone_says 'quic: session closed' 3 && ok "the phone closed the session" || bad "the phone still holds the session"; cast_says 'Idle' 3 && ok "the Mac is idle again" || bad "the Mac says '$(cast_line)'"
+
+  echo "-- no, on Android's own screen"; cast_ask; phone_says 'quic: asking the user' 10; open_consent; tell "2/5: İptal'e dokun"
+  cast_says 'Declined on your phone.' 58 && ok "a no reaches the Mac" || bad "the Mac says '$(cast_line)'"; capture_up && bad "something captures" || ok "nothing captures"; notif_up 1007 && bad "the request is still shown" || ok "the request is gone"
+
+  echo "-- stopped on the phone"; cast_yes "3/5: Şimdi başlat'a dokun" && { sleep 1; tell "3/5: Şimdi telefondan durdur: durum çubuğundaki paylaşım simgesi ya da bildirim panelindeki Durdur"; for _ in $(seq 1 90); do phone_log | grep -q 'capture: ended' && break; sleep 1; done; cast_over 'Stopped on your phone.' "stopped on the phone"; }
+
+  echo "-- the screen goes off"; cast_yes "4/5: Şimdi başlat'a dokun" && { sleep 1; "${ADB[@]}" shell input keyevent SLEEP; cast_over 'Stopped on your phone.' "screen off"; "${ADB[@]}" shell input keyevent WAKEUP; tell "Telefonun kilidini aç"; for _ in $(seq 1 120); do "${ADB[@]}" shell dumpsys window | grep -q 'isKeyguardShowing=false' && break; sleep 1; done; sleep 2; wait_for_lan_up 60; }
+
+  echo "-- the Wi-Fi goes"; cast_yes "5/5: Son kez Şimdi başlat'a dokun" && { sleep 1; wifi disable; cast_over 'The connection to your phone was lost.' "Wi-Fi off"; wifi enable; wait_for_lan_up 60 && ok "linked directly again" || bad "the LAN link did not come back"; }
+}
+
+scenario_cast() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon usb
+  [[ "${CAST_PART:-}" == user ]] || cast_auto
+  [[ "${CAST_PART:-}" == auto ]] || cast_user
+  keep_log; "${ADB[@]}" shell svc power stayon false
+}
+
+# ---- stage 3.3: the encoder ----
+
+motion() { "${ADB[@]}" shell am start -n "$PKG/expo.modules.selfadb.MotionActivity" "$@" >/dev/null 2>&1; }
+enc() { debug_broadcast "expo.modules.selfadb.ENC_$1" "${@:2}"; }
+enc_configs() { phone_log | grep -c 'encoder: now '; }
+enc_config() { phone_log | grep -o 'encoder: now .*' | tail -1 | cut -c14-; }
+enc_stats() { # [--ez steady true]: what was measured since ENC_MARK
+  local n; n="$(phone_log | grep -c 'encoder: STATS')"; enc STATS "$@"
+  for _ in $(seq 1 20); do sleep 0.25; [[ "$(phone_log | grep -c 'encoder: STATS')" -gt "$n" ]] && break; done
+  phone_log | grep -o 'encoder: STATS .*' | tail -1
+}
+val() { sed -n "s/.* $2=\([0-9.-]*\).*/\1/p" <<<" $1 "; }
+num() { python3 -c "import sys; sys.exit(0 if $1 else 1)" 2>/dev/null; }
+
+enc_moving() { # seconds, label, frames in a hundred that may be lost (default 0): a steadily moving screen
+  local st; motion --es mode motion --es turn portrait; sleep 5; enc MARK; sleep "$1"; st="$(enc_stats --ez steady true)"; echo "   $2: $st"
+  num "$(val "$st" median) <= 30" && ok "$2: median $(val "$st" median) ms (limit 30)" || bad "$2: median '$(val "$st" median)' ms"
+  num "$(val "$st" fps) >= 59" && ok "$2: $(val "$st" fps) frames a second" || bad "$2: '$(val "$st" fps)' frames a second"
+  num "$(val "$st" dropped) <= ${3:-0} * $(val "$st" frames) / 100" && ok "$2: $(val "$st" dropped) frames dropped (limit ${3:-0} in a hundred, panel $(hz_now) Hz)" || bad "$2: $(val "$st" dropped) frames dropped (panel $(hz_now) Hz)"
+}
+
+enc_still() { # key frames asked for on a still screen, and the first frame after one
+  local i n ms before st
+  echo "-- a key frame asked for on a still screen"; motion --es mode still; sleep 4; n=0
+  for i in 1 2 3 4 5 6 7 8 9 10; do before="$(phone_log | grep -c 'encoder: key frame after')"; enc KEY; sleep $((2 + i % 3))
+    [[ "$(phone_log | grep -c 'encoder: key frame after')" -gt "$before" ]] || { bad "try $i: no key frame"; continue; }
+    ms="$(phone_log | grep -o 'encoder: key frame after [0-9]*' | tail -1 | grep -o '[0-9]*$')"; echo "   try $i: $ms ms"; [[ "$ms" -le 200 ]] && n=$((n + 1)) || bad "try $i: $ms ms (limit 200)"; done
+  [[ "$n" == 10 ]] && ok "10 of 10 key frames within 200 ms on a still screen"
+
+  echo "-- from still to moving"; motion --es mode still; sleep 3; enc MARK
+  for i in $(seq 1 15); do sleep 2.6; motion --es mode motion; sleep 0.6; motion --es mode still; done; sleep 1; st="$(enc_stats)"; echo "   woke $(val "$st" woke) times, median $(val "$st" wake_median) ms"
+  num "$(val "$st" woke) >= 15" || bad "only $(val "$st" woke) wake-ups were seen"; num "$(val "$st" slowest_wake) <= 50" && ok "the first frame after a still screen: slowest $(val "$st" slowest_wake) ms (limit 50)" || bad "the slowest first frame took $(val "$st" slowest_wake) ms"
+}
+
+enc_60hz() { # Android loses a few frames there whatever the encoder is told (stage 3.3)
+  local hz st
+  echo "-- a panel that runs at 60 Hz"; motion --es mode motion --ei hz 60; sleep 4; "${ADB[@]}" shell dumpsys gfxinfo "$PKG" reset >/dev/null; enc MARK; sleep 30; hz="$(hz_now)"; st="$(enc_stats --ez steady true)"
+  echo "   panel $hz Hz: fps $(val "$st" fps), median $(val "$st" median) ms, dropped $(val "$st" dropped) of $(val "$st" frames), the pattern itself was late $(late_draws) times"
+  num "$(val "$st" dropped) <= 0.01 * $(val "$st" frames)" && ok "less than one frame in a hundred is lost on a 60 Hz panel" || bad "$(val "$st" dropped) frames lost on a 60 Hz panel"
+}
+
+enc_hevc() { # what to ask the user: the Mac wishes for HEVC at 720
+  echo "-- HEVC at 720"; motion --es mode motion --es turn portrait; sleep 1
+  CAST_QUERY="?codecs=hevc,h264&max_res=720" cast_yes "$1" || return
+  phone_says 'encoder: now ' 10; [[ "$(enc_config)" == "hevc 720x1560 at 60 fps" ]] && ok "the Mac's wish is met: $(enc_config)" || bad "the encoder says '$(enc_config)'"
+  enc_moving 20 "HEVC 720" 1; mac_url cast-stop; within 5 capture_up >/dev/null && ok "stopped on the Mac" || bad "the capture goes on"; phone_says 'encoder: stopped' 5 && ok "the encoder is gone" || bad "the encoder still runs"
+  "${ADB[@]}" shell input keyevent HOME; keep_log
+}
+
+scenario_castenc() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon false
+  local st i n ms turn want before t0
+  stream_log
+  [[ "${ENC_PART:-all}" == hevc ]] && { enc_hevc "Tek onay: Şimdi başlat'a dokun"; return; }
+  motion --es mode motion --es turn portrait; sleep 1
+  cast_yes "1/2: Şimdi başlat'a dokun, sonra telefona dokunma" || return
+  phone_says 'encoder: now ' 10; [[ "$(enc_config)" == *" 1080x2340 at 60 fps" ]] && ok "the encoder runs: $(enc_config)" || bad "the encoder says '$(enc_config)' (expected h264 1080x2340 at 60 fps on a 1440x3120 screen)"
+
+  t0="$(temperature)"; echo "-- a moving screen, ${ENC_SECONDS:-180} s"; enc_moving "${ENC_SECONDS:-180}" "1080p60"; echo "   the battery went from $t0 to $(temperature) degrees"
+
+  enc_still
+  enc_60hz
+
+  echo "-- four turns"; motion --es mode motion --ei hz 0; sleep 1
+  for turn in landscape portrait reverse portrait; do before="$(enc_configs)"; motion --es turn "$turn"; sleep 4
+    [[ "$turn" == portrait ]] && want="h264 1080x2340 at 60 fps" || want="h264 2340x1080 at 60 fps"
+    ms="$(phone_log | grep -o 'encoder: first frame [0-9]* ms' | tail -1 | grep -oE '[0-9]+')"
+    if [[ "$(enc_configs)" == $((before + 1)) && "$(enc_config)" == "$want" && "${ms:-9999}" -le 1000 ]]; then ok "$turn: one new encoder, $(enc_config), going on after $ms ms"; else bad "$turn: $(( $(enc_configs) - before )) new encoder(s), '$(enc_config)', after '${ms:-?}' ms"; fi; done
+
+  echo "-- longer than the screen's timeout"; motion --es mode still; SCREEN_TIMEOUT="$("${ADB[@]}" shell settings get system screen_off_timeout | tr -d '\r')"; "${ADB[@]}" shell settings put system screen_off_timeout 15000; sleep 40
+  "${ADB[@]}" shell dumpsys power | grep -q 'mWakefulness=Awake' && ok "the screen is still on after 40 s with a timeout of 15 s" || bad "the screen went off"
+  [[ "$(cast_line)" == Connected* ]] && ok "and the share goes on" || bad "the Mac says '$(cast_line)'"; want="$SCREEN_TIMEOUT"; screen_timeout_back
+  [[ "$("${ADB[@]}" shell settings get system screen_off_timeout | tr -d '\r')" == "$want" ]] && ok "the timeout is back at $want ms" || bad "the screen timeout was not put back"
+
+  echo "-- the power key"; "${ADB[@]}" shell input keyevent SLEEP; cast_over 'Stopped on your phone.' "screen off"; phone_says 'encoder: stopped' 5 && ok "the encoder is gone" || bad "the encoder still runs"
+  "${ADB[@]}" shell dumpsys display | grep -q 'link-to-mac' && bad "the virtual display is still there" || ok "the virtual display is gone"
+  "${ADB[@]}" shell dumpsys power | grep -q 'LinkToMac:screen-sharing.*ACQ\|SCREEN_DIM_WAKE_LOCK.*LinkToMac' && bad "the phone is still kept awake" || ok "the phone may sleep again"
+  keep_log; "${ADB[@]}" shell input keyevent WAKEUP; tell "Telefonun kilidini aç"; for _ in $(seq 1 120); do "${ADB[@]}" shell dumpsys window | grep -q 'isKeyguardShowing=false' && break; sleep 1; done; sleep 2; wait_for_lan_up 60
+
+  enc_hevc "2/2: Son kez Şimdi başlat'a dokun"
+}
+
+hz_now() { "${ADB[@]}" shell dumpsys display | grep -oE 'renderFrameRate [0-9.]+' | head -1 | cut -d' ' -f2 | cut -d. -f1; }
+late_draws() { "${ADB[@]}" shell dumpsys gfxinfo "$PKG" | grep -m1 'Number Missed Vsync' | grep -oE '[0-9]+'; }   # frames the pattern itself was late with
+temperature() { "${ADB[@]}" shell dumpsys battery | awk '/^ *temperature:/{printf "%.1f", $2/10; exit}'; }
+
+scenario_castenc2() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon usb
+  local round codec res st hz t0
+  stream_log; motion --es mode motion --es turn portrait --ei hz 0; sleep 1
+  cast_yes "Tek onay: Şimdi başlat'a dokun, sonra telefona dokunma" || return
+  phone_says 'encoder: now ' 10; t0="$(temperature)"
+  echo "-- a moving screen, ${ENC_SECONDS:-180} s"; enc_moving "${ENC_SECONDS:-180}" "1080p60"; echo "   the battery went from $t0 to $(temperature) degrees"
+  enc_still
+  enc_60hz
+  if [[ "${ENC_ROUNDS:-0}" -gt 0 ]]; then
+    echo "-- the settings side by side, 20 s each"; motion --es mode motion --ei hz 0; sleep 1
+    for round in $(seq 1 "$ENC_ROUNDS"); do for codec in h264 hevc; do for res in 1080 720; do
+      enc WISH --es codec "$codec" --ei max_res "$res" --ei fps 60; sleep 4; enc MARK; sleep 19; hz="$(hz_now)"; st="$(enc_stats --ez steady true)"
+      echo "   round $round, $codec $res, panel $hz Hz: fps $(val "$st" fps), median $(val "$st" median), p99 $(val "$st" p99), dropped $(val "$st" dropped), longest gap $(val "$st" gap) ms, $(val "$st" kbps) kbit/s"
+    done; done; done
+  fi
+  mac_url cast-stop; within 5 capture_up >/dev/null && ok "stopped on the Mac" || bad "the capture goes on"; "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false; keep_log
+}
+
+video_said() { tail -n +"$CAST_FROM" "$MAC_LOG" | grep -o "\[CastTest\] $1.*" | cut -c12-; }
+video_more() { # text, how many were there, seconds: until the Mac says it once more; prints the newest
+  for _ in $(seq 1 $(($3 * 10))); do [[ "$(video_said "$1" | grep -c .)" -gt "$2" ]] && { video_said "$1" | tail -1; return 0; }; sleep 0.1; done; return 1
+}
+video_stats() { local n; n="$(video_said 'VIDEO STATS' | grep -c .)"; mac_url cast-stats; video_more 'VIDEO STATS' "$n" 5; }
+
+scenario_castvideo() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon usb
+  local i n ms good st turn want got name size=300000000 file=/tmp/linktomac-cast-record.h264
+  local seconds=60 keys=3 turns="landscape portrait"; [[ "${VIDEO_FULL:-}" == 1 ]] && { seconds=180; keys=10; turns="landscape portrait reverse portrait"; }
+  stream_log; motion --es mode motion --es turn portrait --ei hz 0; sleep 1
+  cast_yes "Tek onay: Şimdi başlat'a dokun, sonra telefona dokunma" || return
+  got="$(video_more 'VIDEO now' 0 10)"; [[ "$got" == "VIDEO now "*" 1080x2340"* ]] && ok "the picture is at the Mac: ${got%%,*}" || bad "the Mac got '$got'"
+
+  echo "-- a moving screen, $seconds s"; sleep 4; mac_url cast-mark; sleep "$seconds"; st="$(video_stats)"; echo "   $st"
+  num "$(val "$st" shown) >= 59 * $seconds" && ok "$(val "$st" shown) frames" || bad "only '$(val "$st" shown)' frames"
+  # A network that pauses makes the picture jump (that is the rule); more than one frame in a hundred is too much.
+  num "$(val "$st" missing) <= 0.01 * $(val "$st" shown)" && ok "$(val "$st" missing) missing (limit 1 in a hundred), late $(val "$st" late), asked $(val "$st" asked)" || bad "missing $(val "$st" missing), late $(val "$st" late), asked $(val "$st" asked)"
+  echo "   the phone fell behind $(phone_log | grep -c 'video: the link fell behind') times"
+
+  echo "-- the Mac asks for a key frame on a still screen"; motion --es mode still; sleep 4; good=0
+  for i in $(seq 1 "$keys"); do n="$(video_said 'KEY after' | grep -c .)"; mac_url cast-key; ms="$(video_more 'KEY after' "$n" 3 | grep -oE '[0-9]+')"; echo "   try $i: ${ms:-none} ms"; [[ "${ms:-9999}" -le 500 ]] && good=$((good + 1)); sleep $((1 + i % 3)); done
+  [[ "$good" == "$keys" ]] && ok "$good of $keys within 500 ms" || bad "$good of $keys within 500 ms"
+
+  echo "-- turning the phone"; motion --es mode motion; sleep 1
+  for turn in $turns; do n="$(video_said 'VIDEO now' | grep -c .)"; motion --es turn "$turn"; got="$(video_more 'VIDEO now' "$n" 5)"
+    [[ "$turn" == portrait ]] && want=1080x2340 || want=2340x1080; ms="$(grep -oE ', [0-9]+' <<<"$got" | grep -oE '[0-9]+')"
+    [[ "$got" == *" $want,"* && "${ms:-9999}" -le 1000 ]] && ok "$turn: the Mac sees $want, $ms ms after the last frame" || bad "$turn: '$got'"; sleep 3; done
+
+  if [[ "${VIDEO_FULL:-}" == 1 ]]; then
+  echo "-- a file from the phone at the same time"; name="ltm-video-${RUN}.bin"; stage_phone_file "$name" "$size"; mac_url cast-mark; phone_send_staged "$name"; wait_send_line 300 >/dev/null; st="$(video_stats)"; echo "   $st"
+  check_mac_named "$name" "$size" "the file beside the picture"; rm -f "$(mac_save)/$name"; "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
+  num "$(val "$st" fps) >= 30" && ok "the picture went on: $(val "$st" fps) frames a second, $(val "$st" missing) missing" || bad "the picture stood: '$st'"
+  phone_log | grep -o 'video: the link.*' | sed 's/^/   /'
+  fi
+
+  echo "-- ten seconds as a file"; rm -f "$file"; mac_url "cast-wish?codecs=h264"; sleep 2; n="$(video_said RECORDED | grep -c .)"; mac_url "cast-record?seconds=10"; mac_url cast-key; got="$(video_more RECORDED "$n" 20)"; n="$(grep -oE '[0-9]+' <<<"$got" | head -1)"
+  if [[ "$got" == *", written" ]]; then
+    st="$(ffmpeg -v error -i "$file" -f null - 2>&1 | head -3)"; [[ -z "$st" ]] && ok "ffmpeg decodes it without an error" || bad "ffmpeg: $st"
+    ms="$(ffprobe -v error -select_streams v -count_frames -show_entries stream=nb_read_frames -of csv=p=0 "$file" | tr -dc 0-9)"; [[ "$ms" == "$n" ]] && ok "all $n frames are in it" || bad "$n frames kept, $ms decoded"
+  else bad "nothing was kept: '$got'"; fi
+
+  mac_url cast-stop; within 5 capture_up >/dev/null && ok "stopped on the Mac" || bad "the capture goes on"; phone_says 'encoder: stopped' 5 && ok "the encoder is gone" || bad "the encoder still runs"
+  "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false; keep_log
+}
+
+encodes() { phone_log | grep -oE 'encoder: [0-9]+ kbit/s' | tail -1 | grep -oE '[0-9]+'; }   # what the encoder was told last
+quality() { echo "$(encodes) kbit/s, $(enc_config)"; }
+
+synth_narrow() { # the same rules through `narrow_link` (Mac app started with LTM_QUIC_OFFER_PORT=53126): 1 Mbit/s for 30 s, then open again. No capture.
+  local link=/tmp/ltm-narrow.$$ CORE t low; CORE="${QUIC_CORE:-$(cd "$(dirname "$0")/../native-src/quic-core" && pwd)}"
+  mkfifo "$link"; "$CORE/target/debug/examples/narrow_link" 0.0.0.0:53126 127.0.0.1:53125 <"$link" >/dev/null 2>&1 & exec 9>"$link"; rm -f "$link"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; exec 9>&-; return; }
+  stream_log; debug_broadcast expo.modules.selfadb.VIDEO_SYNTH --ei seconds 110; phone_says 'synth: 12000' 20 || bad "it never began"
+  sleep 10; echo "kbps 1000" >&9; sleep 30; low="$(phone_log | grep -o 'synth: [0-9]* kbit/s at .*' | tail -1)"; echo "   on 1 Mbit/s: $low"; echo "kbps 0" >&9; t="$(date +%s)"
+  while [[ $(( $(date +%s) - t )) -lt 70 ]] && ! phone_log | grep -o 'synth: [0-9]* kbit/s at .*' | tail -1 | grep -q 'at 60 fps, 1080'; do sleep 0.5; done; t=$(( $(date +%s) - t ))
+  [[ "$low" == *"30 fps, 720"* ]] && ok "the smallest picture on 1 Mbit/s" || bad "on 1 Mbit/s it was '$low'"
+  [[ $t -le 60 ]] && ok "the full picture is back after $t s (limit 60)" || bad "after $t s it is not back"
+  phone_says 'synth: DONE' 90; exec 9>&-; keep_log
+}
+
+few_missing() { # per cent: of what is in $st
+  num "$(val "$st" missing) <= $1 / 100 * ($(val "$st" shown) + $(val "$st" missing))" && ok "$(val "$st" missing) missing beside $(val "$st" shown) shown (limit $1 in a hundred)" || bad "$(val "$st" missing) missing beside $(val "$st" shown) shown (limit $1 in a hundred)"
+}
+
+scenario_videosynth() {
+  need_debug_mac
+  if [[ "${SYNTH_NARROW:-}" == 1 ]]; then synth_narrow; return; fi
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  stream_log; debug_broadcast expo.modules.selfadb.VIDEO_SYNTH --ei seconds "${SYNTH_SECONDS:-60}"
+  phone_says 'synth: DONE' $((${SYNTH_SECONDS:-60} + 30)) || bad "it never ended"
+  phone_log | grep -oE '[0-9:.]+ +[0-9]+ +[0-9]+ I LinkToMac: (synth|video):.*' | sed -E 's/ +[0-9]+ +[0-9]+ I LinkToMac://; s/^/   /'
+  echo "   the link fell behind $(phone_log | grep -c 'video: the link fell behind') times"; keep_log
+}
+
+scenario_castadapt() {
+  need_debug_mac
+  local link=/tmp/ltm-narrow.$$ st i n ms t CORE; CORE="$(cd "$(dirname "$0")/../native-src/quic-core" 2>/dev/null && pwd)"; CORE="${QUIC_CORE:-$CORE}"
+  [[ -x "$CORE/target/debug/examples/narrow_link" ]] || { bad "build it first: cargo build --example narrow_link"; return; }
+  mkfifo "$link"; "$CORE/target/debug/examples/narrow_link" 0.0.0.0:53126 127.0.0.1:53125 <"$link" >/dev/null 2>&1 & NARROW_PID=$!; exec 9>"$link"; rm -f "$link"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; exec 9>&-; return; }
+  "${ADB[@]}" shell svc power stayon usb
+  stream_log; motion --es mode page --es turn portrait --ei hz 0; sleep 1
+  cast_yes "Tek onay: Şimdi başlat'a dokun, sonra telefona dokunma" || { exec 9>&-; return; }
+  video_more 'VIDEO now' 0 10 >/dev/null && ok "the picture is at the Mac, through the relay" || bad "no picture"
+
+  echo "-- the network as it is, 30 s"; sleep 4; mac_url cast-mark; sleep 30; st="$(video_stats)"; echo "   $st"; echo "   quality at the end: $(quality)"
+  few_missing 1; [[ "$(enc_config)" == *" 1080x2340 at 60 fps" ]] && num "$(encodes) >= 8000" && ok "the full picture stayed: $(quality)" || bad "a network that carries the full picture shows $(quality)"
+  num "$(val "$st" stop) <= 500" && ok "the longest stop: $(val "$st" stop) ms (limit 500)" || bad "it stood still for $(val "$st" stop) ms"
+
+  echo "-- a busy 2.4 GHz Wi-Fi, 45 s"; echo "busy 90" >&9; sleep 3; mac_url cast-mark; for i in 1 2 3 4 5; do sleep 9; echo "pause $((90 + i * 20))" >&9; done; st="$(video_stats)"; echo "   $st"; echo "   quality at the end: $(quality)"; echo "busy 0" >&9
+  few_missing 1; [[ "$(enc_config)" == *" 1080x2340 at 60 fps" ]] && num "$(encodes) >= 8000" && ok "the full picture stayed: $(quality)" || bad "it went down to $(quality)"
+  num "$(val "$st" stop) <= 500" && ok "the longest stop: $(val "$st" stop) ms (limit 500)" || bad "it stood still for $(val "$st" stop) ms"
+
+  echo "-- 3 Mbit/s"; sleep 3; echo "kbps 3000" >&9; sleep 8; mac_url cast-mark; sleep 20; st="$(video_stats)"; echo "   $st"; echo "   quality: $(quality)"
+  num "$(encodes) <= 3000" && ok "the phone went down to $(encodes) kbit/s" || bad "the phone still makes $(encodes) kbit/s"
+  few_missing 5; num "$(val "$st" stop) <= 1000" && ok "the longest stop: $(val "$st" stop) ms (limit 1000)" || bad "it stood still for $(val "$st" stop) ms"
+  echo "-- 1 Mbit/s"; echo "kbps 1000" >&9; sleep 10; mac_url cast-mark; sleep 20; st="$(video_stats)"; echo "   $st"; echo "   quality: $(quality)"
+  [[ "$(enc_config)" == *" 720x1560 at 30 fps" ]] && num "$(encodes) <= 1000" && ok "the smallest picture, $(encodes) kbit/s" || bad "the phone makes $(quality)"
+  few_missing 10; num "$(val "$st" stop) <= 1500" && ok "the longest stop: $(val "$st" stop) ms (limit 1500)" || bad "it stood still for $(val "$st" stop) ms"
+  echo "-- everything again"; echo "kbps 0" >&9; t="$(date +%s)"; while [[ $(( $(date +%s) - t )) -lt 65 && "$(enc_config)" != *" 1080x2340 at 60 fps" ]]; do sleep 0.5; done; t=$(( $(date +%s) - t ))
+  [[ $t -le 60 ]] && ok "the full picture is back after $t s (limit 60)" || bad "after $t s it is $(quality)"
+
+  echo "-- 720p at 30, chosen on the Mac"; n="$(video_said 'VIDEO now' | grep -c .)"; t="$(python3 -c 'import time; print(time.time())')"; mac_url "cast-wish?max_res=720&fps=30"
+  st="$(video_more 'VIDEO now' "$n" 5)"; ms="$(python3 -c "import time; print(int((time.time()-$t)*1000))")"; [[ "$st" == *720x1560* ]] && num "$ms <= 1000" && ok "the Mac sees it after $ms ms (limit 1000)" || bad "after $ms ms: '$st'"
+  mac_url "cast-wish?max_res=1080&fps=60"; sleep 3
+
+  mac_url cast-stop; within 5 capture_up >/dev/null && ok "stopped on the Mac" || bad "the capture goes on"
+  "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false; exec 9>&-; kill "$NARROW_PID" 2>/dev/null; keep_log
+}
+
+decode_stats() { local n; n="$(video_said DECODE | grep -c .)"; mac_url cast-decode-stats; video_more DECODE "$n" 5; }
+
+scenario_castwindow() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon usb
+  local st n got turn want t pid cpu avc hevc
+  stream_log; motion --es mode page --es turn portrait --ei hz 0; sleep 1
+  cast_yes "1/2: Telefonda Şimdi başlat'a dokun, sonra 2 dakika telefona ve pencereye dokunma" || return
+  got="$(video_more WINDOW 0 10)" && ok "the window is open: $got" || bad "no window"
+
+  echo "-- H.264, 20 s"; mac_url "cast-wish?codecs=h264"; sleep 2; mac_url "cast-decode?seconds=1"; mac_url cast-key; mac_url cast-mark; sleep 20; st="$(video_stats)"; avc="$(decode_stats)"; echo "   $st"; echo "   $avc"
+  num "$(val "$st" fps) >= 59" && ok "$(val "$st" fps) frames a second" || bad "only $(val "$st" fps) frames a second"
+  echo "-- HEVC, 20 s"; n="$(video_said 'VIDEO now' | grep -c .)"; mac_url "cast-wish?codecs=hevc,h264"; video_more 'VIDEO now hevc' 0 5 >/dev/null && ok "the phone makes HEVC now" || bad "no HEVC: '$(video_said 'VIDEO now' | tail -1)'"
+  sleep 2; mac_url "cast-decode?seconds=1"; mac_url cast-key; mac_url cast-mark; sleep 20; st="$(video_stats)"; hevc="$(decode_stats)"; echo "   $st"; echo "   $hevc"; mac_url "cast-decode?seconds=0"
+  [[ "$(val "$avc" errors)" == 0 && "$(val "$hevc" errors)" == 0 ]] && ok "no decoding error" || bad "errors: H.264 $(val "$avc" errors), HEVC $(val "$hevc" errors)"
+  num "$(val "$hevc" median) <= $(val "$avc" median) + 3" && ok "HEVC may be the default: $(val "$hevc" median) ms, H.264 $(val "$avc" median) ms" || ok "HEVC is slower here ($(val "$hevc" median) ms, H.264 $(val "$avc" median) ms): H.264 stays"
+
+  echo "-- the app's CPU, 10 s"; pid="$(mac_debug_pid)"; cpu="$(top -l 6 -s 2 -pid "$pid" -stats cpu 2>/dev/null | grep -E '^ *[0-9.]+ *$' | tail -5 | awk '{s+=$1} END{printf "%.0f", s/NR}')"
+  num "$cpu <= 25" && ok "$cpu % of one core (limit 25; this is a Debug build)" || bad "$cpu % of one core (limit 25; this is a Debug build)"
+
+  echo "-- turning the phone"
+  for turn in landscape portrait; do n="$(video_said WINDOW | grep -c .)"; t="$(python3 -c 'import time; print(time.time())')"; motion --es turn "$turn"; got="$(video_more WINDOW "$n" 5)"; t="$(python3 -c "import time; print(int((time.time()-$t)*1000))")"
+    want="$(sed -E 's/WINDOW ([0-9]+)x([0-9]+)/\1 \2/' <<<"$got")"; if [[ "$turn" == landscape ]]; then num "${want% *} > ${want#* }"; else num "${want% *} < ${want#* }"; fi && num "$t <= 1500" && ok "$turn: $got, $t ms after the phone was told to turn" || bad "$turn: '$got' after $t ms"; sleep 3; done
+
+  echo "-- a decoder that loses its state"; n="$(video_said 'PICTURE back' | grep -c .)"; mac_url cast-break; got="$(video_more 'PICTURE back' "$n" 12)"; t="$(grep -oE '[0-9]+' <<<"$got")"; num "${t:-9999} <= 1000" && ok "the picture is $got (limit 1000)" || bad "'$got'"
+  n="$(video_said 'PICTURE shown' | grep -c .)"; mac_url cast-decode-stats; echo "   $(video_more 'PICTURE shown' "$n" 5)"
+
+  "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false
+  tell "2/2: Şimdi pencereyi sen dene. Bitince pencereyi kapat."
+  for _ in $(seq 1 600); do [[ "$(cast_line)" == Connected* ]] || break; sleep 1; done
+  within 5 capture_up >/dev/null && ok "closing the window ended the sharing: the Mac says '$(cast_line)'" || bad "the capture goes on"; phone_says 'encoder: stopped' 5 && ok "the encoder is gone" || bad "the encoder still runs"; keep_log
+}
+
+pace_stats() { local n; n="$(video_said 'PACE on' | grep -c .)"; mac_url cast-pace-stats; video_more 'PACE on' "$n" 5; }
+
+scenario_castpace() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon usb
+  local st pace
+  stream_log; motion --es mode page --es turn portrait --ei hz 0; sleep 1
+  cast_yes "1/4: Telefonda Şimdi başlat'a dokun, sonra Mac'teki pencereye bak" || return
+  sleep 4; mac_url cast-mark; mac_url "cast-pace?seconds=1"; sleep 20; st="$(video_stats)"; pace="$(pace_stats)"; echo "   $st"; echo "   $pace"
+  num "$(val "$st" fps) >= 59" && ok "$(val "$st" fps) frames a second" || bad "only $(val "$st" fps) frames a second"
+  num "$(val "$pace" unseen) <= 3 and $(val "$pace" unseen) < $(val "$pace" unseen_direct)" && ok "$(val "$pace" unseen) frames a second are never seen; shown as they come it would be $(val "$pace" unseen_direct)" || bad "$(val "$pace" unseen) frames a second are never seen (limit 3; as they come $(val "$pace" unseen_direct))"
+  num "$(val "$pace" added) <= 40" && ok "$(val "$pace" added) ms later than at once (limit 40)" || bad "$(val "$pace" added) ms later than at once (limit 40)"
+  tell "2/4: Önceki hâli, 12 saniye"; mac_url "cast-pace?seconds=0"; sleep 12
+  tell "3/4: Yeni hâli, 12 saniye"; mac_url "cast-pace?seconds=1"; sleep 12
+  "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false
+  tell "4/4: Şimdi telefonu kullan ve pencereye bak. Bitince pencereyi kapat."
+  for _ in $(seq 1 300); do [[ "$(cast_line)" == Connected* ]] || break; sleep 1; done
+  within 5 capture_up >/dev/null && ok "closing the window ended the sharing: the Mac says '$(cast_line)'" || bad "the capture goes on"; keep_log
+}
+
+ms_since() { python3 -c "import time; print(int((time.time()-$1)*1000))"; }
+clock() { python3 -c 'import time; print(time.time())'; }
+turns_within() { # what to turn to, limit in ms: the Mac's window follows
+  local n got t w h; n="$(video_said WINDOW | grep -c .)"; t="$(clock)"; motion --es turn "$1"; got="$(video_more WINDOW "$n" 5)"; t="$(ms_since "$t")"
+  read -r w h < <(sed -E 's/WINDOW ([0-9]+)x([0-9]+)/\1 \2/' <<<"$got")
+  if [[ "$1" == landscape ]]; then num "${w:-0} > ${h:-0}"; else num "${w:-9} < ${h:-0}"; fi && num "$t <= $2" && ok "$1: $got after $t ms (limit $2)" || bad "$1: '$got' after $t ms (limit $2)"
+}
+seen_within() { # text of the Mac's log, seconds, what it means
+  local n t; n="$(video_said "$1" | grep -c .)"; t="$(clock)"; "${@:4}"; video_more "$1" "$n" "$2" >/dev/null && ok "$3 after $(ms_since "$t") ms (limit $2 s)" || bad "$3: not within $2 s"
+}
+go_home() { "${ADB[@]}" shell input keyevent HOME; }
+
+# What Android's consent window offers, and which of it is picked already. Reads only that window's own words, and answers nothing.
+offered_first() {
+  sleep 3; "${ADB[@]}" shell 'uiautomator dump /data/local/tmp/ltm-consent.xml >/dev/null 2>&1; cat /data/local/tmp/ltm-consent.xml; rm -f /data/local/tmp/ltm-consent.xml' | python3 -I -c '
+import re, sys
+for node in re.findall(r"<node[^>]*package=\"com.android.systemui\"[^>]*>", sys.stdin.read()):
+    a = dict(re.findall(r"([\w-]+)=\"([^\"]*)\"", node)); kind = a.get("class", "").split(".")[-1]
+    on = [k for k in ("checked", "selected", "focused") if a.get(k) == "true"]
+    if a.get("text") or on: print("   NOTE the consent window:", kind, a.get("text") or a.get("content-desc") or "-", *on)'
+}
+# A debug app that was just built has to ask for the Keychain while the phone waits (5 s): once more then.
+cast_yes_twice() { cast_yes "$1" && return 0; [[ "$(cast_line)" == *"could not start"* ]] || return 1; sleep 2; cast_yes "Mac'teki Anahtar Zinciri penceresi araya girdi. $1"; }
+
+castapp_single() {
+  motion --es mode page --es turn portrait --es secure off --ei hz 0; sleep 1
+  cast_yes_twice "1/4: Telefondaki pencerede Tek uygulama'yı, sonra LinkToMac (Dev)'i seç. Ardından telefona dokunma" || return
+  sleep 2; motion --es mode page; sleep 2; echo "   the encoder: $(enc_config)"
+  mac_url cast-mark; sleep 3; local st; st="$(video_stats)"; echo "   $st"; num "$(val "$st" shown) >= 60" && ok "the app's picture arrives" || bad "hardly any picture: $st"
+  turns_within landscape 1500; sleep 2; turns_within portrait 1500; sleep 2
+  tell "2/4: Telefonda bildirim paneli açık. Mac'teki pencerede görünmemeli"; "${ADB[@]}" shell cmd statusbar expand-notifications; sleep 6; "${ADB[@]}" shell cmd statusbar collapse; sleep 1
+  echo "-- leaving the app and coming back"; seen_within 'APP away' 3 "the Mac says that the app is not on the screen" go_home; sleep 3
+  [[ "$(cast_line)" == Connected* ]] && ok "the sharing goes on" || bad "the sharing ended: $(cast_line)"
+  seen_within 'APP on the screen' 3 "the app is back" motion --es mode page; mac_url cast-mark; sleep 2; st="$(video_stats)"; num "$(val "$st" shown) >= 30" && ok "and so is its picture ($(val "$st" shown) frames in 2 s)" || bad "no picture after coming back: $st"
+  echo "-- the app is closed"; motion --es close yes; sleep 5; echo "   NOTE the Mac says '$(cast_line)', away: $(video_said APP | tail -1), capture $(capture_up && echo runs || echo ended)"
+  if [[ "$(cast_line)" == Connected* ]]; then mac_url cast-stop; fi
+  within 5 capture_up >/dev/null && ok "both ends are done" || bad "the capture goes on"; phone_says 'encoder: stopped' 5 && ok "the encoder is gone" || bad "the encoder still runs"; keep_log
+}
+
+castapp_lose_encoder() {
+  echo "-- the encoder is taken away"; local st; mac_url cast-mark; sleep 1; enc LOSE; phone_says 'once more in' 3 && ok "the phone sets up another one" || bad "the phone did not notice"; sleep 4; st="$(video_stats)"; echo "   $st"
+  num "$(val "$st" stop) <= 2000 and $(val "$st" shown) >= 120" && [[ "$(cast_line)" == Connected* ]] && ok "the picture stood still for $(val "$st" stop) ms (limit 2000), and nobody was asked again" || bad "stood still for $(val "$st" stop) ms, $(val "$st" shown) frames, the Mac says '$(cast_line)'"
+}
+
+castapp_screen() {
+  motion --es mode page --es turn portrait --es secure off --ei hz 0; sleep 1
+  offered_first & cast_yes_twice "3/4: Bir kez daha: bu kez Tüm ekran'ı seç ve başlat. Ardından telefona dokunma" || return
+  sleep 3; motion --es mode page; sleep 1; echo "   the encoder: $(enc_config)"
+  echo "-- a page that hides itself"; seen_within 'HINT on' 5 "the hint is there" motion --es secure on; sleep 3
+  seen_within 'HINT off' 4 "the page is back and the hint gone" motion --es secure off; sleep 1
+  castapp_lose_encoder
+  echo "-- the screen goes off"; cast_from; "${ADB[@]}" shell input keyevent KEYCODE_SLEEP; cast_says "Your phone's screen went off." 5 && ok "the Mac says why it ended" || bad "the Mac says '$(cast_line)'"
+  within 5 capture_up >/dev/null && ok "the capture is over" || bad "the capture goes on"; keep_log
+}
+
+# The two things the first round left open, within ONE yes, about 40 seconds.
+castapp_rest() {
+  motion --es mode page --es turn portrait --es secure off --ei hz 0; sleep 1
+  cast_yes_twice "1/2: Telefonda Tek uygulama'yı, sonra LinkToMac (Dev)'i seç. Sonra Mac'teki pencereye bak" || return
+  sleep 2; motion --es mode page; sleep 2
+  tell "2/2: Telefonda bildirim paneli açık. Mac'teki pencerede görünüyor mu, bak"; "${ADB[@]}" shell cmd statusbar expand-notifications; sleep 8; "${ADB[@]}" shell cmd statusbar collapse; sleep 2
+  castapp_lose_encoder
+  mac_url cast-stop; within 5 capture_up >/dev/null && ok "both ends are done" || bad "the capture goes on"; keep_log
+}
+
+scenario_castapp() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon usb; stream_log
+  if [[ "${CAST_PART:-}" == rest ]]; then castapp_rest; "${ADB[@]}" shell svc power stayon false; return; fi
+  [[ "${CAST_PART:-}" == screen ]] || castapp_single
+  sleep 2
+  [[ "${CAST_PART:-}" == app ]] || castapp_screen
+  "${ADB[@]}" shell svc power stayon false
+  if [[ "${CAST_PART:-}" != app ]]; then tell "4/4: Telefonun kilidini aç, bitti"; for _ in $(seq 1 60); do "${ADB[@]}" shell dumpsys window | grep -q 'mDreamingLockscreen=false' && break; sleep 1; done; fi
+}
+
+exempt() { "${ADB[@]}" shell dumpsys deviceidle whitelist | grep -qE "^user,$PKG,"; }
+set_exempt() { "${ADB[@]}" shell dumpsys deviceidle whitelist "$1$PKG" >/dev/null 2>&1; } # + or -
+remember_exempt() { PUT_BACK_SLEEP=1; if exempt; then PUT_BACK_EXEMPT=yes; else PUT_BACK_EXEMPT=no; fi; echo "   the debug app was exempt from battery optimisation: $PUT_BACK_EXEMPT"; }
+idle_state() { echo "light $("${ADB[@]}" shell dumpsys deviceidle get light | tr -d '\r'), deep $("${ADB[@]}" shell dumpsys deviceidle get deep | tr -d '\r'), screen $("${ADB[@]}" shell dumpsys deviceidle get screen | tr -d '\r'), charging $("${ADB[@]}" shell dumpsys deviceidle get charging | tr -d '\r')"; }
+
+asleep_ask() { # name, limit in seconds or "note": the Mac asks, the phone is not touched, the Mac takes it back
+  local t ms="" up=""; echo "-- $1: $(idle_state)"
+  forget_log; cast_from; t="$(clock)"; mac_url cast
+  for _ in $(seq 1 150); do phone_log | grep -qF 'quic: asking the user' && { ms="$(ms_since "$t")"; break; }; [[ "$(cast_line)" == Needs* ]] && break; sleep 0.1; done
+  [[ -n "$ms" ]] && for _ in 1 2 3 4 5 6 7 8; do notif_up 1007 && { up=yes; break; }; sleep 0.25; done
+  if [[ -n "$ms" && -n "$up" ]]; then
+    if [[ "$2" == note ]]; then echo "   NOTE the notification was there after $ms ms"; else num "$ms <= $2 * 1000" && ok "the notification was there after $ms ms (limit $2 s)" || bad "the notification came after $ms ms (limit $2 s)"; fi
+  elif [[ "$2" == note ]]; then echo "   NOTE no notification within 15 s; the Mac says '$(cast_line)'"
+  else bad "no notification within 15 s; the Mac says '$(cast_line)'"; fi
+  echo "   the phone's screen: $("${ADB[@]}" shell dumpsys power | grep -m1 -oE 'mWakefulness=[A-Za-z]+')"
+  mac_url cast-stop; for _ in $(seq 1 20); do notif_up 1007 || break; sleep 0.5; done; sleep 2
+}
+
+scenario_castsleep() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  stream_log; remember_exempt; set_exempt +
+  "${ADB[@]}" shell input keyevent KEYCODE_SLEEP; sleep 5
+  asleep_ask "the screen is off" 5
+  "${ADB[@]}" shell dumpsys battery unplug >/dev/null
+  "${ADB[@]}" shell dumpsys deviceidle force-idle light >/dev/null; sleep 20; asleep_ask "light sleep" 5
+  # Two minutes: long enough for a link that no longer answers its ping (every 60 s) to be given up.
+  "${ADB[@]}" shell dumpsys deviceidle force-idle deep >/dev/null; sleep 20; asleep_ask "deep sleep" 5
+  "${ADB[@]}" shell dumpsys deviceidle force-idle deep >/dev/null; sleep 130; asleep_ask "deep sleep for two minutes" 5
+  set_exempt -; "${ADB[@]}" shell dumpsys deviceidle force-idle deep >/dev/null; sleep 130; asleep_ask "deep sleep for two minutes, not exempt" note
+  restore_sleep; exempt && echo "   exempt again: yes" || echo "   exempt again: no"; keep_log
+}
+
+# The phone's clock minus the Mac's in ms (one decimal), from the quickest of two hundred questions over one open shell: about half a millisecond off at most.
+# Starting a command for every question was 24 ms off, because the phone needs longer to start it than to answer.
+clock_offset() {
+  python3 -I - "${ADB[@]}" <<'P'
+import subprocess, sys, time
+shell = subprocess.Popen(sys.argv[1:] + ["shell", "-T"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+def ask(words):
+    a = time.time(); shell.stdin.write(words + "\n"); shell.stdin.flush(); answer = shell.stdout.readline(); b = time.time()
+    return b - a, answer.strip(), (a + b) / 2
+ask("echo ready"); best = None
+for _ in range(200):
+    took, phone, middle = ask("echo $EPOCHREALTIME")
+    if best is None or took < best[0]: best = (took, float(phone) - middle)
+shell.stdin.close(); shell.wait(); print(round(best[1] * 1000, 1))
+P
+}
+plugged() { "${ADB[@]}" get-state >/dev/null 2>&1; }
+
+# requests ("minute time …"), dumpsys deviceidle: Android's own list of when it slept, and what the phone was doing at each request. Fails if it was awake.
+slept_at() {
+  python3 -I - "$1" "$2" <<'P'
+import re, sys, time
+now = time.time(); states = []; clock = lambda t: time.strftime("%H:%M:%S", time.localtime(t))
+for line in open(sys.argv[2], encoding="utf-8", errors="replace"):
+    m = re.match(r"\s*([a-z]+(?:-[a-z]+)?):\s*-(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+)s)?(?:(\d+)ms)?(.*)", line)
+    if m:
+        d, h, mi, s, ms = (int(x or 0) for x in m.groups()[1:6])
+        states.append((now - (d * 86400 + h * 3600 + mi * 60 + s + ms / 1000), m[1], m[7].strip()))
+states.sort(); awake = False
+for line in open(sys.argv[1], encoding="utf-8"):
+    minute, asked = line.split(" ")[:2]; before = [x for x in states if x[0] <= float(asked)]
+    state = before[-1] if before else (0, "unknown", ""); asleep = "idle" in state[1]; awake |= not asleep
+    print(("ok   " if asleep else "FAIL ") + f"minute {minute} ({clock(float(asked))}): {state[1]} since {clock(state[0])} {state[2]}")
+sys.exit(awake)
+P
+}
+
+scenario_castnight() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  local offset start at asked said results file=/data/local/tmp/ltm-night.log; results="$(mktemp)"
+  remember_exempt; set_exempt +; offset="$(clock_offset)"; echo "   the phone's clock is $offset ms ahead of the Mac's"
+  "${ADB[@]}" shell "rm -f $file; setsid logcat -s LinkToMac:I -v epoch -f $file >/dev/null 2>&1 </dev/null &"; "${ADB[@]}" shell input keyevent KEYCODE_SLEEP
+  tell "Telefonu sök, aynı ağda bırak ve dokunma. Ekranı kapalı kalsın"
+  for _ in $(seq 1 600); do plugged || break; sleep 1; done; plugged && { bad "the phone was never unplugged"; return; }
+  caffeinate -i & AWAKE_PID=$!; start="$(date +%s)"; echo "   unplugged at $(date +%T)"
+  for at in ${NIGHT_AT:-10 20 35}; do
+    while [[ $(($(date +%s) - start)) -lt $((at * 60)) ]]; do sleep 2; done
+    plugged && echo "   note: the phone was plugged in again before minute $at"
+    cast_from; asked="$(clock)"; mac_url cast; sleep 20; said="$(tail -n +"$CAST_FROM" "$MAC_LOG" | grep -o '\[CastTest\] .*' | head -1 | cut -c12-)"; mac_url cast-stop; sleep 3
+    echo "$at $asked $said" >>"$results"; echo "   minute $at ($(date +%T)): the Mac said '$said'"
+  done
+  tell "Ölçüm bitti. Telefonu yeniden tak"
+  for _ in $(seq 1 3600); do plugged && break; sleep 1; done; plugged || { bad "the phone did not come back"; return; }
+  sleep 3; "${ADB[@]}" shell cat "$file" >"$LOG.night" 2>/dev/null; "${ADB[@]}" logcat -d -s LinkToMac:I -v epoch >>"$LOG.night"; "${ADB[@]}" shell "pkill -f ltm-night.log; rm -f $file"
+  python3 -I - "$results" "$LOG.night" "$offset" <<'P' || fail=1
+import re, sys
+offset = float(sys.argv[3]) / 1000; came = []
+for line in open(sys.argv[2], encoding="utf-8", errors="replace"):
+    m = re.match(r"\s*(\d+\.\d+)\s", line)
+    if m and "quic: asking the user" in line: came.append(float(m[1]) - offset)
+failed = False
+for line in open(sys.argv[1], encoding="utf-8"):
+    minute, asked, said = line.rstrip("\n").split(" ", 2); asked = float(asked)
+    hit = min((c - asked for c in came if -1 < c - asked < 25), default=None)
+    good = hit is not None and hit <= 5; failed |= not good
+    print(("ok   " if good else "FAIL ") + f"minute {minute}: " + (f"the phone asked its user after {max(hit, 0) * 1000:.0f} ms (limit 5 s)" if hit is not None else f"the request never arrived; the Mac said '{said}'"))
+sys.exit(failed)
+P
+  echo "-- how the phone slept (a request that found it awake says nothing about sleep)"; "${ADB[@]}" shell dumpsys deviceidle >"$LOG.idle"; slept_at "$results" "$LOG.idle" || fail=1; rm -f "$LOG.idle"
+  restore_sleep; rm -f "$results"; cat "$LOG.night" >>"$LOG"; rm -f "$LOG.night"
+}
+
+latency() { # the frames of the last twenty seconds, from the phone's drawing to the Mac's refresh; prints the Mac's line
+  local n clock_us ahead; n="$(phone_log | grep -c 'encoder: CLOCK')"; enc CLOCK
+  for _ in $(seq 1 20); do [[ "$(phone_log | grep -c 'encoder: CLOCK')" -gt "$n" ]] && break; sleep 0.1; done
+  clock_us="$(phone_log | grep -o 'encoder: CLOCK [0-9]*' | tail -1 | grep -o '[0-9]*$')"; ahead="$(clock_offset)"; [[ -n "$clock_us" && -n "$ahead" ]] || return 1
+  n="$(video_said LATENCY | grep -c .)"; mac_url "cast-latency?seconds=$(python3 -c "print($clock_us / 1e6 - $ahead / 1e3)")"; video_more LATENCY "$n" 5
+}
+open_link() { # narrow_link in front of the Mac's listener, wide open
+  local link=/tmp/ltm-narrow.$$ CORE; CORE="${QUIC_CORE:-$(cd "$(dirname "$0")/../native-src/quic-core" 2>/dev/null && pwd)}"
+  [[ -x "$CORE/target/debug/examples/narrow_link" ]] || { bad "build it first: cargo build --example narrow_link"; return 1; }
+  mkfifo "$link"; "$CORE/target/debug/examples/narrow_link" 0.0.0.0:53126 127.0.0.1:53125 <"$link" >/dev/null 2>&1 & NARROW_PID=$!; exec 9>"$link"; rm -f "$link"
+}
+still_within() { num "$(val "$st" stop) <= $1" && ok "the longest stop: $(val "$st" stop) ms (limit $1)" || bad "it stood still for $(val "$st" stop) ms (limit $1)"; }
+
+scenario_castfinal() {
+  need_debug_mac
+  local st l i n ms good turn want got name size=300000000 long="${FINAL_SECONDS:-180}"
+  open_link || return; wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; exec 9>&-; return; }
+  "${ADB[@]}" shell svc power stayon usb; stream_log; motion --es mode page --es turn portrait --es secure off --ei hz 0; sleep 1
+  cast_yes_twice "1/3: Telefonda Tek uygulama'yı, sonra LinkToMac (Dev)'i seç. Sonra Mac'teki pencereye bak" || { exec 9>&-; return; }
+  sleep 2; motion --es mode page; sleep 3
+  tell "2/3: Telefonda bildirim paneli açık. Mac'teki pencerede görünüyor mu, bak"; "${ADB[@]}" shell cmd statusbar expand-notifications; sleep 8; "${ADB[@]}" shell cmd statusbar collapse; sleep 2
+  tell "3/3: Teşekkürler, gerisi otomatik. Telefona 7 dakika dokunma"
+  castapp_lose_encoder; sleep 5
+
+  echo "-- a page that scrolls, $long s"; mac_url cast-mark; sleep "$long"; st="$(video_stats)"; l="$(latency)"; echo "   $st"; echo "   ${l:-no latency}"; echo "   $(pace_stats)"; echo "   quality at the end: $(quality)"
+  num "$(val "$st" shown) >= 59 * $long" && ok "$(val "$st" shown) frames, $(val "$st" fps) a second" || bad "only '$(val "$st" shown)' frames"
+  few_missing 1; still_within 500
+  num "0 < $(val "$l" min) and $(val "$l" median) <= 120" && ok "from the phone's screen to the Mac's: $(val "$l" median) ms, 95 in 100 within $(val "$l" p95) (limit 120)" || bad "latency: '$l'"
+
+  echo "-- key frames on a still screen"; motion --es mode still; sleep 4; good=0
+  for i in $(seq 1 10); do n="$(video_said 'KEY after' | grep -c .)"; mac_url cast-key; ms="$(video_more 'KEY after' "$n" 3 | grep -oE '[0-9]+')"; got="${got:-} ${ms:-none}"; [[ "${ms:-9999}" -le 500 ]] && good=$((good + 1)); sleep $((1 + i % 3)); done
+  [[ "$good" == 10 ]] && ok "ten of ten within 500 ms:$got" || bad "$good of ten within 500 ms:$got"
+
+  echo "-- turning"; motion --es mode page; sleep 2
+  for turn in landscape portrait reverse portrait; do n="$(video_said 'VIDEO now' | grep -c .)"; motion --es turn "$turn"; got="$(video_more 'VIDEO now' "$n" 5)"
+    [[ "$turn" == portrait ]] && want=1080x2340 || want=2340x1080; ms="$(grep -oE ', [0-9]+' <<<"$got" | grep -oE '[0-9]+')"
+    [[ "$got" == *" $want,"* && "${ms:-9999}" -le 1000 ]] && ok "$turn: $want, $ms ms after the last frame" || bad "$turn: '$got'"; sleep 3; done
+
+  echo "-- 300 MB from the phone beside the picture"; name="ltm-final-${RUN}.bin"; stage_phone_file "$name" "$size"; mac_url cast-mark; phone_send_staged "$name"; wait_send_line 300 >/dev/null; st="$(video_stats)"; echo "   $st"
+  check_mac_named "$name" "$size" "the file beside the picture"; rm -f "$(mac_save)/$name"; "${ADB[@]}" shell "run-as $PKG rm -f cache/outbox/$name" 2>/dev/null
+  num "$(val "$st" fps) >= 30" && ok "the picture went on: $(val "$st" fps) frames a second, $(val "$st" missing) missing" || bad "the picture stood: '$st'"
+
+  echo "-- two packets in a hundred lost, 30 s"; sleep 5; echo "loss 2" >&9; sleep 3; mac_url cast-mark; sleep 30; st="$(video_stats)"; echo "loss 0" >&9; echo "   $st"; echo "   quality: $(quality)"
+  still_within 1000
+
+  [[ "$(cast_line)" == Connected* ]] && ok "the same session all the time" || bad "the Mac says '$(cast_line)'"
+  mac_url cast-stop; within 5 capture_up >/dev/null && ok "both ends are done" || bad "the capture goes on"
+  "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false; exec 9>&-; kill "$NARROW_PID" 2>/dev/null; keep_log
+}
+
+scenario_castreal() {
+  need_debug_mac
+  local st l; wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  echo "   the Mac's band: $(system_profiler SPAirPortDataType 2>/dev/null | grep -m1 -oE 'Channel: .*')"
+  "${ADB[@]}" shell svc power stayon usb; stream_log; motion --es mode page --es turn portrait --es secure off --ei hz 0; sleep 1
+  cast_yes_twice "1/2: Telefonda onay ver (tüm ekran ya da LinkToMac (Dev)), sonra Mac'teki pencereye bak" || return
+  sleep 2; motion --es mode page; sleep 6; mac_url cast-mark; sleep 60; st="$(video_stats)"; l="$(latency)"; echo "   $st"; echo "   ${l:-no latency}"; echo "   quality at the end: $(quality)"
+  echo "   quality on the way: $(phone_log | grep -oE 'encoder: [0-9]+ kbit/s' | grep -oE '[0-9]+' | paste -sd' ' -)"
+  few_missing 5; still_within 1000
+  [[ "$(cast_line)" == Connected* ]] && ok "the session held" || bad "the Mac says '$(cast_line)'"
+  tell "2/2: Bitti, teşekkürler"; mac_url cast-stop; within 5 capture_up >/dev/null && ok "both ends are done" || bad "the capture goes on"
+  "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false; keep_log
+}
+
+scenario_castold() {
+  need_debug_mac
+  local old="${PKG_OLD:-com.grkndev.linktomac}"; "${ADB[@]}" shell am force-stop "$PKG"; "${ADB[@]}" shell am start -n "$old/.MainActivity" >/dev/null 2>&1; sleep 12
+  cast_from; mac_url cast
+  cast_says 'Update Link to Mac on your phone to see its screen here.' 10 && ok "the released app ($("${ADB[@]}" shell dumpsys package "$old" | grep -m1 -o 'versionName=.*' | tr -d '\r')) is told to update" || bad "the Mac says '$(cast_line)'"
+}
+
 scenario_oldmac() {
   [[ -z "$(mac_debug_pid)" ]] || { echo "quit the Mac Debug app first: this scenario needs the installed (old) app instead"; exit 2; }
   pgrep -f "/Applications/LinkToMac.app/Contents/MacOS" >/dev/null || { echo "the installed Link to Mac app is not running"; exit 2; }
@@ -1391,6 +2063,20 @@ case "$SCENARIO" in
   folder2phone) scenario_folder2phone ;;
   relaylimit) scenario_relaylimit ;;
   regress) scenario_regress ;;
+  cast) scenario_cast ;;
+  castenc) scenario_castenc ;;
+  castenc2) scenario_castenc2 ;;
+  castvideo) scenario_castvideo ;;
+  castadapt) scenario_castadapt ;;
+  videosynth) scenario_videosynth ;;
+  castwindow) scenario_castwindow ;;
+  castpace) scenario_castpace ;;
+  castapp) scenario_castapp ;;
+  castsleep) scenario_castsleep ;;
+  castnight) scenario_castnight ;;
+  castfinal) scenario_castfinal ;;
+  castreal) scenario_castreal ;;
+  castold) scenario_castold ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;
   *) echo "unknown scenario '$SCENARIO'"; exit 2 ;;

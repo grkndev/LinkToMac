@@ -18,6 +18,7 @@ struct OverviewPage: View {
             VStack(alignment: .leading, spacing: 16) {
                 hero
                 actions
+                castRow
                 if let incoming = client.incomingFile { incomingRow(incoming) }
                 WeightedHStack(weights: [1.25, 1], spacing: 16) {
                     recentNotifications
@@ -133,7 +134,34 @@ struct OverviewPage: View {
             }
             .buttonStyle(.plain)
             action(icon: "lock", title: "Lock Phone", soon: true, position: .middle)
-            action(icon: "airplayvideo", title: "Cast Screen", soon: true, position: .last)
+            if let cast = client.cast {
+                Button(action: cast.toggle) {
+                    action(icon: "airplayvideo", title: cast.status.isRunning ? "Stop Casting" : "Cast Screen", position: .last)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    /// What is happening with the phone's screen, while there is something to say.
+    @ViewBuilder private var castRow: some View {
+        if let cast = client.cast, let line = cast.status.line {
+            HStack(spacing: 12) {
+                DSCircleIcon(icon: "airplayvideo", fill: M3.primaryContainer, ink: M3.onPrimaryContainer)
+                Text(line).font(.system(size: 13)).foregroundStyle(M3.onSurface).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                if cast.status.isRunning {
+                    Button(action: cast.toggle) {
+                        Text(cast.status == .live ? "Stop" : "Cancel").font(.system(size: 13, weight: .medium)).foregroundStyle(M3.onSurface)
+                            .padding(.horizontal, 16).frame(height: 30)
+                            .background(Capsule().fill(M3.surfaceContainerHigh))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(M3.surfaceContainer))
         }
     }
 
