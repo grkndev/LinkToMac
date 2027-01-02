@@ -39,7 +39,7 @@ fourth is a stock-Android system service the Android app talks to through a tric
 | **Battery telemetry** | WebSocket `stat` frames | Yes — *or* LAN-direct (§5.1) | Both ways (Mac↔Phone) |
 | **Notification mirroring** | WebSocket `note` frames | Yes — *or* LAN-direct (§5.1) | Phone → Mac |
 | **Message (SMS) mirroring + replies** | WebSocket `sms` frames | Yes — *or* LAN-direct (§5.1) | Phone → Mac (mirror); Mac → phone (reply request), phone → Mac (ack) |
-| **QUIC data plane** *(files ride on it; screen, audio and camera are planned)* | QUIC (UDP) between the phone and the Mac, set up through `cmd` control actions (§5.6) | No — LAN only (the phone's own hotspot counts, §5.1) | Both ways |
+| **QUIC data plane** *(files ride on it, and in debug builds the phone's screen, §5.7; audio and camera are planned)* | QUIC (UDP) between the phone and the Mac, set up through `cmd` control actions (§5.6) | No — LAN only (the phone's own hotspot counts, §5.1) | Both ways |
 | **App updates** | Sparkle appcast (Mac) / GitHub "latest release" API (Android: the app downloads the APK itself, §3.9) | No — GitHub | GitHub → app |
 | **Media (now playing + controls)** | WebSocket `stat` frames (`media`, `mediaArt` / `mediaCmd`, §5.5) | Yes — *or* LAN-direct (§5.1) | Phone → Mac (state); Mac → phone (controls) |
 | **Proximity auto-lock** | BLE advertisement | **No** (fully local) | Phone advertises → Mac decides |
@@ -1106,8 +1106,8 @@ existing `stat` plaintext, so the relay is untouched. Pinned by `protocol-vector
 > **Status.** The control and session layer (Phase 1) and **file transfer in both directions** (Phase 2) are built and
 > first shipped in the pre-release v0.14.0-beta.1. A file takes QUIC when the phone is on the LAN-direct link (§5.1; since phase 2b also on its own
 > Mobile Hotspot) and announced `q1`, and the WebSocket path
-> (§5.4) otherwise. Screen, audio and camera streams arrive in later phases (plan `docs/plans/2026-11-14-quic-data-plane.md`), and this section is
-> rewritten in full when they do (stage 6.11). What is described here is what the code does today; the per-component detail lives in
+> (§5.4) otherwise. The phone's screen on the Mac rides on the same session and has its own section (§5.7). Audio and camera are planned
+> (`docs/plans/2026-11-14-quic-data-plane.md`). What is described here is what the code does today; the per-component detail lives in
 > `mac/CLAUDE.md` (`Quic/`) and `mobile/CLAUDE.md` (`quic/`, `native-src/quic-core`).
 
 **Why.** Large files, screen and media streaming don't fit the WebSocket path (the relay's 1 MiB frame and 120
@@ -1182,7 +1182,43 @@ last two as a second defence); the Diagnostics report carries a "QUIC data plane
 state and RTT / loss / congestion numbers only. Honest caveat: the RTT is quinn's smoothed value on a mostly idle
 link — it read 76–81 ms where `ping` said 19–32 ms — so it is not a ping.
 
-**The screen's frames (Phase 3, stage 3.4; debug builds only until phase 3 is complete).** Every encoded frame has a unidirectional stream of its own, so a lost
+**Tests.** Shared vectors (`protocol-vectors/quic-control.json`, run by Swift, Kotlin and, for the ALPN and channels,
+Rust); pure rule engines on both sides with an injected clock (`QuicSession`, `QuicHandshake`, `QuicGate`, `PeerCaps`);
+the real Mac listener against the real Rust client over localhost (`mac/scripts/quic-it.sh`); a phone debug build
+against a Mac Debug build (`mobile/scripts/quic-device-test.sh`). Two Network.framework behaviours cost time and are
+recorded in `mac/CLAUDE.md`: a datagram arriving with no datagram flow attached shows up as a *connection* with
+stream id 0 (told apart only by `usableDatagramFrameSize > 0`), and `group.cancel()` alone does not release the
+connection's UDP socket while the peer stays connected (streams and the datagram flow are cancelled first).
+
+### 5.7 The phone's screen on the Mac
+
+> **Status.** Built (Phase 3, stages 3.1 to 3.8), **in debug builds only** until the phase's general test has passed: a release build of the Mac app shows
+> "Soon" and the phone's answers `unsupported`. Watching only. It runs over the session of §5.6, on the LAN-direct link (§5.1, the phone's own hotspot
+> included) and never over the relay. The per-component detail is in `mac/CLAUDE.md` (`Quic/Cast…`, `Quic/Video…`) and `mobile/CLAUDE.md` (`quic/`).
+
+**1. Asking and agreeing (stages 3.1, 3.2).** Nothing is captured before the phone's user has said yes, and every sharing asks again:
+
+1. *Cast Screen* on the Mac sends `q.req` with kind `cast` and a wish for the picture (codecs, size, frame rate).
+2. The phone shows a notification: Android does not let an app that is not in front open a window by itself. **Decline**, swiping it away and 60 s without an
+   answer are all a no.
+3. A tap opens Android's own consent window (`CastConsentActivity`). Only its yes starts `CaptureService`, a foreground service of type `mediaProjection`.
+4. Once the capture really runs, the phone sends `q.accept`, the Mac offers a session, the phone connects, and only then the encoder starts (`CastPrompt`).
+
+Neither outlives the other: the session's end stops the capture, and the capture's end (Android's stop button, the screen going off, a lock) ends the session.
+`CaptureService` is separate from `ClipForegroundService` on purpose: a capture cannot come back by itself after a kill, because its consent is used up, and
+nothing that goes wrong in it may take the clipboard or a file down. While it runs the phone's screen dims but stays on.
+
+**Lines on the session stream.** One line of text each; a line a side does not know is ignored.
+
+| Line | Who writes it | Meaning | Pinned by |
+|---|---|---|---|
+| `OK` / `NO` | Mac | the token was right, or not | `quic-it.sh` |
+| `END` | Mac | the session is over (the phone sends `q.end` and closes) | `quic-it.sh` |
+| `KEY` | Mac | a whole frame is needed: one is missing, decoding failed, or the screen is being copied | `quic-it.sh` |
+| `WISH {…}` | Mac | other settings while the picture is shown; the fields of the `q.req` | `wish` vectors |
+| `STATE {…}` | phone | `visible`: the shared app left the screen or came back; `end`: why it is about to end | `cast_state` vectors |
+
+**2. The picture's way (stages 3.3, 3.4).** `ScreenEncoder` lets Android draw the screen into a hardware encoder; `VideoSender` hands every frame to the Rust core. Every encoded frame has a unidirectional stream of its own, so a lost
 packet holds up one frame and not the ones after it: channel `0x02` ‖ flags `u8` (bit 0 = key frame) ‖ frame number `u32` ‖ `pts_us` `u64` (the phone's monotonic
 clock) ‖ length `u32` ‖ for a key frame codec `u8`, width `u16`, height `u16` ‖ the Annex-B data; big-endian, at most 8 MiB. Every key frame names its picture's
 size, so turning the phone needs no message that could race the frames it is about. The header is written by Rust (`video.rs`) and read by Swift
@@ -1195,28 +1231,7 @@ either the missing frame or a key frame ends the wait. Priorities on the phone: 
 new stream credit by itself, so `StreamCredit` renews it as frames finish; if the Mac lets no stream begin for 2 s the phone ends the session (`NoCredit`) instead of
 showing a frozen picture.
 
-**The window on the Mac (stage 3.6).** macOS decodes in hardware inside the layer that shows the picture (`AVSampleBufferDisplayLayer`), fed from a queue of its own, so
-a busy user interface holds nothing up. The phone writes Annex-B (start codes); `VideoUnits` rewrites each frame with lengths instead and takes the parameter sets of
-every key frame for the format. The Mac asks for HEVC first where it decodes it in hardware (1.9 ms a frame on an Apple silicon Mac, H.264 2.4 ms), then H.264. *Frames arrive unevenly and are shown evenly:* the encoder and the Wi-Fi hold some back by 10 to 30 ms, and shown as they come one picture stays for two refreshes
-and the next is never seen (14.5 a second, counted on the screen; the picture looks restless although nothing is missing). `FramePacer` lets every frame wait until 95 in
-100 would have been there, for at most 34 ms, and gives it a refresh of its own (1.3 a second never seen, about 15 ms later). A link that pauses for longer shows the
-pause; the picture does not stay behind afterwards. When decoding fails nothing
-can be shown before the next key frame, so `CastPicture` asks for one (`KEY`) and waits. The window has the shape of the phone's screen and turns with it, from the size
-in the key frame's header. Closing it ends the session, because a screen that is shared and not seen would be wrong. Watching only: nothing is sent to the phone.
-
-**One app instead of the whole screen, and what can go wrong (stage 3.7).** From Android 14 on the phone's consent window offers both, and the
-user picks there. A shared app's picture has the size of its window and no status bar or notifications. While it is not on the phone's screen the sharing goes on
-and the phone says so with a line on the session stream, `STATE {"visible":false}`; which app it is, is never said. The same line explains an end that is not the user's own
-stop (`STATE {"end":"screen_off"}` or `"failed"`, `cast_state` vectors), 200 ms before the session closes, because closing throws away what is still on its way.
-An encoder that fails is set up anew within the same consent, three times in 30 s at most (`EncoderRetry`). An app that forbids capturing (`FLAG_SECURE`) arrives black:
-that is Android's doing and the phone is not told, so the Mac looks at the picture itself and offers an explanation after two seconds of black (`BlackPicture`).
-
-**Asking a phone that sleeps (stage 3.8).** The request travels over the LAN link that `ClipForegroundService` holds, without any push service. Measured on a Galaxy
-S24 Ultra (Android 17): the notification was there 0.6 s after the Mac asked while the phone slept lightly, unplugged, and after 0.2 to 0.3 s in deep Doze forced over
-USB, with and without the exemption from battery optimisation; the link never broke. Hours of real deep sleep without a cable were not measured. Should the link be
-gone by then, the Mac says "Needs your phone on the same Wi-Fi." although the phone lies next to it.
-
-**Quality that follows the network (stage 3.5).** `RateController` (`rate.rs`) says twice a second how the encoder should work, between what the user allows and the
+**3. Quality that follows the network (stage 3.5).** `RateController` (`rate.rs`) says twice a second how the encoder should work, between what the user allows and the
 least that still makes a picture: 1080 at 60 from 12 to 5 Mbit/s, 1080 at 30 from 5 to 3, 720 at 30 from 3 to 0.6. It tells two kinds of slow apart. A link that is
 too *narrow* delivers less than the encoder makes; one that *pauses* (a busy 2.4 GHz Wi-Fi) delivers everything a little later, and a smaller picture would not help.
 So a cut needs trouble (a fifth of the bytes missing over 1.5 s, or the median frame 65 ms slower than in calm times; 25 of them because QUIC may keep an
@@ -1230,13 +1245,29 @@ The user's choices (Mac Settings ▸ Screen) travel in the `q.req` and, while th
 `adapt` they are the most, without it they are used as they are and a slow link makes the picture jump. On a link of 3 Mbit/s the controller loses less than 1 frame in a
 hundred where a fixed 12 Mbit/s loses 9 in ten (`tests/rate.rs`, over a real connection through a narrowed relay).
 
-**Tests.** Shared vectors (`protocol-vectors/quic-control.json`, run by Swift, Kotlin and, for the ALPN and channels,
-Rust); pure rule engines on both sides with an injected clock (`QuicSession`, `QuicHandshake`, `QuicGate`, `PeerCaps`);
-the real Mac listener against the real Rust client over localhost (`mac/scripts/quic-it.sh`); a phone debug build
-against a Mac Debug build (`mobile/scripts/quic-device-test.sh`). Two Network.framework behaviours cost time and are
-recorded in `mac/CLAUDE.md`: a datagram arriving with no datagram flow attached shows up as a *connection* with
-stream id 0 (told apart only by `usableDatagramFrameSize > 0`), and `group.cancel()` alone does not release the
-connection's UDP socket while the peer stays connected (streams and the datagram flow are cancelled first).
+**4. The window on the Mac (stage 3.6).** macOS decodes in hardware inside the layer that shows the picture (`AVSampleBufferDisplayLayer`), fed from a queue of its own, so
+a busy user interface holds nothing up. The phone writes Annex-B (start codes); `VideoUnits` rewrites each frame with lengths instead and takes the parameter sets of
+every key frame for the format. The Mac asks for HEVC first where it decodes it in hardware (1.9 ms a frame on an Apple silicon Mac, H.264 2.4 ms), then H.264. *Frames arrive unevenly and are shown evenly:* the encoder and the Wi-Fi hold some back by 10 to 30 ms, and shown as they come one picture stays for two refreshes
+and the next is never seen (14.5 a second, counted on the screen; the picture looks restless although nothing is missing). `FramePacer` lets every frame wait until 95 in
+100 would have been there, for at most 34 ms, and gives it a refresh of its own (1.3 a second never seen, about 15 ms later; with a real phone on its own hotspot 10.7 a second became 2.0, 17 ms later). A link that pauses for longer shows the
+pause; the picture does not stay behind afterwards. When decoding fails nothing
+can be shown before the next key frame, so `CastPicture` asks for one (`KEY`) and waits. The window has the shape of the phone's screen and turns with it, from the size
+in the key frame's header. The copied screen goes to the Mac's clipboard and is not sent back to the phone. Closing the window ends the session, because a screen that is shared and not seen would be wrong. Watching only: no touch and no key goes to the phone.
+
+**5. One app instead of the whole screen, and what can go wrong (stage 3.7).** From Android 14 on the phone's consent window offers both, and the
+user picks there. A shared app's picture has the size of its window and no status bar or notifications. While it is not on the phone's screen the sharing goes on
+and the phone says so with a line on the session stream, `STATE {"visible":false}`; which app it is, is never said. The same line explains an end that is not the user's own
+stop (`STATE {"end":"screen_off"}` or `"failed"`, `cast_state` vectors), 200 ms before the session closes, because closing throws away what is still on its way.
+An encoder that fails is set up anew within the same consent, three times in 30 s at most (`EncoderRetry`). An app that forbids capturing (`FLAG_SECURE`) arrives black:
+that is Android's doing and the phone is not told, so the Mac looks at the picture itself and offers an explanation after two seconds of black (`BlackPicture`).
+
+**6. Asking a phone that sleeps (stage 3.8).** The request travels over the LAN link that `ClipForegroundService` holds, without any push service. Measured on a Galaxy
+S24 Ultra (Android 17): the notification was there 0.6 s after the Mac asked while the phone slept lightly, unplugged, and after 0.2 to 0.3 s in deep Doze forced over
+USB, with and without the exemption from battery optimisation; the link never broke. Hours of real deep sleep without a cable were not measured. Should the link be
+gone by then, the Mac says "Needs your phone on the same Wi-Fi." although the phone lies next to it.
+
+**Trying it.** `mobile/scripts/quic-device-test.sh cast…` against a Mac Debug build; the scenarios, and how often each needs a yes on the phone, are listed in
+`mobile/CLAUDE.md`. `mac/scripts/quic-it.sh` runs the frames and the session lines over localhost without a phone.
 
 ---
 
@@ -1610,7 +1641,7 @@ protocol-vectors/   wire vectors BOTH codecs must pass (README.md explains the f
   file-frame.json   the `file` frame plaintext: parse, encode, over-long header, malformed
   dir-sanitize.json how a peer-supplied folder path is made safe
   stat-media.json   the media fields of `stat` (now playing + controls)
-  quic-control.json the QUIC control plane: q.* actions, channels, handshake, stat.caps, the gate (§5.6)
+  quic-control.json the QUIC control plane: q.* actions, channels, handshake, stat.caps, the gate (§5.6); the screen: video, wish, cast_state (§5.7)
 
 mac/
   project.yml                    XcodeGen spec (app + share extension + LinkToMacTests); the .xcodeproj is generated
@@ -1681,8 +1712,11 @@ mobile/modules/selfadb/android/src/main/java/expo/modules/selfadb/
                             QuicCore (guarded JNI loader/facade), QuicSelfTest (debug echo check); files: FileTransportChoice, QuicFileStream (codec),
                             QuicFileReceiver (rules) + QuicFileInbound (glue) + PendingJournal (register) + MediaStorePending, QuicFileSender,
                             QuicFallback / CrossResume / WsBridge (one file across both paths), LanWait (files waiting for the LAN), LanDoubt (a side that vanished silently)
+                            the phone's screen (§5.7): CastPrompt + CastConsentActivity (asking the user), CaptureService + CaptureStart (the foreground service),
+                            ScreenEncoder + EncoderConfig (EncoderPlan) + EncoderRetry (the encoder), VideoSender (frames to the core), EncodeStats + EncodeMeter (debug)
   ProgressGate.kt / LatestOnly.kt   rate limits for Files-screen progress events and for the received-files notification
 mobile/modules/selfadb/android/src/debug/…/QuicSelfTestReceiver.kt   debug variant only: lets adb start the echo self-test / read the status
+mobile/modules/selfadb/android/src/debug/…   also debug only, for the screen: MotionActivity (a page to film), CaptureProbeActivity, VideoSynth (made-up frames)
 mobile/modules/selfadb/android/src/test/…/   JUnit: FileFrameVectorTest, FileInboxTest, FileSinkTest, FolderWalkerTest, FileHistoryTest, AppUpdateTest
 
 mobile/native-src/clipboard-agent/
@@ -1691,7 +1725,7 @@ mobile/native-src/clipboard-agent/
 
 mobile/native-src/quic-core/  Rust crate → libquic_core.so (gitignored; build-so.sh): client.rs (the phone's QUIC client), pin.rs (fingerprint pinning),
                               file.rs (the file stream: codec, send, receive), video.rs (frame header, DropPolicy), rate.rs (quality that follows the link), channel.rs / batch.rs / params.rs / error.rs, jni_api.rs (thin JNI); tests/ (in-process server, vectors, pin, Mac cert);
-                              examples/ (echo_client, session_client — driven by the Mac's quic-it.sh)
+                              examples/ (echo_client, session_client — driven by the Mac's quic-it.sh; narrow_link — a slow network to stand in the way)
 mobile/scripts/               check-log-privacy.mjs (+ test), quic-device-test.sh (on-device QUIC scenarios), build-brand-assets.mjs
 
 mobile/src/

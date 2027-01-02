@@ -1304,7 +1304,7 @@ bildirim panelinin Mac'te görünmemesi. İkisi de `CAST_PART=rest quic-device-t
 Ölçülmeyen: saatlerce dokunulmamış, kablosuz telefon.)*
 *(Sonuç, 2027-01-02: **3.8 kapandı, kullanıcı kararıyla.** Uygulama kodu değişmedi (1. karar). Uzun gerçek uyku için ayrı test yapılmayacak: en kötü sonuç ilk isteğin ulaşmaması, veri kaybı beklenmez. Özellik günlük uygulamaya gelince bir sabah telefona dokunmadan bir kez denenecek; bildirim gelmezse 2. karar uygulanır.)*
 
-### [ ] 3.9 Dokümantasyon güncellemesi (Faz 3)
+### [x] 3.9 Dokümantasyon güncellemesi (Faz 3)
 
 **Yapılacaklar.** `mobile/CLAUDE.md` (CaptureService, ScreenEncoder, VideoSender, BitrateController), `mac/CLAUDE.md` (`Quic/Video*`, `CastWindow`, Cast karosu), kök `CLAUDE.md`, `TECHNICAL.md` (video başlığı, oturum stream'i), `protocol-vectors/README.md`, `RoadMap.md` ("Mirror your Android screen to Mac" maddesi).
 
@@ -1312,9 +1312,20 @@ bildirim panelinin Mac'te görünmemesi. İkisi de `CAST_PART=rest quic-device-t
 
 **Bitti ölçütü.** Dokümanlar kodla uyumlu.
 
+*(Sonuç, 2027-01-02: **geçti.** `TECHNICAL.md`'de ekran kendi bölümünde (§5.7: istek ve onay, oturum satırlarının tablosu, görüntünün yolu, kalite, pencere, tek uygulama, uyuyan telefon); §5.6'dan taşınan hiçbir ölçüm kaybolmadı. Faz 3'ün 29 uygulama dosyası hem bir `CLAUDE.md`'de hem `TECHNICAL.md` haritasında.
+Kök `CLAUDE.md`'ye iki uygulamayı bağlayan kurallar, `mobile/CLAUDE.md`'ye deneme senaryolarının tablosu eklendi; eskimiş bir cümle düzeltildi (kodlayıcı hatası artık paylaşımı hemen bitirmiyor). `README.md` yayına kadar değişmez. Açılış listesi 3.10'un sonunda. Kod değişmedi, testler 3.10'da koşulur.)*
+
 ### [ ] 3.10 Faz 3 genel testi
 
 **Beklenen sonuç.** Tüm bileşen testleri geçer; cihazda: (1) 1080p 60 fps yayın, **uçtan uca gecikme ≤ 120 ms** (iki ekran aynı karede kronometreyle çekilerek ölçülür); (2) %2 yapay paket kaybında görüntü 1 sn içinde toparlanır; (3) ekran dönünce yayın kopmaz; (4) *(çıkarıldı, kullanıcı kararı 2027-01-02: uyku 3.8'de ölçüldü; uzun gerçek uyku, özellik günlük uygulamaya gelince bir sabah telefona dokunmadan tek "Cast Screen" ile görülecek)*; (5) `FLAG_SECURE` siyah, çökme yok; (6) bitrate ağa uyum sağlar; (7) mevcut özellikler regresyonsuz; (8) 3.4'ten taşınan uzun ölçüm (`VIDEO_FULL=1 quic-device-test.sh castvideo`): 3 dk 1080p60 eksik kare ≤ %1, duran ekranda 10 tam kare isteği ≤ 500 ms, 4 döndürme ≤ 1 sn, yayın sırasında telefondan 300 MB dosya sağlam ve görüntü sürüyor; (9) 3.5'ten: `castadapt` gerçek bir 2,4 GHz ağda; (10) 3.7'den: `CAST_PART=rest castapp` (düşürülen kodlayıcı ≤ 2 sn'de döner; tek uygulama paylaşılırken bildirim paneli Mac'te görünmez). Hedefe ulaşılamazsa (0.8 kapısına göre) hedef 1080p 30 fps / 720p'ye iner — bu değişiklik kullanıcı onayıyla plana yazılır.
+
+**Açılış listesi (3.9'da çıkarıldı; 3.10 geçince, kullanıcı onayıyla yapılır).** Özelliği deneme sürümünden herkese açmak için değişecek yerler:
+1. Mac: `CastController.isAvailable` (karo, Ayarlar ▸ Screen ve `QuicService`'teki `askedKinds` buna bağlı).
+2. Telefon: `ClipForegroundService.quic()` içindeki `consentKinds` (bugün yalnız `debuggable`).
+3. İki uygulama birlikte çıkar: eski telefon uygulaması `unsupported` döner, Mac "Update Link to Mac on your phone" der.
+4. Dokümanlar: `README.md` (özellik tablosu, kullanım, gizlilik, "roadmap" cümlesi), `RoadMap.md` maddesi `[x]`, `TECHNICAL.md` §5.7 durum notu, `CLAUDE.md` dosyalarındaki "debug builds only" cümleleri, sürüm notu.
+5. Release denetimi: `mac/scripts/quic-it.sh --release` işaretleri (`[CastTest]`, `cast-…`) Release'te yine 0 olmalı; telefonda `EncodeMeter` yalnız debug kalır.
+6. Yayından sonra: kullanıcı bir sabah telefona dokunmadan "Cast Screen"e bir kez basar (3.8).
 
 ---
 
