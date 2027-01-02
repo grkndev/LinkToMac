@@ -113,6 +113,8 @@ final class CastPicture: @unchecked Sendable {
     func pace(_ wanted: Bool) { queue.async { [self] in (paces, paceMeter) = (wanted, PaceMeter()) } }
     func paceReport(_ done: @escaping @Sendable (String) -> Void) { queue.async { [self] in done(paceMeter.line(paced: paces, wait: pacer.wait)) } }
 
+    func latency(ahead: Double, _ done: @escaping @Sendable (String) -> Void) { queue.async { [self] in done(paceMeter.latency(ahead: ahead)) } }
+
     func counts(_ done: @escaping @Sendable (_ shown: Int, _ failures: Int) -> Void) { queue.async { [self] in done(shown, failures) } }
     #endif
 
@@ -157,7 +159,7 @@ final class CastPicture: @unchecked Sendable {
     private func time(_ frame: VideoFrame, _ arrived: Double) -> Double? {
         guard let grid, let refresh = pacer.refresh(pts: Double(frame.ptsUs) / 1e6, arrived: arrived, grid: grid) else { return nil }
         #if DEBUG
-        paceMeter.note(arrived: arrived, refresh: refresh, grid)
+        paceMeter.note(arrived: arrived, refresh: refresh, drawn: Double(frame.ptsUs) / 1e6, grid)
         if !paces { return nil }
         #endif
         return refresh - grid.interval / 2

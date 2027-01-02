@@ -56,6 +56,11 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
       ClipForegroundService.instance?.castPrompt?.requestKeyFrame()
       return
     }
+    // Stage 3.10: how far the wall clock is from the one that stamps the frames, so that the Mac can count a frame's whole way.
+    if (intent.action == "expo.modules.selfadb.ENC_CLOCK") {
+      ClipBus.log("encoder: CLOCK ${System.currentTimeMillis() * 1000 - System.nanoTime() / 1000}")
+      return
+    }
     // Stage 3.7: takes the running encoder away, the way the system does when another app needs it.
     if (intent.action == "expo.modules.selfadb.ENC_LOSE") {
       ClipForegroundService.instance?.castPrompt?.loseEncoder()

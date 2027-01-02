@@ -64,6 +64,9 @@ final class QuicService {
             cast.window.picture.counts { shown, failures in NSLog("[CastTest] PICTURE shown=%d failures=%d", shown, failures) }
         case "cast-pace": cast.window.picture.pace(seconds > 0)   // `?seconds=0` shows every frame as it comes
         case "cast-pace-stats": cast.window.picture.paceReport { NSLog("[CastTest] %@", $0) }
+        case "cast-latency":   // `?seconds=` is the wall clock minus the phone's monotonic one, as this Mac's wall clock has it
+            let uptime = Date().timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime
+            cast.window.picture.latency(ahead: seconds - uptime) { NSLog("[CastTest] %@", $0) }
         case "cast-break": cast.window.picture.breakDecoder()
         case "cast-record": videoMeter.record(seconds: seconds, to: URL(fileURLWithPath: "/tmp/linktomac-cast-record.h264"))
         default: break

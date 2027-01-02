@@ -65,16 +65,26 @@ final class VideoDecodeMeter: @unchecked Sendable {
 /// Debug builds: how evenly the frames of the last twenty seconds were shown, and how they would have been if each had been shown as it came. Counted from
 /// the times, not seen on the screen.
 struct PaceMeter {
-    private var items: [(arrived: Double, refresh: Double, interval: Double)] = []
+    private var items: [(arrived: Double, refresh: Double, interval: Double, drawn: Double)] = []
 
-    mutating func note(arrived: Double, refresh: Double, _ grid: FramePacer.Grid) {
-        items.append((arrived, refresh, grid.interval))
+    /// `drawn`: when the phone drew the frame, on the phone's own clock.
+    mutating func note(arrived: Double, refresh: Double, drawn: Double, _ grid: FramePacer.Grid) {
+        items.append((arrived, refresh, grid.interval, drawn))
         // The refresh it would have had without waiting, on the same grid.
         direct.append(refresh - ((refresh - arrived - FramePacer.lead) / grid.interval).rounded(.down) * grid.interval)
         if items.count > 1200 { items.removeFirst(); direct.removeFirst() }
     }
 
     private var direct: [Double] = []
+
+    /// From the moment the phone drew a frame to the refresh that shows it here (stage 3.10). `ahead`: what has to be added to the phone's clock to get this
+    /// Mac's; the script works it out over the cable. The time a panel needs to light up is in neither end.
+    func latency(ahead: Double) -> String {
+        let all = items.map { ($0.refresh - $0.drawn - ahead) * 1000 }.sorted(), arrived = items.map { ($0.arrived - $0.drawn - ahead) * 1000 }.sorted()
+        guard let least = all.first, let most = all.last else { return "LATENCY nothing" }
+        func part(_ of: [Double], _ p: Double) -> Double { of[min(of.count - 1, Int(Double(of.count) * p))] }
+        return String(format: "LATENCY frames=%d median=%.0f p95=%.0f min=%.0f max=%.0f arrived=%.0f", all.count, part(all, 0.5), part(all, 0.95), least, most, part(arrived, 0.5))
+    }
 
     func line(paced: Bool, wait: Double) -> String {
         guard let first = items.first, let last = items.last, last.arrived > first.arrived else { return "PACE nothing" }

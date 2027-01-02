@@ -1025,7 +1025,7 @@ yavaşlık banttan. **Açık not:** geçiş anında aktarım bir kez 6–8 dk ne
 
 ---
 
-## [ ] Faz 3 — Ekran yansıtma (video pipeline)
+## [x] Faz 3 — Ekran yansıtma (video pipeline)
 
 Bu fazda kurulan video pipeline'ı (encoder → framing → stream → decoder) Faz 5'teki kamera da aynen kullanır. Büyüklük: **L**.
 Bağımlılık: Faz 1; Faz 0 kapıları ("60 stream/sn", "encode ≤ 30 ms"), ikisi de **geçti** (0.12). Yalnız LAN-direct.
@@ -1315,11 +1315,30 @@ bildirim panelinin Mac'te görünmemesi. İkisi de `CAST_PART=rest quic-device-t
 *(Sonuç, 2027-01-02: **geçti.** `TECHNICAL.md`'de ekran kendi bölümünde (§5.7: istek ve onay, oturum satırlarının tablosu, görüntünün yolu, kalite, pencere, tek uygulama, uyuyan telefon); §5.6'dan taşınan hiçbir ölçüm kaybolmadı. Faz 3'ün 29 uygulama dosyası hem bir `CLAUDE.md`'de hem `TECHNICAL.md` haritasında.
 Kök `CLAUDE.md`'ye iki uygulamayı bağlayan kurallar, `mobile/CLAUDE.md`'ye deneme senaryolarının tablosu eklendi; eskimiş bir cümle düzeltildi (kodlayıcı hatası artık paylaşımı hemen bitirmiyor). `README.md` yayına kadar değişmez. Açılış listesi 3.10'un sonunda. Kod değişmedi, testler 3.10'da koşulur.)*
 
-### [ ] 3.10 Faz 3 genel testi
+### [x] 3.10 Faz 3 genel testi
 
-**Beklenen sonuç.** Tüm bileşen testleri geçer; cihazda: (1) 1080p 60 fps yayın, **uçtan uca gecikme ≤ 120 ms** (iki ekran aynı karede kronometreyle çekilerek ölçülür); (2) %2 yapay paket kaybında görüntü 1 sn içinde toparlanır; (3) ekran dönünce yayın kopmaz; (4) *(çıkarıldı, kullanıcı kararı 2027-01-02: uyku 3.8'de ölçüldü; uzun gerçek uyku, özellik günlük uygulamaya gelince bir sabah telefona dokunmadan tek "Cast Screen" ile görülecek)*; (5) `FLAG_SECURE` siyah, çökme yok; (6) bitrate ağa uyum sağlar; (7) mevcut özellikler regresyonsuz; (8) 3.4'ten taşınan uzun ölçüm (`VIDEO_FULL=1 quic-device-test.sh castvideo`): 3 dk 1080p60 eksik kare ≤ %1, duran ekranda 10 tam kare isteği ≤ 500 ms, 4 döndürme ≤ 1 sn, yayın sırasında telefondan 300 MB dosya sağlam ve görüntü sürüyor; (9) 3.5'ten: `castadapt` gerçek bir 2,4 GHz ağda; (10) 3.7'den: `CAST_PART=rest castapp` (düşürülen kodlayıcı ≤ 2 sn'de döner; tek uygulama paylaşılırken bildirim paneli Mac'te görünmez). Hedefe ulaşılamazsa (0.8 kapısına göre) hedef 1080p 30 fps / 720p'ye iner — bu değişiklik kullanıcı onayıyla plana yazılır.
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-02.)* Önceki aşamalarda geçen maddeler tekrarlanmaz: korumalı ekran (3.7), yavaş ağda kalite (3.5), uyuyan telefon (3.8).
 
-**Açılış listesi (3.9'da çıkarıldı; 3.10 geçince, kullanıcı onayıyla yapılır).** Özelliği deneme sürümünden herkese açmak için değişecek yerler:
+**Kararlar.**
+1. Uçtan uca gecikme kamerayla değil **saatle** ölçülür: karenin telefonda çizildiği an (`pts`) ile Mac'in onu gösterdiği yenilenme anı, iki saatin farkı (adb) çıkarılarak. Panellerin yanma süresi dahil değil. Sınır: ortanca ≤ 120 ms.
+2. Uzun deneme "tek uygulama" onayıyla koşulur; 3.7'den kalan iki madde de aynı onaya sığar.
+3. Uzun yayında desen yerine kaydırılan sayfa.
+4. Gerçek 2,4 GHz denemesi kalır (telefonun hotspot'u 2,4 GHz'e alınarak).
+
+**Yapılacaklar (yalnız deneme araçları).** Gecikme ölçümü (`PaceMeter`, `cast-latency`, telefonda saat satırı); `castfinal` (her şey tek onayda, `narrow_link` üzerinden); `castreal` (gerçek ağ, 60 sn, tek onay); `castvideo` ve `castadapt` HEVC'yi de kabul eder.
+
+**Beklenen sonuç.**
+- **Telefonsuz:** tüm bileşen testleri, `quic-it.sh`, lint, `tsc`, log gizliliği; iki Release sürümünde deneme parçası yok.
+- **`castfinal`** (1 onay, ~10 dk): bildirim paneli Mac'te görünmez; düşürülen kodlayıcı ≤ 2 sn'de döner; 3 dk 1080p60 eksik ≤ %1, duruş ≤ 0,5 sn; gecikme ortanca ≤ 120 ms; 10 tam kare isteği ≤ 0,5 sn; 4 döndürme ≤ 1 sn; yayın sürerken 300 MB dosya sağlam ve ≥ 30 kare/sn; %2 kayıpta duruş ≤ 1 sn.
+- **Regresyon:** pano iki yönde, pano resmi, bildirim, pil, Mac → telefon dosya.
+- **`castreal`, gerçek 2,4 GHz** (1 onay, ~2 dk): kopmaz, duruş ≤ 1 sn, eksik ≤ %5.
+Hedefe ulaşılamazsa hedef 1080p 30 fps / 720p'ye iner; bu değişiklik kullanıcı onayıyla plana yazılır.
+
+*(Sonuç, 2027-01-02: **Faz 3 kullanıcı kararıyla kapandı.** **Telefonsuz kısım geçti:** Mac 547, telefon JVM 484 (2 atlanan), Rust 182, bun 154, lint, `tsc`, clippy, log gizliliği 145 dosya; Mac Release'te 18 deneme metninden 0, telefonun release modülünde deneme sınıfı 0; telefonun QUIC kütüphanesi kaynağıyla birebir aynı.
+**Telefonlu kısım (`castfinal`, regresyon, `castreal`) koşulmadı:** kullanıcı "bu testleri zaten defalarca yaptık, günlük kullanımda sorun yaşarsam bildiririm" dedi. Parçaların çoğu kendi aşamasında telefonda geçti. **Telefonda hiç ölçülmeyenler:** uçtan uca gecikme, 3 dk kesintisiz yayın ve yanında dosya, %2 kayıp, düşürülen kodlayıcının dönüşü,
+tek uygulamada bildirim paneli, uyumlu hâliyle gerçek 2,4 GHz, Faz 3 sonrası pano / bildirim regresyonu. Senaryolar hazır; biri sorun çıkarırsa oradan başlanır. Yan bulgu: saat karşılaştırması 24 ms şaşıyordu, düzeltildi (3.8'in süreleri o kadar uzar, sonuç aynı).)*
+
+**Açılış listesi (3.9'da çıkarıldı; kullanıcı onayıyla yapılır).** Özelliği deneme sürümünden herkese açmak için değişecek yerler:
 1. Mac: `CastController.isAvailable` (karo, Ayarlar ▸ Screen ve `QuicService`'teki `askedKinds` buna bağlı).
 2. Telefon: `ClipForegroundService.quic()` içindeki `consentKinds` (bugün yalnız `debuggable`).
 3. İki uygulama birlikte çıkar: eski telefon uygulaması `unsupported` döner, Mac "Update Link to Mac on your phone" der.

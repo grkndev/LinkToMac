@@ -25,6 +25,6 @@
 - [ ] Mac menu bar during a file transfer (next Mac update): the icon turns into a circular progress ring that shows how far the transfer is, and the panel keeps its usual content with the transfer as an extra section, instead of showing only the transfer.
 - [ ] Send without a shared network, AirDrop / Quick Share style: the phone opens a temporary network for the transfer and the Mac joins it. Needs its own spike first (joining takes the Mac off its Wi-Fi); Apple's AWDL is not open to other devices, so this would be our own link, not AirDrop.
 - [ ] FCM push-wake for minimum background battery — while the Mac is offline, drop the persistent relay socket (no idle ping all day) and let a high-priority push wake the phone when the Mac reconnects. Only way to reach ~0 idle battery; relay-path only (not LAN). Big lift: GMS/FCM dependency + the relay must be able to push.
-- [ ] Mirror your Android screen to Mac (built, phase 3 of the QUIC plan: the whole screen or a single app in a window, quality that follows the network; watching only. In debug builds only until its general test has passed.)
+- [ ] Mirror your Android screen to Mac (built, phase 3 of the QUIC plan: the whole screen or a single app in a window, quality that follows the network; watching only. Not in a release yet: debug builds only.)
 - [ ] Access Phone Gallery from Mac
 - [ ] Make Call from Mac (Review your call history, search contacts, or dial to make calls—from your Mac.)

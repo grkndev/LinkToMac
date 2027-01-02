@@ -1192,7 +1192,7 @@ connection's UDP socket while the peer stays connected (streams and the datagram
 
 ### 5.7 The phone's screen on the Mac
 
-> **Status.** Built (Phase 3, stages 3.1 to 3.8), **in debug builds only** until the phase's general test has passed: a release build of the Mac app shows
+> **Status.** Built (Phase 3, stages 3.1 to 3.8), **in debug builds only** until it is opened to everyone (the list is in the plan, after stage 3.10): a release build of the Mac app shows
 > "Soon" and the phone's answers `unsupported`. Watching only. It runs over the session of §5.6, on the LAN-direct link (§5.1, the phone's own hotspot
 > included) and never over the relay. The per-component detail is in `mac/CLAUDE.md` (`Quic/Cast…`, `Quic/Video…`) and `mobile/CLAUDE.md` (`quic/`).
 

@@ -460,6 +460,20 @@ struct BlackPictureTests {
     }
 }
 
+/// The debug build's own arithmetic: two clocks that have nothing in common.
+struct PaceMeterTests {
+    @Test func latencyIsCountedFromThePhonesDrawingToTheRefreshHere() {
+        var meter = PaceMeter()
+        #expect(meter.latency(ahead: 0) == "LATENCY nothing")
+        // The phone's clock reads 5000 when this Mac's reads 200. Every frame arrives after 20 ms and is shown after 50, one in ten after 90.
+        for i in 0 ..< 100 {
+            let drawn = 5000 + Double(i) / 60, here = drawn - 4800
+            meter.note(arrived: here + 0.02, refresh: here + (i % 10 == 0 ? 0.09 : 0.05), drawn: drawn, .init(refresh: 0, interval: 1 / 60))
+        }
+        #expect(meter.latency(ahead: -4800) == "LATENCY frames=100 median=50 p95=90 min=50 max=90 arrived=20")
+    }
+}
+
 struct CastGeometryTests {
     private let screen = CGRect(x: 0, y: 40, width: 1470, height: 890), upright = CGSize(width: 1080, height: 2340), flat = CGSize(width: 2340, height: 1080)
 

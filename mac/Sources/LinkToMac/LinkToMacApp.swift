@@ -146,7 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let adapt = value("adapt").flatMap(Bool.init) { wish.adapt = adapt }
                 client.cast?.testWish = asked.isEmpty ? nil : wish
                 if url.host == "cast-wish" { quic.castTest("cast-wish", seconds: 0) } else if let cast = client.cast, cast.status.isRunning == (url.host == "cast-stop") { cast.toggle() }
-            case "cast-key", "cast-mark", "cast-stats", "cast-record", "cast-decode", "cast-decode-stats", "cast-break", "cast-pace", "cast-pace-stats":   // stage 3.4: what arrives of the picture, in numbers
+            case "cast-key", "cast-mark", "cast-stats", "cast-record", "cast-decode", "cast-decode-stats", "cast-break", "cast-pace", "cast-pace-stats", "cast-latency":   // stage 3.4: what arrives of the picture, in numbers
                 let seconds = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "seconds" }?.value.flatMap(Double.init)
                 quic.castTest(url.host ?? "", seconds: seconds ?? 10)
             case "cancel-send": client.cancelOutgoing()
