@@ -36,6 +36,20 @@ class EncoderPlanTest {
     assertEquals(1440 to 3120, size(1440, 3120, VideoWish(maxRes = 4320)))
   }
 
+  @Test fun aSharedAppsWindowKeepsItsOwnShape() {
+    assertEquals("half of a split screen", 1080 to 1138, size(1440, 1518))
+    assertEquals("the smaller part, wider than high: never enlarged", 1440 to 842, size(1440, 842))
+    assertEquals("a pop-up window", 720 to 1180, size(720, 1180))
+  }
+
+  @Test fun aWindowTooSmallForTheEncoderIsEnlargedInItsShape() {
+    val picky = listOf(EncoderLimits(VideoCodec.H264, 4096, 4096, minWidth = 256, minHeight = 256))
+    assertEquals(256 to 512, size(100, 200, encoders = picky))
+    assertEquals(512 to 256, size(200, 100, encoders = picky))
+    assertEquals("nothing to do", 300 to 400, size(300, 400, encoders = picky))
+    assertEquals("the least counts after the wish too", 256 to 4096, size(100, 4000, VideoWish(maxRes = 240), picky))
+  }
+
   @Test fun sidesAreEvenAndOnTheEncodersSteps() {
     assertEquals(1080 to 2398, size(1081, 2401))
     assertEquals(1080 to 2400, size(1080, 2400))

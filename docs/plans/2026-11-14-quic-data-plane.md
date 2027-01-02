@@ -1247,17 +1247,37 @@ Ekran yakalama bazı koşularda yalnız 30 resim/sn verdi; sıradan bir katman d
 *(Sonuç, 2027-01-02: **geçti, 3.6 kapandı.** `castpace`, telefonun hotspot'u (5 GHz), tek onay: 62,0 kare/sn, 0 eksik; hiç görünmeyen kare saniyede **10,7 → 2,0** (kalan 2, telefonun 62, Mac ekranının 60 olmasından; 62 sınırının nedeni 3.3'te), ek gecikme 17 ms.
 Kullanıcı eski ve yeni hâli arka arkaya gördü: **yeni hâli akıcı.** Birim: 537 Mac testi; Release'te deneme metni yok; log gizliliği temiz. Uçtan uca gecikme 3.10'da ölçülür.)*
 
-### [ ] 3.7 Dayanıklılık: döndürme, tek uygulama, FLAG_SECURE
+### [x] 3.7 Dayanıklılık: döndürme, tek uygulama, FLAG_SECURE
+
+**Amaç.** Telefonda tüm ekran yerine tek bir uygulamanın paylaşılabilmesi; korumalı (siyah) ekranların hata sanılmaması; kodlayıcı hatasından kendiliğinden toparlanma; bitiş nedeninin doğru yazılması.
+*(Ayrıntılandı, kullanıcı onaylı 2027-01-02.)* Döndürme 3.3–3.6'da yapıldı; burada yalnız bozulmadığına bakılır.
+
+**Kararlar.**
+1. Onay penceresi iki seçeneği de sunar; hangisinin önden geldiğini telefon belirler. Seçim telefonda yapılır, Mac'e yeni ayar eklenmez. *(Değişti, kullanıcı kararı 2027-01-02: "önden tüm ekran" şartı kalktı. One UI'ın penceresi "tek uygulama"yı her zaman öne koyuyor ve `setInitiallySelectedSource`'u okumuyor; kullanıcı zaten seçebildiği için önemli değil.)*
+2. Paylaşılan uygulamadan çıkınca paylaşım sürer; Mac'te son görüntü kararır ve "The app you share is not on your phone's screen." yazar, dönünce görüntü geri gelir.
+3. Resim ≈ 2 sn simsiyah kalırsa pencerenin altında "Nothing to see? Some apps, such as banking apps, hide their screen." çıkar, görüntü gelince kaybolur.
+4. Kodlayıcı hata verirse telefon onu kendiliğinden yeniden kurar: 30 saniyede en çok 3 kez, sonra paylaşım biter. Yeni onay gerekmez.
+5. Yeni bitiş cümleleri: "Your phone's screen went off.", "Your phone could not go on sharing its screen."; öbür durumlarda bugünkü.
+6. Telefon Mac'e hangi uygulamanın paylaşıldığını söylemez.
 
 **Yapılacaklar.**
-1. Ekran döndürmede yayın kopmaz: VirtualDisplay + encoder yeniden kurulur, `ConfigChange` ile Mac'te format/oran güncellenir.
-2. "Tek uygulama" paylaşımı: çözünürlük/oran değişimi aynı yolla ele alınır.
-3. `FLAG_SECURE` kullanan uygulamalar (bankacılık, bazı video servisleri) siyah görünür: **beklenen davranış, hata değil**; Mac penceresinde açıklayıcı not ya da tek seferlik ipucu.
-4. Kullanıcı yayını durdurunca (durum çubuğu, bildirim) iki uç temiz kapanır.
+1. Telefon: `CastConsentActivity` (iki kaynak, `createConfigForUserChoice`), `CaptureService` (görünürlük, bitiş nedeni), `CastPrompt` (oturum satırı, mevcut `sendSessionLine`), `ScreenEncoder` + `EncoderRetry` (saf), `EncoderPlan` en küçük boyut.
+2. Ortak satır `STATE {…}` (telefon → Mac, oturum stream'i): `visible` (bool), `end` (`screen_off` | `failed`, `END`'den hemen önce); hepsi isteğe bağlı, tanınmayan yok sayılır. Vektörler: `cast_state`.
+3. Mac: satırın okunması, `CastStatus` cümleleri, `CastWindow` (uygulama ekranda değil görünümü, ipucu), `BlackPicture` (saf: noktaların ≥ %99,5'i siyah; sistem çubukları sayılmaz). Resim önce gösterim katmanından okunur; olmazsa 10 saniyede bir gelen küçük tam kareler çözülür.
+4. Debug: `MotionActivity --es secure on`, kodlayıcıyı düşüren komut, `quic-device-test.sh castapp`.
 
-**Testler (beklenen sonuç).** Cihaz: dikey ↔ yatay döndürme sırasında yayın kopmaz, Mac oranı günceller; tek uygulama seçimi çalışır; `FLAG_SECURE` uygulaması siyah görünür ve uygulama çökmez; durdurma iki uçta temiz.
+**Testler (beklenen sonuç).** Birim: vektörler iki dilde, `EncoderRetry`, `EncoderPlan` küçük/bölünmüş pencere, `BlackPicture`, `CastStatus`. Görünümlerin resmi telefon denemesinden önce kullanıcıya gönderilir.
+Cihaz (2 onay, ~5 dk): **tek uygulama** → Mac yalnız onu gösterir; döndürme ≤ 1 sn; ana ekrana çıkınca ≤ 1 sn'de "ekranda değil", dönünce ≤ 1 sn'de görüntü; uygulama kapanınca iki uç temiz (davranış kaydedilir).
+**Tüm ekran** → korumalı sayfa siyah, ipucu ≤ 4 sn (yedek yolda ≤ 12), çökme yok; düşürülen kodlayıcı ≤ 2 sn'de döner; güç tuşu → paylaşım biter, neden doğru.
 
 **Bitti ölçütü.** Pipeline ekran değişimlerine dayanıklı.
+
+*(Sonuç, 2027-01-02, Galaxy S24 Ultra, Android 17, ofis Wi-Fi'ı, `castapp`, 2 onay: **tek uygulama** çalışıyor (1080x2340 HEVC, 0 eksik); döndürme 712 ve 692 ms; uygulamadan çıkınca Mac 246 ms'de söyledi, paylaşım sürdü, dönüşte 237 ms ve görüntü geldi;
+uygulama kapatılınca **Android paylaşımı kendisi bitiriyor** (≈ 0,9 sn), iki uç temiz. **Tüm ekran:** korumalı sayfada ipucu 2,5 sn'de çıktı, sayfa açılınca 0,5 sn'de kayboldu; ekran kapanınca Mac "Your phone's screen went off." yazdı.
+Bulgular: (a) bağlantı hemen kapanınca son satır yolda kayboluyordu; telefon nedeni yazıp 200 ms sonra bitiriyor. (b) One UI onay penceresi "tek uygulama"yı hep öne koyuyor → 1. karar değişti. (c) Gösterim katmanı görünen resmi yayın sürerken de veriyor ama Apple garanti etmiyor; vermezse
+küçük tam kareler çözülür, ekran duruyorsa bir kez tam kare istenir. İlk telefonsuz denemede ipucu bir kez hiç çıkmadı, sonraki 15'ten fazla denemede ve telefonda çıktı; nedeni bulunamadı. (d) Yeni derlenen Debug Mac uygulamasında Anahtar Zinciri penceresi 5 saniyeden uzun açık kalırsa telefon bağlantıdan vazgeçiyor.
+**Telefonda ölçülmeyen, kullanıcı kararıyla 3.10'a taşınan iki madde** (son koşudan sonra iletişimi etkileyen değişiklik yok): düşürülen kodlayıcının ≤ 2 sn'de dönmesi (betiğin ilk komutu onu hatasız susturuyordu, komut düzeltildi; sayım kuralı birim testli) ve tek uygulama paylaşılırken
+bildirim panelinin Mac'te görünmemesi. İkisi de `CAST_PART=rest quic-device-test.sh castapp`, tek onay, ~40 sn.)*
 
 ### [ ] 3.8 Doze ve ekran kapalı başlatma
 
@@ -1279,7 +1299,7 @@ Kullanıcı eski ve yeni hâli arka arkaya gördü: **yeni hâli akıcı.** Biri
 
 ### [ ] 3.10 Faz 3 genel testi
 
-**Beklenen sonuç.** Tüm bileşen testleri geçer; cihazda: (1) 1080p 60 fps yayın, **uçtan uca gecikme ≤ 120 ms** (iki ekran aynı karede kronometreyle çekilerek ölçülür); (2) %2 yapay paket kaybında görüntü 1 sn içinde toparlanır; (3) ekran dönünce yayın kopmaz; (4) telefon 30 dk ekranı kapalı bekledikten sonra Mac'ten başlatma isteği bildirimi gelir; (5) `FLAG_SECURE` siyah, çökme yok; (6) bitrate ağa uyum sağlar; (7) mevcut özellikler regresyonsuz; (8) 3.4'ten taşınan uzun ölçüm (`VIDEO_FULL=1 quic-device-test.sh castvideo`): 3 dk 1080p60 eksik kare ≤ %1, duran ekranda 10 tam kare isteği ≤ 500 ms, 4 döndürme ≤ 1 sn, yayın sırasında telefondan 300 MB dosya sağlam ve görüntü sürüyor; (9) 3.5'ten: `castadapt` gerçek bir 2,4 GHz ağda. Hedefe ulaşılamazsa (0.8 kapısına göre) hedef 1080p 30 fps / 720p'ye iner — bu değişiklik kullanıcı onayıyla plana yazılır.
+**Beklenen sonuç.** Tüm bileşen testleri geçer; cihazda: (1) 1080p 60 fps yayın, **uçtan uca gecikme ≤ 120 ms** (iki ekran aynı karede kronometreyle çekilerek ölçülür); (2) %2 yapay paket kaybında görüntü 1 sn içinde toparlanır; (3) ekran dönünce yayın kopmaz; (4) telefon 30 dk ekranı kapalı bekledikten sonra Mac'ten başlatma isteği bildirimi gelir; (5) `FLAG_SECURE` siyah, çökme yok; (6) bitrate ağa uyum sağlar; (7) mevcut özellikler regresyonsuz; (8) 3.4'ten taşınan uzun ölçüm (`VIDEO_FULL=1 quic-device-test.sh castvideo`): 3 dk 1080p60 eksik kare ≤ %1, duran ekranda 10 tam kare isteği ≤ 500 ms, 4 döndürme ≤ 1 sn, yayın sırasında telefondan 300 MB dosya sağlam ve görüntü sürüyor; (9) 3.5'ten: `castadapt` gerçek bir 2,4 GHz ağda; (10) 3.7'den: `CAST_PART=rest castapp` (düşürülen kodlayıcı ≤ 2 sn'de döner; tek uygulama paylaşılırken bildirim paneli Mac'te görünmez). Hedefe ulaşılamazsa (0.8 kapısına göre) hedef 1080p 30 fps / 720p'ye iner — bu değişiklik kullanıcı onayıyla plana yazılır.
 
 ---
 

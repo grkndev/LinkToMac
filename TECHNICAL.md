@@ -1204,6 +1204,13 @@ pause; the picture does not stay behind afterwards. When decoding fails nothing
 can be shown before the next key frame, so `CastPicture` asks for one (`KEY`) and waits. The window has the shape of the phone's screen and turns with it, from the size
 in the key frame's header. Closing it ends the session, because a screen that is shared and not seen would be wrong. Watching only: nothing is sent to the phone.
 
+**One app instead of the whole screen, and what can go wrong (stage 3.7).** From Android 14 on the phone's consent window offers both, and the
+user picks there. A shared app's picture has the size of its window and no status bar or notifications. While it is not on the phone's screen the sharing goes on
+and the phone says so with a line on the session stream, `STATE {"visible":false}`; which app it is, is never said. The same line explains an end that is not the user's own
+stop (`STATE {"end":"screen_off"}` or `"failed"`, `cast_state` vectors), 200 ms before the session closes, because closing throws away what is still on its way.
+An encoder that fails is set up anew within the same consent, three times in 30 s at most (`EncoderRetry`). An app that forbids capturing (`FLAG_SECURE`) arrives black:
+that is Android's doing and the phone is not told, so the Mac looks at the picture itself and offers an explanation after two seconds of black (`BlackPicture`).
+
 **Quality that follows the network (stage 3.5).** `RateController` (`rate.rs`) says twice a second how the encoder should work, between what the user allows and the
 least that still makes a picture: 1080 at 60 from 12 to 5 Mbit/s, 1080 at 30 from 5 to 3, 720 at 30 from 3 to 0.6. It tells two kinds of slow apart. A link that is
 too *narrow* delivers less than the encoder makes; one that *pauses* (a busy 2.4 GHz Wi-Fi) delivers everything a little later, and a smaller picture would not help.
@@ -1632,7 +1639,7 @@ mac/
                                  QuicFileStream (codec), QuicFileReceiver (rules), QuicFileInbox (.qpart files), QuicFileSender + QuicFileRoute +
                                  TokenBucket, CrossResume (one file across both paths); the phone's screen: CastController + CastStatus, VideoStream
                                  (frame header), VideoReceiver (order, key frame requests), CastSettings (Settings ▸ Screen), CastWindow + CastPicture +
-                                 VideoUnits + CastGeometry + FramePacer (the window), VideoMeter / VideoDecodeMeter (debug measurements)
+                                 VideoUnits + CastGeometry + FramePacer + BlackPicture (the window), VideoMeter / VideoDecodeMeter (debug measurements)
   scripts/quic-it.sh             integration tests against the Rust client (+ --release check that the debug echo is absent)
   Tests/                         swift-testing: AckWindow, FileSender (resume), FileInbox, FileBatchPlanner, FileFrame, FileFrameVectors, BurstCounter,
                                  Quic* (control + caps vectors, session, identity, listener integration, log privacy), NowPlaying, DelayRateController

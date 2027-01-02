@@ -56,6 +56,11 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
       ClipForegroundService.instance?.castPrompt?.requestKeyFrame()
       return
     }
+    // Stage 3.7: takes the running encoder away, the way the system does when another app needs it.
+    if (intent.action == "expo.modules.selfadb.ENC_LOSE") {
+      ClipForegroundService.instance?.castPrompt?.loseEncoder()
+      return
+    }
     // `--es codec hevc --ei max_res 720 --ei fps 60`: another picture within the same consent, to compare settings.
     if (intent.action == "expo.modules.selfadb.ENC_WISH") {
       val codec = VideoCodec.values().firstOrNull { it.wire == intent.getStringExtra("codec") } ?: VideoCodec.H264

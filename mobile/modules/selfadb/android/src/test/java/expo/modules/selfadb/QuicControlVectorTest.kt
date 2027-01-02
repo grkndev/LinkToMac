@@ -1,5 +1,6 @@
 package expo.modules.selfadb
 
+import expo.modules.selfadb.quic.CastState
 import expo.modules.selfadb.quic.ChannelParse
 import expo.modules.selfadb.quic.QuicAction
 import expo.modules.selfadb.quic.QuicChannel
@@ -37,7 +38,7 @@ class QuicControlVectorTest {
 
   @Test fun theVectorFileHasTheSectionsThisSuiteRuns() {
     assertTrue(doc.has("constants"))
-    for (section in listOf("actions", "channels", "handshake", "gate", "wish")) assertTrue(section, cases(section).isNotEmpty())
+    for (section in listOf("actions", "channels", "handshake", "gate", "wish", "cast_state")) assertTrue(section, cases(section).isNotEmpty())
   }
 
   // ---- constants ----
@@ -85,6 +86,14 @@ class QuicControlVectorTest {
     val parsed = QuicControl.parse(o.toString(), allowEcho = true)
     if (parsed is QuicParse.Action) return parsed.action
     throw AssertionError("the action object does not parse: $o -> $parsed")
+  }
+
+  @Test fun castStateVectors() {
+    for (c in cases("cast_state", "parse")) {
+      val state = CastState.fromLine(c.getString("line"))
+      assertEquals(c.label(), if (c.isNull("expect")) null else c.getString("expect"), state?.line())
+      if (state != null) assertEquals("${c.label()}: round trip", state, CastState.fromLine(state.line()))
+    }
   }
 
   @Test fun wishVectors() {

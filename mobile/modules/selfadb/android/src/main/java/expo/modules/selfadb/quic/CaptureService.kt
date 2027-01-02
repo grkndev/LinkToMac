@@ -47,11 +47,20 @@ class CaptureService : Service() {
      * The user stopped it from the status bar, or the phone was locked (Android 15+). A lock ends only a projection that has a
      * virtual display: one that nobody draws from yet stays alive behind the lock screen.
      */
-    override fun onStop() = end("stopped by the system")
+    override fun onStop() {
+      // Android says this before the screen's own news comes, and the Mac is to hear the true reason.
+      val off = !getSystemService(PowerManager::class.java).isInteractive
+      end("stopped by the system", if (off) CastState.End.SCREEN_OFF else null)
+    }
 
     /** Android 14+: the captured picture has this size now; also told once right after the capture begins. */
     override fun onCapturedContentResize(width: Int, height: Int) {
       onScreenSize?.invoke(width, height)
+    }
+
+    /** Android 14+: one app is shared and it left the screen, or came back. Also told once right after the capture begins. */
+    override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+      onVisible?.invoke(isVisible)
     }
   }
 
@@ -78,7 +87,7 @@ class CaptureService : Service() {
    * version 15 on, only with a lock, and only for a projection with a virtual display (see [projectionCallback]).
    */
   private val screenOff = object : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) = end("the screen went off")
+    override fun onReceive(context: Context, intent: Intent) = end("the screen went off", CastState.End.SCREEN_OFF)
   }
 
   override fun onBind(intent: Intent?): IBinder? = null
@@ -104,7 +113,7 @@ class CaptureService : Service() {
       // SecurityException without consent, ForegroundServiceStartNotAllowedException from the background.
       ClipBus.log("capture: Android refused the service (${e.javaClass.simpleName})")
       stopSelf()
-      watcher?.onCaptureEnded()
+      watcher?.onCaptureEnded(null)
       return
     }
     val granted = try {
@@ -127,8 +136,8 @@ class CaptureService : Service() {
     watcher?.onCaptureStarted()
   }
 
-  /** The one way out. Safe to call twice. */
-  private fun end(reason: String) {
+  /** The one way out. Safe to call twice. [because]: what the Mac is told, null for the user's own stop. */
+  private fun end(reason: String, because: CastState.End? = null) {
     val ending = projection
     projection = null
     if (ending != null) {
@@ -141,7 +150,7 @@ class CaptureService : Service() {
     ClipBus.log("capture: ended, $reason")
     stopForeground(STOP_FOREGROUND_REMOVE)
     stopSelf()
-    watcher?.onCaptureEnded()
+    watcher?.onCaptureEnded(because)
   }
 
   override fun onDestroy() {
@@ -172,7 +181,7 @@ class CaptureService : Service() {
   /** Told on the main thread. An end also follows a start that failed, and may come twice. */
   interface Watcher {
     fun onCaptureStarted()
-    fun onCaptureEnded()
+    fun onCaptureEnded(because: CastState.End?)
   }
 
   companion object {
@@ -181,6 +190,9 @@ class CaptureService : Service() {
 
     /** Who draws from the capture wants to know when the screen turns. Main thread. */
     var onScreenSize: ((width: Int, height: Int) -> Unit)? = null
+
+    /** Whether the one app that is shared can be seen on the phone. Main thread. */
+    var onVisible: ((Boolean) -> Unit)? = null
 
     /** The whole screen in pixels, the way the phone is held now. */
     fun screenSize(context: Context): Point {
@@ -229,12 +241,12 @@ class CaptureService : Service() {
         )
       } catch (e: Exception) {
         ClipBus.log("capture: could not start the service (${e.javaClass.simpleName})")
-        watcher?.onCaptureEnded()
+        watcher?.onCaptureEnded(null)
       }
     }
 
-    fun stop() {
-      instance?.end("stopped by the app")
+    fun stop(because: CastState.End? = null) {
+      instance?.end("stopped by the app", because)
     }
   }
 }

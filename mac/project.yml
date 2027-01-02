@@ -110,6 +110,7 @@ targets:
       - path: Sources/LinkToMac/Quic/VideoUnits.swift
       - path: Sources/LinkToMac/Quic/CastPicture.swift
       - path: Sources/LinkToMac/Quic/FramePacer.swift
+      - path: Sources/LinkToMac/Quic/BlackPicture.swift
       - path: Sources/LinkToMac/Quic/VideoDecodeMeter.swift
       - path: Sources/LinkToMac/Quic/VideoStream.swift
       - path: Sources/LinkToMac/Quic/VideoReceiver.swift

@@ -14,7 +14,7 @@ import expo.modules.selfadb.ClipForegroundService
  * `InstallActivity`): it exists because only an activity can ask, and because the capture service may go to the foreground only while
  * something of ours is in front. Opened by the request's notification.
  *
- * Only the whole screen is offered; sharing a single app changes the picture's size and comes with stage 3.7.
+ * Android offers the whole screen or a single app (from version 14 on, stage 3.7) and decides which of them comes first; nothing here learns which app it was.
  */
 class CastConsentActivity : Activity() {
   private val prompt: CastPrompt? get() = ClipForegroundService.instance?.castPrompt
@@ -34,7 +34,7 @@ class CastConsentActivity : Activity() {
     val manager = getSystemService(MediaProjectionManager::class.java)
     @Suppress("DEPRECATION")
     startActivityForResult(
-      if (Build.VERSION.SDK_INT >= 34) manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+      if (Build.VERSION.SDK_INT >= 34) manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForUserChoice())
       else manager.createScreenCaptureIntent(),
       REQ_CONSENT,
     )

@@ -32,7 +32,8 @@ interface FrameSink {
  * The phone's screen as video (stage 3.3): a virtual display that draws into a hardware encoder's input surface.
  *
  * **One virtual display per projection** is all Android allows, so a rotation keeps it: it is resized and gets a new encoder's surface, and the old
- * encoder goes. Everything runs on one thread of its own, and a late frame of a replaced encoder is dropped (`generation`).
+ * encoder goes. An encoder that fails is replaced the same way, a few times ([EncoderRetry]). Everything runs on one thread of its own, and a late frame of
+ * a replaced encoder is dropped (`generation`).
  */
 class ScreenEncoder(
   private val projection: MediaProjection,
@@ -55,6 +56,7 @@ class ScreenEncoder(
   private var keyWanted = false
   private var lastFrameAt = 0L
   private var closed = false
+  private val retry = EncoderRetry()
 
   private val encoders: Map<VideoCodec, MediaCodecInfo> by lazy {
     val all = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { it.isEncoder && it.isHardwareAccelerated }
@@ -149,7 +151,7 @@ class ScreenEncoder(
             if (mine == generation && !closed) guarded { take(codec, index, info) }
           }
           override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-            if (mine == generation && !closed) fail("the encoder stopped")
+            if (mine == generation && !closed) broke("the encoder stopped")
           }
         },
         handler,
@@ -212,16 +214,46 @@ class ScreenEncoder(
 
   private fun limits(codec: VideoCodec, info: MediaCodecInfo): EncoderLimits {
     val video = info.getCapabilitiesForType(EncoderPlan.mime(codec)).videoCapabilities
-    return EncoderLimits(codec, video.supportedWidths.upper, video.supportedHeights.upper, video.widthAlignment, video.heightAlignment)
+    return EncoderLimits(
+      codec, video.supportedWidths.upper, video.supportedHeights.upper, video.widthAlignment, video.heightAlignment,
+      video.supportedWidths.lower, video.supportedHeights.lower,
+    )
   }
 
-  /** Codec calls throw when the system takes the encoder away; then the sharing ends, and only it. */
+  /** Codec calls throw when the system takes the encoder away. Without the projection nothing is left to try. */
   private fun guarded(work: () -> Unit) {
     if (closed) return
     try {
       work()
-    } catch (e: Exception) {
+    } catch (e: SecurityException) {
       fail(e.javaClass.simpleName)
+    } catch (e: Exception) {
+      broke(e.javaClass.simpleName)
+    }
+  }
+
+  /** The encoder is gone. Another one in a moment; the virtual display waits without a surface, so the user need not be asked again. */
+  private fun broke(what: String) {
+    if (closed) return
+    val wait = retry.again(SystemClock.uptimeMillis()) ?: return fail(what)
+    ClipBus.log("encoder: failed, $what; once more in $wait ms")
+    generation++ // nothing of the old one counts any more
+    val mine = generation
+    virtual?.surface = null
+    release(codec, surface)
+    codec = null
+    surface = null
+    config = null
+    handler.postDelayed({ if (mine == generation) guarded { adapt(screenWidth, screenHeight) } }, wait)
+  }
+
+  /** Debug builds (`QuicSelfTestReceiver`): the encoder is gone, so that the next call to it throws. (`reset()` would not do: it goes silent without a word.) */
+  internal fun loseEncoder() {
+    handler.post {
+      guarded {
+        codec?.release()
+        askForKey()
+      }
     }
   }
 

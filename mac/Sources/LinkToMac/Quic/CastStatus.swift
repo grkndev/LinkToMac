@@ -45,8 +45,8 @@ enum CastStatus: Equatable, Sendable {
         }
     }
 
-    /// The session changed while this was `self`.
-    func after(_ state: QuicSession.State) -> CastStatus {
+    /// The session changed while this was `self`. `because`: what the phone said about the end, if anything.
+    func after(_ state: QuicSession.State, because: CastState.End? = nil) -> CastStatus {
         switch state {
         case .idle: return .idle
         case .requested: return .asking(slow: false)
@@ -57,7 +57,13 @@ enum CastStatus: Equatable, Sendable {
             case .localEnded: return .idle
             case let .peerRejected(reason): return .refused(reason)
             case .acceptTimeout: return .refused(.timeout)
-            case .peerEnded: return .ended(self == .live ? "Stopped on your phone." : "Your phone could not start sharing its screen.")
+            case .peerEnded:
+                guard self == .live else { return .ended("Your phone could not start sharing its screen.") }
+                switch because {
+                case nil: return .ended("Stopped on your phone.")
+                case .screenOff: return .ended("Your phone's screen went off.")
+                case .failed: return .ended("Your phone could not go on sharing its screen.")
+                }
             case .offerTimeout, .listenerFailed: return .ended("Could not connect to your phone.")
             case .connectionLost, .linkLost, .idleTimeout: return .ended("The connection to your phone was lost.")
             }

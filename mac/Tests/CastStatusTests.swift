@@ -22,6 +22,15 @@ struct CastStatusTests {
         #expect(ended(.peerEnded, from: .connecting) == .ended("Your phone could not start sharing its screen."))
     }
 
+    @Test func thePhoneMaySayWhyItEnded() {
+        let live = CastStatus.live, end = QuicSession.State.ended(.peerEnded)
+        #expect(live.after(end, because: .screenOff) == .ended("Your phone's screen went off."))
+        #expect(live.after(end, because: .failed) == .ended("Your phone could not go on sharing its screen."))
+        #expect(live.after(end, because: nil) == .ended("Stopped on your phone."))
+        #expect(live.after(.ended(.localEnded), because: .screenOff) == .idle, "the user's own stop needs no reason")
+        #expect(live.after(.ended(.connectionLost), because: .screenOff) == .ended("The connection to your phone was lost."))
+    }
+
     @Test func aNoAndSilenceReadDifferently() {
         #expect(ended(.peerRejected(.denied)) == .ended("Declined on your phone."))
         #expect(ended(.peerRejected(.timeout)) == .ended("Nobody answered on your phone."))

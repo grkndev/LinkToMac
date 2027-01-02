@@ -107,8 +107,15 @@ enum VideoUnits {
         return sample
     }
 
-    /// A key frame as a picture: what "copy the screen" puts on the clipboard. Decoded by itself, beside what is being shown.
+    /// A key frame as a picture: what "copy the screen" puts on the clipboard.
     static func still(_ frame: VideoFrame) -> CGImage? {
+        var image: CGImage?
+        if let buffer = decoded(frame) { VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image) }
+        return image
+    }
+
+    /// A key frame decoded by itself, beside what is being shown.
+    static func decoded(_ frame: VideoFrame) -> CVPixelBuffer? {
         guard let codec = frame.picture?.codec else { return nil }
         let parsed = parse(frame.data, codec: codec)
         guard let format = format(parsed.parameterSets, codec: codec), let sample = sample(parsed.picture, format, ptsUs: frame.ptsUs) else { return nil }
@@ -116,11 +123,11 @@ enum VideoUnits {
         guard VTDecompressionSessionCreate(allocator: nil, formatDescription: format, decoderSpecification: nil, imageBufferAttributes: nil,
                                            outputCallback: nil, decompressionSessionOut: &session) == noErr, let session else { return nil }
         defer { VTDecompressionSessionInvalidate(session) }
-        nonisolated(unsafe) var image: CGImage?
+        nonisolated(unsafe) var picture: CVPixelBuffer?
         // Without the asynchronous flag the handler has run when the call returns.
         VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { status, _, buffer, _, _ in
-            if status == noErr, let buffer { VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image) }
+            if status == noErr { picture = buffer }
         }
-        return image
+        return picture
     }
 }

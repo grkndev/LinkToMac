@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import VideoToolbox
 
 /// What `CastPicture` needs of the thing that decodes and shows (a protocol so the rules can be tested without a screen).
 protocol PictureRenderer: AnyObject {
@@ -9,6 +10,8 @@ protocol PictureRenderer: AnyObject {
     var isReady: Bool { get }
     func show(_ sample: CMSampleBuffer)
     func reset()
+    /// What is on the screen right now, where macOS tells.
+    func displayed() -> CVPixelBuffer?
 }
 
 /// The phone's frames on their way to the screen (QUIC plan, stage 3.6). Works on its own queue: a busy user interface never delays a frame.
@@ -35,6 +38,12 @@ final class CastPicture: @unchecked Sendable {
     private var stillWanted: (@Sendable (CGImage?) -> Void)?
     private var pacer = FramePacer()
     private var grid: FramePacer.Grid?
+    private let black = BlackPicture()
+    /// Where the layer does not say what it shows: what the last key frame was, and whether that still holds.
+    private var layerTells = true, blackByKeyFrame: Bool?
+    private var lastFrameAt = 0.0, askedAtRest = false
+    /// A black picture makes small frames, even whole ones. Anything larger need not be decoded to know.
+    private static let blackKeyFrame = 60_000, blackFrame = 8_000
     private(set) var shown = 0, failures = 0
     #if DEBUG
     /// Every sample that is shown, for the measurements.
@@ -64,6 +73,7 @@ final class CastPicture: @unchecked Sendable {
             renderer.reset()
             (parameterSets, format, size, waitsForKey, askedAt) = ([], nil, nil, true, nil)
             pacer = FramePacer()
+            (blackByKeyFrame, askedAtRest) = (nil, false)
             stillWanted?(nil)
             stillWanted = nil
         }
@@ -74,6 +84,21 @@ final class CastPicture: @unchecked Sendable {
         queue.async { [self] in
             stillWanted = done
             onNeedsKey?()
+        }
+    }
+
+    /// Whether the picture is black all over (stage 3.7): an app that hides its screen looks like that. nil: nothing to look at.
+    func isBlack(_ done: @escaping @Sendable (Bool?) -> Void) {
+        queue.async { [self] in
+            guard !waitsForKey else { return done(nil) }
+            let shown = renderer.displayed()
+            layerTells = shown != nil
+            // A screen at rest sends nothing at all, so no key frame would ever come by itself. Once per picture is enough.
+            if !layerTells, !askedAtRest, now() - lastFrameAt > 1 {
+                askedAtRest = true
+                onNeedsKey?()
+            }
+            done(shown.map(black.judge) ?? blackByKeyFrame)
         }
     }
 
@@ -117,6 +142,8 @@ final class CastPicture: @unchecked Sendable {
         }
         renderer.show(sample)
         shown += 1
+        lastFrameAt = now()
+        if !layerTells { judge(frame) }
         #if DEBUG
         onSample?(sample, codec, frame.isKey)
         if let broken = brokenAt, frame.isKey {
@@ -154,6 +181,15 @@ final class CastPicture: @unchecked Sendable {
         if let done = stillWanted {
             stillWanted = nil
             done(VideoUnits.still(frame))
+        }
+    }
+
+    /// The other way to know that the picture is black, when the layer does not tell: a key frame comes at least every ten seconds.
+    private func judge(_ frame: VideoFrame) {
+        if frame.isKey {
+            blackByKeyFrame = frame.data.count <= Self.blackKeyFrame ? VideoUnits.decoded(frame).flatMap(black.judge) : false
+        } else if frame.data.count > Self.blackFrame {
+            (blackByKeyFrame, askedAtRest) = (false, false)   // another picture
         }
     }
 
@@ -197,6 +233,13 @@ final class LayerRenderer: PictureRenderer, @unchecked Sendable {
     var hasFailed: Bool { lock.withLock { decodeFailed } || renderer.status == .failed || renderer.requiresFlushToResumeDecoding }
     var isReady: Bool { renderer.isReadyForMoreMediaData }
     func show(_ sample: CMSampleBuffer) { renderer.enqueue(sample) }
+
+    /// Apple promises this only for a layer that stands still. macOS 27 answers while it runs as well, up to a second late; where it does not, and before
+    /// macOS 14.4, `CastPicture` looks at the key frames instead.
+    func displayed() -> CVPixelBuffer? {
+        guard #available(macOS 14.4, *) else { return nil }
+        return renderer.displayedPixelBuffer()
+    }
 
     func reset() {
         renderer.flush()

@@ -33,6 +33,7 @@ final class CastController {
     @ObservationIgnored var onStart: (() -> Void)?
     @ObservationIgnored var onStop: (() -> Void)?
     @ObservationIgnored private var timer: Task<Void, Never>?
+    @ObservationIgnored private var because: CastState.End?
 
     /// How long to wait before saying what to do when no notification came, and how long an ending stays on the screen.
     private static let slowAfter = Duration.seconds(5), endingStays = Duration.seconds(12)
@@ -44,7 +45,21 @@ final class CastController {
     /// The request was not made.
     func notStarted(_ why: CastStatus) { status = why }
 
-    func sessionChanged(_ state: QuicSession.State) { status = status.after(state) }
+    func sessionChanged(_ state: QuicSession.State) {
+        if state == .connected { because = nil }
+        status = status.after(state, because: because)
+    }
+
+    /// The phone says something about its picture (stage 3.7).
+    func phoneSaid(_ state: CastState) {
+        if let end = state.end { because = end }
+        if let visible = state.visible {
+            window.appIsVisible(visible)
+            #if DEBUG
+            NSLog("[CastTest] APP %@", visible ? "on the screen" : "away")
+            #endif
+        }
+    }
 
     private func statusChanged() {
         timer?.cancel()

@@ -7,7 +7,15 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** What one encoder of this phone can do, as far as choosing a picture needs it. */
-data class EncoderLimits(val codec: VideoCodec, val maxWidth: Int, val maxHeight: Int, val widthStep: Int = 2, val heightStep: Int = 2)
+data class EncoderLimits(
+  val codec: VideoCodec,
+  val maxWidth: Int,
+  val maxHeight: Int,
+  val widthStep: Int = 2,
+  val heightStep: Int = 2,
+  val minWidth: Int = 2,
+  val minHeight: Int = 2,
+)
 
 /** What is being encoded right now. */
 data class EncoderConfig(val codec: VideoCodec, val width: Int, val height: Int, val fps: Int, val bitrate: Int) {
@@ -28,20 +36,17 @@ object EncoderPlan {
   private const val AS_FAST_AS_POSSIBLE = 32_767
 
   /**
-   * The picture keeps the screen's shape and is never enlarged: its short side is at most `maxRes`, its sides fit the encoder and fall on the
-   * encoder's steps. The first wished codec this phone can encode wins; H.264 stands in when none of them is there. Null: no encoder at all.
+   * The picture keeps the screen's shape (or the shared app's window's) and is enlarged only when the encoder cannot make one so small: its short side
+   * is at most `maxRes`, its sides fit the encoder and fall on the encoder's steps. The first wished codec this phone can encode wins; H.264 stands in when none of them is there. Null: no encoder at all.
    */
   fun choose(screenWidth: Int, screenHeight: Int, wish: VideoWish, encoders: List<EncoderLimits>): EncoderConfig? {
     if (screenWidth <= 0 || screenHeight <= 0) return null
     val limits = (wish.codecs + VideoCodec.H264).firstNotNullOfOrNull { codec -> encoders.firstOrNull { it.codec == codec } } ?: return null
-    val scale = minOf(
-      1.0,
-      wish.maxRes.toDouble() / min(screenWidth, screenHeight),
-      limits.maxWidth.toDouble() / screenWidth,
-      limits.maxHeight.toDouble() / screenHeight,
-    )
-    val width = onStep(screenWidth * scale, limits.widthStep)
-    val height = onStep(screenHeight * scale, limits.heightStep)
+    val wanted = minOf(1.0, wish.maxRes.toDouble() / min(screenWidth, screenHeight))
+    val least = max(limits.minWidth.toDouble() / screenWidth, limits.minHeight.toDouble() / screenHeight)
+    val scale = minOf(max(wanted, least), limits.maxWidth.toDouble() / screenWidth, limits.maxHeight.toDouble() / screenHeight)
+    val width = max(onStep(screenWidth * scale, limits.widthStep), limits.minWidth)
+    val height = max(onStep(screenHeight * scale, limits.heightStep), limits.minHeight)
     // A picture that comes out smaller than asked for (a small screen) needs less in proportion.
     val side = min(width, height)
     val share = min(1.0, side.toDouble() / wish.maxRes)

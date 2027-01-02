@@ -67,6 +67,36 @@ data class VideoWish(
   }
 }
 
+/**
+ * What the phone says about its picture while it is shown (stage 3.7): the line `STATE {…}` on the session stream. Every field is optional and says
+ * nothing when it is missing. Which app is shared is never said. Canonical: see the `cast_state` vectors.
+ */
+data class CastState(
+  /** False: the one app that is shared is not on the phone's screen right now. */
+  val visible: Boolean? = null,
+  /** Why the sharing is about to end, when it is not the user's own stop. Right before the end. */
+  val end: End? = null,
+) {
+  enum class End(val wire: String) { SCREEN_OFF("screen_off"), FAILED("failed") }
+
+  fun line(): String = LINE + listOfNotNull(end?.let { "\"end\":\"${it.wire}\"" }, visible?.let { "\"visible\":$it" }).joinToString(",", "{", "}")
+
+  companion object {
+    private const val LINE = "STATE "
+
+    /** The Mac reads it; here it keeps the two sides' vectors the same. Null when it is no such line. */
+    fun fromLine(line: String): CastState? {
+      if (!line.startsWith(LINE) || line.length > QuicControl.MAX_ACTION_BYTES) return null
+      val said = try {
+        JSONObject(line.removePrefix(LINE).also { if (!it.startsWith("{")) return null })
+      } catch (e: org.json.JSONException) {
+        return null
+      }
+      return CastState(said.opt("visible") as? Boolean, End.values().firstOrNull { it.wire == said.opt("end") as? String })
+    }
+  }
+}
+
 /** The Mac's answer to a request: where to connect (`port`), which certificate to pin (`fp`) and the one-time session token (`tok`). */
 data class QuicOffer(val sid: String, val port: Int, val fp: String, val tok: String)
 

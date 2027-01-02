@@ -607,5 +607,27 @@
       {"name": "typical_240_1", "kind": "typical", "max_res": 240, "fps": 1, "kbps": 300},
       {"name": "typical_4320_120", "kind": "typical", "max_res": 4320, "fps": 120, "kbps": 50000}
     ]
+  },
+
+  "cast_state": {
+    "description": "What the phone says about its picture while it is shown (plan stage 3.7): the line `STATE ` + a JSON object on the session stream. `visible` (bool): false while the one app that is shared is not on the phone's screen. `end` (`screen_off` | `failed`): why the sharing is about to end, sent right before the end and never for the user's own stop. Every field is optional; a missing, unknown or bad one says nothing, and a line that is no such object is ignored (expect null). The expected result is the canonical line of what was read (keys in alphabetical order). Which app is shared is never said.",
+    "cases": [
+      {"name": "state_hidden", "kind": "parse", "line": "STATE {\"visible\":false}", "expect": "STATE {\"visible\":false}"},
+      {"name": "state_visible", "kind": "parse", "line": "STATE {\"visible\":true}", "expect": "STATE {\"visible\":true}"},
+      {"name": "state_screen_off", "kind": "parse", "line": "STATE {\"end\":\"screen_off\"}", "expect": "STATE {\"end\":\"screen_off\"}"},
+      {"name": "state_failed", "kind": "parse", "line": "STATE {\"end\":\"failed\"}", "expect": "STATE {\"end\":\"failed\"}"},
+      {"name": "state_both_in_order", "kind": "parse", "line": "STATE {\"visible\":true,\"end\":\"failed\"}", "expect": "STATE {\"end\":\"failed\",\"visible\":true}"},
+      {"name": "state_nothing_said", "kind": "parse", "line": "STATE {}", "expect": "STATE {}"},
+      {"name": "state_unknown_end_and_field_say_nothing", "kind": "parse", "line": "STATE {\"end\":\"meteor\",\"app\":\"x\",\"visible\":false}", "expect": "STATE {\"visible\":false}"},
+      {"name": "state_wrong_types_say_nothing", "kind": "parse", "line": "STATE {\"end\":1,\"visible\":\"false\"}", "expect": "STATE {}"},
+      {"name": "state_a_number_is_no_answer", "kind": "parse", "line": "STATE {\"visible\":0}", "expect": "STATE {}"},
+      {"name": "state_null_says_nothing", "kind": "parse", "line": "STATE {\"end\":null,\"visible\":null}", "expect": "STATE {}"},
+      {"name": "state_not_an_object", "kind": "parse", "line": "STATE [true]", "expect": null},
+      {"name": "state_not_json", "kind": "parse", "line": "STATE {\"visible\":", "expect": null},
+      {"name": "state_empty", "kind": "parse", "line": "STATE ", "expect": null},
+      {"name": "state_no_space", "kind": "parse", "line": "STATE{\"visible\":false}", "expect": null},
+      {"name": "state_lower_case", "kind": "parse", "line": "state {\"visible\":false}", "expect": null},
+      {"name": "state_another_line", "kind": "parse", "line": "KEY", "expect": null}
+    ]
   }
 }

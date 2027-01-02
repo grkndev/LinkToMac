@@ -31,6 +31,8 @@ class CastPrompt(
   private val answer: (yes: Boolean, tooLate: () -> Unit) -> Unit,
   /** Ends the session: the phone's user stopped sharing. */
   private val endSession: () -> Unit,
+  /** Tells the Mac something about the picture (`QuicManager.sendSessionLine`). */
+  private val tell: (CastState) -> Unit,
   /** Where the encoded screen goes. */
   private val picture: FrameSink,
 ) : CaptureService.Watcher {
@@ -75,10 +77,20 @@ class CastPrompt(
     main.post {
       val projection = CaptureService.current
       if (phase != Phase.Sharing || projection == null || encoder != null) return@post
-      // The encoder failing ends the sharing the way the user's stop does; trying again by itself comes with stage 3.7.
-      val fresh = ScreenEncoder(projection, context.resources.displayMetrics.densityDpi, wish, picture) { main.post { CaptureService.stop() } }
+      // It tried again by itself before it says so.
+      val fresh = ScreenEncoder(projection, context.resources.displayMetrics.densityDpi, wish, picture) {
+        main.post { CaptureService.stop(CastState.End.FAILED) }
+      }
       encoder = fresh
       CaptureService.onScreenSize = fresh::screenIs
+      var visible = true // what the Mac takes for granted
+      CaptureService.onVisible = {
+        if (it != visible) {
+          visible = it
+          ClipBus.log(if (it) "cast: the app is on the screen again" else "cast: the app left the screen")
+          tell(CastState(visible = it))
+        }
+      }
       CaptureService.screenSize(context).let { fresh.screenIs(it.x, it.y) }
     }
   }
@@ -93,8 +105,14 @@ class CastPrompt(
     main.post { encoder?.wishIs(wish) }
   }
 
+  /** Debug builds, see `ScreenEncoder.loseEncoder`. */
+  internal fun loseEncoder() {
+    main.post { encoder?.loseEncoder() }
+  }
+
   private fun stopPicture() {
     CaptureService.onScreenSize = null
+    CaptureService.onVisible = null
     encoder?.stop()
     encoder = null
   }
@@ -139,13 +157,19 @@ class CastPrompt(
     }
   }
 
-  override fun onCaptureEnded() {
+  override fun onCaptureEnded(because: CastState.End?) {
     when (phase) {
       Phase.Starting -> refuse()
       Phase.Sharing -> {
         phase = Phase.Idle
         stopPicture()
-        endSession()
+        if (because == null) {
+          endSession()
+        } else {
+          // Closing the connection throws away what is still on its way, so the reason gets a moment to arrive. Nothing is captured any more.
+          tell(CastState(end = because))
+          main.postDelayed({ endSession() }, REASON_MS)
+        }
       }
       else -> {}
     }
@@ -183,5 +207,8 @@ class CastPrompt(
     /** 1001 to 1006 are taken (`ClipForegroundService`, `CaptureService`). */
     const val NOTIF_ID = 1007
     const val REQ_DECLINE = 1007
+
+    /** Many times what a line needs on the same Wi-Fi. One that comes too late costs only the better sentence. */
+    const val REASON_MS = 200L
   }
 }

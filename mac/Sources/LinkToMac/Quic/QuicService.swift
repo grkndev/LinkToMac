@@ -229,6 +229,9 @@ final class QuicService {
         created.onCastState = { [weak self] state in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.cast.sessionChanged(state) } }
         }
+        created.onCastSaid = { [weak self] said in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.cast.phoneSaid(said) } }
+        }
         let picture = cast.window.picture
         #if DEBUG
         picture.onBack = { NSLog("[CastTest] PICTURE back after %d ms", Int($0 * 1000)) }

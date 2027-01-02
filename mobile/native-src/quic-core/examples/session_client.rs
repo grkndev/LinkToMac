@@ -186,6 +186,19 @@ fn wish(args: &Args) -> Result<String, String> {
     }
 }
 
+/// Says something about its picture and ends, as the phone does when its screen goes off (stage 3.7). The pause is the phone's (`CastPrompt.REASON_MS`):
+/// closing at once throws away what is still on its way.
+fn say(args: &Args) -> Result<String, String> {
+    let (client, rx) = connected(args)?;
+    for line in [r#"STATE {"visible":false}"#, "SOMETHING NEW", r#"STATE {"end":"screen_off"}"#] {
+        client.session_write(line);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    client.close(0);
+    wait_for(&rx, Duration::from_secs(args.wait), |e| matches!(e, Event::Closed(_)))?;
+    Ok(String::new())
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
@@ -202,6 +215,7 @@ fn main() -> ExitCode {
         "streams" => streams(&args),
         "frames" => frames(&args),
         "wish" => wish(&args),
+        "say" => say(&args),
         "end" => end(&args),
         other => Err(format!("unknown scenario {other}")),
     };

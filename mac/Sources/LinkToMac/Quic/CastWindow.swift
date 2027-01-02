@@ -10,7 +10,14 @@ final class CastWindowModel {
     var onTop = false
     /// Why the picture is over; the last one stays behind it, darkened.
     var ended: String?
+    /// The one app that is shared is not on the phone's screen; the last picture stays behind the words until it is back (stage 3.7).
+    var away = false
+    /// The picture has been black for a while.
+    var hint = false
     var note: String?
+
+    var covered: Bool { ended != nil || away }
+    static let awaySentence = "The app you share is not on your phone's screen."
 }
 
 /// The window with the phone's screen (QUIC plan, stage 3.6): nothing but the picture, with round corners. A bar lies over its top while the mouse is
@@ -37,6 +44,8 @@ final class CastWindow: NSObject, NSWindowDelegate {
     /// Frames may open the window. Not any more once it was closed, until the next session.
     private var mayOpen = false
     private var noteTimer: Task<Void, Never>?
+    private var looking: Task<Void, Never>?
+    private var blackLooks = 0
 
     init(settings: CastSettings) {
         self.settings = settings
@@ -52,7 +61,8 @@ final class CastWindow: NSObject, NSWindowDelegate {
     func begin(phone: String?) {
         mayOpen = true
         model.phone = phone ?? "Your phone"
-        model.ended = nil
+        (model.ended, model.away) = (nil, false)
+        looked(black: nil)
         content?.update()
         picture.restart()
     }
@@ -62,15 +72,53 @@ final class CastWindow: NSObject, NSWindowDelegate {
         mayOpen = false
         guard window != nil else { return }
         if window?.styleMask.contains(.fullScreen) == true { window?.toggleFullScreen(nil) }
-        model.ended = sentence
+        (model.ended, model.away) = (sentence, false)
+        looked(black: nil)
         content?.update()
+    }
+
+    /// One app is shared, and it left the phone's screen or came back. The sharing goes on.
+    func appIsVisible(_ visible: Bool) {
+        model.away = !visible && model.ended == nil
+        if model.away { looked(black: nil) }
+        content?.update()
+    }
+
+    // MARK: a black picture
+
+    private static let lookEvery = Duration.milliseconds(500), blackAfter = 4
+
+    private func look() {
+        looking?.cancel()
+        looking = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.lookEvery)
+                guard let self, !Task.isCancelled else { return }
+                guard !self.model.covered else { continue }
+                self.picture.isBlack { [weak self] black in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.looked(black: black) } }
+                }
+            }
+        }
+    }
+
+    /// Two seconds of black bring the hint; anything else takes it away at once.
+    private func looked(black: Bool?) {
+        blackLooks = black == true && !model.covered ? blackLooks + 1 : 0
+        let hint = blackLooks > Self.blackAfter
+        guard hint != model.hint else { return }
+        model.hint = hint
+        content?.update()
+        #if DEBUG
+        NSLog("[CastTest] HINT %@", hint ? "on" : "off")
+        #endif
     }
 
     func close() {
         mayOpen = false
         window?.delegate = nil
         window?.close()
-        refreshes?.invalidate()
+        stopWatching()
         window = nil
         content = nil
         size = .zero
@@ -124,7 +172,14 @@ final class CastWindow: NSObject, NSWindowDelegate {
         window.orderFrontRegardless()
         refreshes = content.displayLink(target: self, selector: #selector(refreshed))
         refreshes?.add(to: .main, forMode: .common)
+        look()
         say(window)
+    }
+
+    private func stopWatching() {
+        refreshes?.invalidate()
+        looking?.cancel()
+        (blackLooks, model.hint, model.away) = (0, false, false)
     }
 
     /// Only says when the screen refreshes, which `CastPicture` counts on from: nothing waits for the main thread here.
@@ -172,7 +227,7 @@ final class CastWindow: NSObject, NSWindowDelegate {
     }
 
     private func copyScreen() {
-        guard model.ended == nil else { return }
+        guard !model.covered else { return }
         picture.still { image in
             let png = image.flatMap { NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:]) }
             DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.copied(png) } }
@@ -197,7 +252,7 @@ final class CastWindow: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         let running = model.ended == nil
         mayOpen = false
-        refreshes?.invalidate()
+        stopWatching()
         window = nil
         content = nil
         size = .zero
@@ -236,6 +291,7 @@ final class CastContentView: NSView {
     var fillsScreen = false { didSet { update() } }
 
     static let barHeight: CGFloat = 36
+    private static let hintHeight: CGFloat = 84
     private static let corner: CGFloat = 20
 
     private let picture: CALayer
@@ -243,6 +299,7 @@ final class CastContentView: NSView {
     private var bar: NSView!
     private var ending: NSView!
     private var note: NSView!
+    private var hint: NSView!
     private var hovering = false
 
     init(picture: CALayer, model: CastWindowModel) {
@@ -257,7 +314,8 @@ final class CastContentView: NSView {
         bar = Self.part(CastBar(model: model, onPin: { [weak self] in self?.onPin?() }, onCopy: { [weak self] in self?.onCopy?() }))
         ending = Self.part(CastEnding(model: model, onDismiss: { [weak self] in self?.onDismiss?() }))
         note = Self.part(CastNote(model: model))
-        for view in [ending, bar, note] as [NSView] { addSubview(view) }
+        hint = Self.part(CastHint())
+        for view in [hint, ending, bar, note] as [NSView] { addSubview(view) }
         bar.alphaValue = 0
         update()
     }
@@ -285,7 +343,8 @@ final class CastContentView: NSView {
         CATransaction.commit()
         bar.frame = NSRect(x: 0, y: bounds.height - Self.barHeight, width: bounds.width, height: Self.barHeight)
         ending.frame = bounds
-        note.frame = NSRect(x: 0, y: 16, width: bounds.width, height: 34)
+        hint.frame = NSRect(x: 0, y: 16, width: bounds.width, height: Self.hintHeight)
+        note.frame = NSRect(x: 0, y: model.hint ? 16 + Self.hintHeight : 16, width: bounds.width, height: 34)
     }
 
     override func updateTrackingAreas() {
@@ -299,9 +358,11 @@ final class CastContentView: NSView {
 
     func update() {
         layer?.cornerRadius = fillsScreen ? 0 : Self.corner
-        ending.isHidden = model.ended == nil
+        ending.isHidden = !model.covered
+        hint.isHidden = !model.hint
         note.isHidden = model.note == nil
-        let showsBar = (hovering || model.ended != nil) && !fillsScreen
+        needsLayout = true
+        let showsBar = (hovering || model.covered) && !fillsScreen
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.18
             bar.animator().alphaValue = showsBar ? 1 : 0
@@ -335,7 +396,7 @@ struct CastBar: View {
                 button(model.onTop ? "pin.fill" : "pin", model.onTop ? "Do not keep on top" : "Keep on top", onPin)
                 button("camera", "Copy the screen (⌘C)", onCopy)
             }
-            .opacity(model.ended == nil ? 1 : 0).allowsHitTesting(model.ended == nil)
+            .opacity(model.covered ? 0 : 1).allowsHitTesting(!model.covered)
         }
         .padding(.horizontal, 8)
         .frame(height: CastContentView.barHeight)
@@ -352,7 +413,7 @@ struct CastBar: View {
     }
 }
 
-/// The last picture, darkened, and why it is the last one.
+/// The last picture, darkened, and why there is no newer one: it is over, or the shared app is not on the phone's screen.
 struct CastEnding: View {
     let model: CastWindowModel
     let onDismiss: () -> Void
@@ -362,16 +423,32 @@ struct CastEnding: View {
             Rectangle().fill(.ultraThinMaterial)   // blurred as well as darkened, or the sentence is lost in the text below it
             Color.black.opacity(0.5)
             VStack(spacing: 14) {
-                Image(systemName: "iphone.slash").font(.system(size: 30, weight: .light)).foregroundStyle(.white.opacity(0.9))
-                Text(model.ended ?? "").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                Image(systemName: model.ended == nil ? "app.dashed" : "iphone.slash").font(.system(size: 30, weight: .light)).foregroundStyle(.white.opacity(0.9))
+                Text(model.ended ?? CastWindowModel.awaySentence).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
                     .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                Text("Click to close").font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.65))
+                Text(model.ended == nil ? "It goes on when you open the app again." : "Click to close").font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.65))
             }
             .padding(.horizontal, 24)
         }
         .environment(\.colorScheme, .dark)
         .contentShape(Rectangle())
-        .onTapGesture(perform: onDismiss)
+        .onTapGesture { if model.ended != nil { onDismiss() } }
+    }
+}
+
+/// Below a picture that has been black for a while. It only asks: the screen may really be black.
+struct CastHint: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "eye.slash").font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.85))
+            Text("Nothing to see? Some apps, such as banking apps, hide their screen.").font(.system(size: 12.5, weight: .medium)).foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(white: 0.17)))
+        .frame(maxWidth: 330).padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .allowsHitTesting(false)
     }
 }
 

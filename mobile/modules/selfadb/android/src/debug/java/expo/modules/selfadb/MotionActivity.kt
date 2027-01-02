@@ -12,6 +12,7 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.view.View
 import android.view.WindowInsets
+import android.view.WindowManager
 import kotlin.math.max
 import kotlin.math.sin
 import kotlin.random.Random
@@ -23,6 +24,9 @@ import kotlin.random.Random
  * does, so quality on a slow link is measured with the page (stage 3.5).
  *
  *   adb shell am start -n <package>/expo.modules.selfadb.MotionActivity --es mode motion|still|page --es turn portrait|landscape|reverse --ei hz 60
+ *
+ * `--es close yes` ends it and takes its task away, as swiping the app out of the list does (stage 3.7).
+ * `--es secure on|off` (stage 3.7): a window that may not be captured, like a banking app's (`FLAG_SECURE`): the Mac sees black.
  *
  * Started again it changes the running one. `turn` is asked of Android by this activity alone; the phone's own rotation setting is not touched. So is `hz`, the
  * panel's refresh rate while this is in front (0 = let Android choose).
@@ -50,6 +54,14 @@ class MotionActivity : Activity() {
       val wanted: View = if (it == "page") page else field
       if (wanted.parent == null) setContentView(wanted)
       field.moving = it == "motion"
+    }
+    if (intent.getStringExtra("close") == "yes") {
+      finishAndRemoveTask()
+      return
+    }
+    when (intent.getStringExtra("secure")) {
+      "on" -> window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+      "off" -> window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
     if (intent.hasExtra("hz")) window.attributes = window.attributes.apply { preferredRefreshRate = intent.getIntExtra("hz", 0).toFloat() }
     requestedOrientation = when (intent.getStringExtra("turn")) {

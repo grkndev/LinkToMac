@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castenc|castenc2|castvideo|castadapt|videosynth|castwindow|castpace|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castenc|castenc2|castvideo|castadapt|videosynth|castwindow|castpace|castapp|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -98,6 +98,9 @@
 #             decoder that loses its state, the app's CPU; then the person tries the window by hand and closes it, which must end the sharing.
 #   castpace  (stage 3.6) whether the picture is even, within ONE yes, about 2 minutes: counts the frames that are never seen, shows the same page as it
 #             was before and as it is now, then the person looks around and closes the window.
+#   castapp   (stage 3.7) TWO yeses, about 5 minutes. First a single app (the person picks LinkToMac (Dev) in Android's window): turning it, leaving it and
+#             coming back, the notification shade, closing it. Then the whole screen: a page that hides itself, an encoder that is taken away, the screen going off
+#             (the phone has to be unlocked afterwards). CAST_PART=app or CAST_PART=screen does only one of them, CAST_PART=rest the shade and the encoder within one yes.
 #   castold   (stage 3.2) the same request to the RELEASED app on the phone (PKG_OLD, default com.grkndev.linktomac): the Mac says to update it.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
@@ -1321,7 +1324,7 @@ scenario_folder2phone() {
 # ---- stage 3.2: the phone's screen ----
 
 cast_from() { CAST_FROM=$(( $(MAC_LOG_LINES) + 1 )); }
-cast_line() { tail -n +"$CAST_FROM" "$MAC_LOG" | grep -o '\[CastTest\] .*' | grep -vE '\] (VIDEO|KEY|RECORDED|WINDOW|DECODE|PICTURE|PACE) ' | tail -1 | cut -c12-; }
+cast_line() { tail -n +"$CAST_FROM" "$MAC_LOG" | grep -o '\[CastTest\] .*' | grep -vE '\] (VIDEO|KEY|RECORDED|WINDOW|DECODE|PICTURE|PACE|APP|HINT) ' | tail -1 | cut -c12-; }
 cast_says() { # text, seconds: until the Mac says it (only what was said since cast_from counts)
   for _ in $(seq 1 $(($2 * 4))); do tail -n +"$CAST_FROM" "$MAC_LOG" | grep -qF "[CastTest] $1" && return 0; sleep 0.25; done; return 1
 }
@@ -1684,6 +1687,83 @@ scenario_castpace() {
   within 5 capture_up >/dev/null && ok "closing the window ended the sharing: the Mac says '$(cast_line)'" || bad "the capture goes on"; keep_log
 }
 
+ms_since() { python3 -c "import time; print(int((time.time()-$1)*1000))"; }
+clock() { python3 -c 'import time; print(time.time())'; }
+turns_within() { # what to turn to, limit in ms: the Mac's window follows
+  local n got t w h; n="$(video_said WINDOW | grep -c .)"; t="$(clock)"; motion --es turn "$1"; got="$(video_more WINDOW "$n" 5)"; t="$(ms_since "$t")"
+  read -r w h < <(sed -E 's/WINDOW ([0-9]+)x([0-9]+)/\1 \2/' <<<"$got")
+  if [[ "$1" == landscape ]]; then num "${w:-0} > ${h:-0}"; else num "${w:-9} < ${h:-0}"; fi && num "$t <= $2" && ok "$1: $got after $t ms (limit $2)" || bad "$1: '$got' after $t ms (limit $2)"
+}
+seen_within() { # text of the Mac's log, seconds, what it means
+  local n t; n="$(video_said "$1" | grep -c .)"; t="$(clock)"; "${@:4}"; video_more "$1" "$n" "$2" >/dev/null && ok "$3 after $(ms_since "$t") ms (limit $2 s)" || bad "$3: not within $2 s"
+}
+go_home() { "${ADB[@]}" shell input keyevent HOME; }
+
+# What Android's consent window offers, and which of it is picked already. Reads only that window's own words, and answers nothing.
+offered_first() {
+  sleep 3; "${ADB[@]}" shell 'uiautomator dump /data/local/tmp/ltm-consent.xml >/dev/null 2>&1; cat /data/local/tmp/ltm-consent.xml; rm -f /data/local/tmp/ltm-consent.xml' | python3 -I -c '
+import re, sys
+for node in re.findall(r"<node[^>]*package=\"com.android.systemui\"[^>]*>", sys.stdin.read()):
+    a = dict(re.findall(r"([\w-]+)=\"([^\"]*)\"", node)); kind = a.get("class", "").split(".")[-1]
+    on = [k for k in ("checked", "selected", "focused") if a.get(k) == "true"]
+    if a.get("text") or on: print("   NOTE the consent window:", kind, a.get("text") or a.get("content-desc") or "-", *on)'
+}
+# A debug app that was just built has to ask for the Keychain while the phone waits (5 s): once more then.
+cast_yes_twice() { cast_yes "$1" && return 0; [[ "$(cast_line)" == *"could not start"* ]] || return 1; sleep 2; cast_yes "Mac'teki Anahtar Zinciri penceresi araya girdi. $1"; }
+
+castapp_single() {
+  motion --es mode page --es turn portrait --es secure off --ei hz 0; sleep 1
+  cast_yes_twice "1/4: Telefondaki pencerede Tek uygulama'yı, sonra LinkToMac (Dev)'i seç. Ardından telefona dokunma" || return
+  sleep 2; motion --es mode page; sleep 2; echo "   the encoder: $(enc_config)"
+  mac_url cast-mark; sleep 3; local st; st="$(video_stats)"; echo "   $st"; num "$(val "$st" shown) >= 60" && ok "the app's picture arrives" || bad "hardly any picture: $st"
+  turns_within landscape 1500; sleep 2; turns_within portrait 1500; sleep 2
+  tell "2/4: Telefonda bildirim paneli açık. Mac'teki pencerede görünmemeli"; "${ADB[@]}" shell cmd statusbar expand-notifications; sleep 6; "${ADB[@]}" shell cmd statusbar collapse; sleep 1
+  echo "-- leaving the app and coming back"; seen_within 'APP away' 3 "the Mac says that the app is not on the screen" go_home; sleep 3
+  [[ "$(cast_line)" == Connected* ]] && ok "the sharing goes on" || bad "the sharing ended: $(cast_line)"
+  seen_within 'APP on the screen' 3 "the app is back" motion --es mode page; mac_url cast-mark; sleep 2; st="$(video_stats)"; num "$(val "$st" shown) >= 30" && ok "and so is its picture ($(val "$st" shown) frames in 2 s)" || bad "no picture after coming back: $st"
+  echo "-- the app is closed"; motion --es close yes; sleep 5; echo "   NOTE the Mac says '$(cast_line)', away: $(video_said APP | tail -1), capture $(capture_up && echo runs || echo ended)"
+  if [[ "$(cast_line)" == Connected* ]]; then mac_url cast-stop; fi
+  within 5 capture_up >/dev/null && ok "both ends are done" || bad "the capture goes on"; phone_says 'encoder: stopped' 5 && ok "the encoder is gone" || bad "the encoder still runs"; keep_log
+}
+
+castapp_lose_encoder() {
+  echo "-- the encoder is taken away"; local st; mac_url cast-mark; sleep 1; enc LOSE; phone_says 'once more in' 3 && ok "the phone sets up another one" || bad "the phone did not notice"; sleep 4; st="$(video_stats)"; echo "   $st"
+  num "$(val "$st" stop) <= 2000 and $(val "$st" shown) >= 120" && [[ "$(cast_line)" == Connected* ]] && ok "the picture stood still for $(val "$st" stop) ms (limit 2000), and nobody was asked again" || bad "stood still for $(val "$st" stop) ms, $(val "$st" shown) frames, the Mac says '$(cast_line)'"
+}
+
+castapp_screen() {
+  motion --es mode page --es turn portrait --es secure off --ei hz 0; sleep 1
+  offered_first & cast_yes_twice "3/4: Bir kez daha: bu kez Tüm ekran'ı seç ve başlat. Ardından telefona dokunma" || return
+  sleep 3; motion --es mode page; sleep 1; echo "   the encoder: $(enc_config)"
+  echo "-- a page that hides itself"; seen_within 'HINT on' 5 "the hint is there" motion --es secure on; sleep 3
+  seen_within 'HINT off' 4 "the page is back and the hint gone" motion --es secure off; sleep 1
+  castapp_lose_encoder
+  echo "-- the screen goes off"; cast_from; "${ADB[@]}" shell input keyevent KEYCODE_SLEEP; cast_says "Your phone's screen went off." 5 && ok "the Mac says why it ended" || bad "the Mac says '$(cast_line)'"
+  within 5 capture_up >/dev/null && ok "the capture is over" || bad "the capture goes on"; keep_log
+}
+
+# The two things the first round left open, within ONE yes, about 40 seconds.
+castapp_rest() {
+  motion --es mode page --es turn portrait --es secure off --ei hz 0; sleep 1
+  cast_yes_twice "1/2: Telefonda Tek uygulama'yı, sonra LinkToMac (Dev)'i seç. Sonra Mac'teki pencereye bak" || return
+  sleep 2; motion --es mode page; sleep 2
+  tell "2/2: Telefonda bildirim paneli açık. Mac'teki pencerede görünüyor mu, bak"; "${ADB[@]}" shell cmd statusbar expand-notifications; sleep 8; "${ADB[@]}" shell cmd statusbar collapse; sleep 2
+  castapp_lose_encoder
+  mac_url cast-stop; within 5 capture_up >/dev/null && ok "both ends are done" || bad "the capture goes on"; keep_log
+}
+
+scenario_castapp() {
+  need_debug_mac
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  "${ADB[@]}" shell svc power stayon usb; stream_log
+  if [[ "${CAST_PART:-}" == rest ]]; then castapp_rest; "${ADB[@]}" shell svc power stayon false; return; fi
+  [[ "${CAST_PART:-}" == screen ]] || castapp_single
+  sleep 2
+  [[ "${CAST_PART:-}" == app ]] || castapp_screen
+  "${ADB[@]}" shell svc power stayon false
+  if [[ "${CAST_PART:-}" != app ]]; then tell "4/4: Telefonun kilidini aç, bitti"; for _ in $(seq 1 60); do "${ADB[@]}" shell dumpsys window | grep -q 'mDreamingLockscreen=false' && break; sleep 1; done; fi
+}
+
 scenario_castold() {
   need_debug_mac
   local old="${PKG_OLD:-com.grkndev.linktomac}"; "${ADB[@]}" shell am force-stop "$PKG"; "${ADB[@]}" shell am start -n "$old/.MainActivity" >/dev/null 2>&1; sleep 12
@@ -1803,6 +1883,7 @@ case "$SCENARIO" in
   videosynth) scenario_videosynth ;;
   castwindow) scenario_castwindow ;;
   castpace) scenario_castpace ;;
+  castapp) scenario_castapp ;;
   castold) scenario_castold ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;

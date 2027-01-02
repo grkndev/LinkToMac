@@ -498,6 +498,18 @@ struct QuicProductionClientIntegrationTests {
         #expect(frames.all.map(\.number) == [0, 3])
     }
 
+    @Test func whatThePhoneSaysAboutItsPictureArrivesBeforeTheEndItExplains() throws {
+        let (h, _) = try castHarness()
+        let said = Locked<[String]>([])
+        h.server.onCastSaid = { state in said.mutate { $0.append(state.line) } }
+        h.server.onCastState = { state in if case .ended = state { said.mutate { $0.append("ended") } } }
+        let process = h.client("say", try castOffer(h), extra: ["--wait", "10"], production: true)
+        try process.run()
+        #expect(waitFor(15) { said.value.last == "ended" }, "\(said.value)")
+        #expect(said.value == [#"STATE {"visible":false}"#, #"STATE {"end":"screen_off"}"#, "ended"], "a line nobody knows is left out")
+        #expect(waitFor(10) { !process.isRunning })
+    }
+
     @Test func anotherWishReachesThePhoneWhileItShowsItsScreen() throws {
         let (h, _) = try castHarness()
         defer { h.close() }

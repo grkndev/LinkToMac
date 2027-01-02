@@ -1771,7 +1771,10 @@ class ClipForegroundService : Service() {
 
   /** The Mac's request to see this screen: the question to the user, and the capture that follows a yes (stage 3.2). */
   val castPrompt: CastPrompt by lazy {
-    CastPrompt(this, answer = { yes, tooLate -> quicManager?.userAnswered(yes, tooLate) ?: tooLate() }, endSession = { quicManager?.end() }, picture = picture)
+    CastPrompt(
+      this, answer = { yes, tooLate -> quicManager?.userAnswered(yes, tooLate) ?: tooLate() }, endSession = { quicManager?.end() },
+      tell = { quicManager?.sendSessionLine(it.line()) }, picture = picture,
+    )
   }
 
   /** The encoded screen goes to the Mac (stage 3.4); debug builds measure the encoder beside it. */

@@ -63,6 +63,36 @@ extension VideoWish {   // here, so that the struct keeps its memberwise initial
     }
 }
 
+/// What the phone says about its picture while it is shown (stage 3.7): the line `STATE {…}` on the session stream. Every field is optional and says
+/// nothing when it is missing. Which app is shared is never said. Canonical: see the `cast_state` vectors.
+struct CastState: Equatable, Sendable {
+    /// Why the sharing is about to end, when it is not the user's own stop. Right before the end.
+    enum End: String, Sendable { case screenOff = "screen_off", failed }
+
+    /// False: the one app that is shared is not on the phone's screen right now.
+    var visible: Bool?
+    var end: End?
+
+    private static let lineStart = "STATE "
+
+    /// As the phone writes it; here it keeps the two sides' vectors the same.
+    var line: String {
+        let fields = [end.map { "\"end\":\"\($0.rawValue)\"" }, visible.map { "\"visible\":\($0)" }].compactMap { $0 }
+        return Self.lineStart + "{" + fields.joined(separator: ",") + "}"
+    }
+}
+
+extension CastState {
+    /// nil when it is no such line.
+    init?(line: String) {
+        guard line.hasPrefix(Self.lineStart), line.utf8.count <= QuicControl.maxActionBytes,
+              let o = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(Self.lineStart.count).utf8)) as? [String: Any] else { return nil }
+        // `as? Bool` alone would take the number 0 for a no.
+        visible = (o["visible"] as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil }
+        end = (o["end"] as? String).flatMap(End.init)
+    }
+}
+
 /// The Mac's answer to a request: where to connect (`port`), which certificate to pin (`fp`) and the one-time session token (`tok`).
 struct QuicOffer: Equatable, Sendable {
     let sid: String

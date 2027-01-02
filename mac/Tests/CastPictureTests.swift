@@ -7,7 +7,7 @@ import VideoToolbox
 /// Real H.264 and HEVC, made by this Mac's encoder and written the way the phone writes it: Annex-B, the parameter sets before every key frame.
 enum TestVideo {
     /// `count` frames of a bright bar that moves over grey; every tenth is a key frame.
-    static func frames(_ codec: VideoCodec, width: Int, height: Int, count: Int) throws -> [VideoFrame] {
+    static func frames(_ codec: VideoCodec, width: Int, height: Int, count: Int, black: Bool = false) throws -> [VideoFrame] {
         var session: VTCompressionSession?
         let type = codec == .h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC
         try #require(VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height), codecType: type, encoderSpecification: nil,
@@ -19,7 +19,7 @@ enum TestVideo {
         for i in 0 ..< count {
             let key = i % 10 == 0
             let options = [kVTEncodeFrameOptionKey_ForceKeyFrame: key] as CFDictionary
-            let status = VTCompressionSessionEncodeFrame(encoder, imageBuffer: try image(width, height, bar: i * 8 % height), presentationTimeStamp: CMTime(value: Int64(i), timescale: 60),
+            let status = VTCompressionSessionEncodeFrame(encoder, imageBuffer: try image(width, height, bar: i * 8 % height, black: black), presentationTimeStamp: CMTime(value: Int64(i), timescale: 60),
                                                          duration: .invalid, frameProperties: options, infoFlagsOut: nil) { _, _, sample in
                 if let sample { box.add(VideoFrame(number: UInt32(i), ptsUs: UInt64(i) * 16_667,
                                                    picture: key ? .init(codec: codec, width: width, height: height) : nil, data: annexB(sample, codec, key))) }
@@ -38,13 +38,13 @@ enum TestVideo {
         var frames: [VideoFrame] { lock.withLock { items.sorted { $0.number < $1.number } } }
     }
 
-    private static func image(_ width: Int, _ height: Int, bar: Int) throws -> CVPixelBuffer {
+    private static func image(_ width: Int, _ height: Int, bar: Int, black: Bool) throws -> CVPixelBuffer {
         var buffer: CVPixelBuffer?
         CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
         let image = try #require(buffer)
         CVPixelBufferLockBaseAddress(image, [])
         let base = CVPixelBufferGetBaseAddress(image)!, row = CVPixelBufferGetBytesPerRow(image)
-        for y in 0 ..< height { memset(base + y * row, y >= bar && y < bar + height / 8 ? 235 : 90, width * 4) }
+        for y in 0 ..< height { memset(base + y * row, black ? 0 : y >= bar && y < bar + height / 8 ? 235 : 90, width * 4) }
         CVPixelBufferUnlockBaseAddress(image, [])
         return image
     }
@@ -151,6 +151,8 @@ struct CastPictureTests {
             if marks?.first?[kCMSampleAttachmentKey_DisplayImmediately] as? Bool == true { atOnce += 1 }
         }
         func reset() { resets += 1; hasFailed = false }
+        var onScreen: CVPixelBuffer?
+        func displayed() -> CVPixelBuffer? { onScreen }
     }
 
     private final class Log: @unchecked Sendable {
@@ -250,6 +252,56 @@ struct CastPictureTests {
         #expect(fake.atOnce == 11, "until enough is known, and no longer")
     }
 
+    private func isBlack(_ picture: CastPicture) async -> Bool? { await withCheckedContinuation { done in picture.isBlack { done.resume(returning: $0) } } }
+
+    @Test func aLayerThatTellsIsBelieved() async throws {
+        let (picture, fake, _) = make(), list = try TestVideo.frames(.h264, width: 360, height: 780, count: 2)
+        #expect(await isBlack(picture) == nil, "nothing was shown yet")
+        list.forEach(picture.show)
+        fake.onScreen = VideoUnits.decoded(try TestVideo.frames(.h264, width: 360, height: 780, count: 1, black: true)[0])
+        #expect(await isBlack(picture) == true)
+        fake.onScreen = VideoUnits.decoded(list[0])
+        #expect(await isBlack(picture) == false)
+    }
+
+    @Test(arguments: VideoCodec.allCases) func whereTheLayerDoesNotTellTheKeyFramesDo(_ codec: VideoCodec) async throws {
+        let (picture, _, _) = make()
+        let list = try TestVideo.frames(codec, width: 360, height: 780, count: 2), black = try TestVideo.frames(codec, width: 360, height: 780, count: 12, black: true)
+        list.forEach(picture.show)
+        #expect(await isBlack(picture) == nil, "it only now learns that the layer does not tell")
+        black.forEach(picture.show)
+        #expect(await isBlack(picture) == true)
+        picture.show(VideoFrame(number: 99, ptsUs: 9_000_000, picture: nil, data: black[1].data + Data(repeating: 1, count: 9_000)))
+        #expect(await isBlack(picture) == false, "so much is no change of a black picture")
+        black.forEach(picture.show)
+        list.forEach(picture.show)
+        #expect(await isBlack(picture) == false)
+        picture.restart()
+        #expect(await isBlack(picture) == nil)
+    }
+
+    @Test func atRestAKeyFrameIsAskedForOnceIfTheLayerDoesNotTell() async throws {
+        let (picture, fake, log) = make(), list = try TestVideo.frames(.h264, width: 360, height: 780, count: 2)
+        let black = try TestVideo.frames(.h264, width: 360, height: 780, count: 2, black: true)
+        func look(after seconds: Double) async -> Bool? {
+            picture.settle()   // the frames are taken before the time goes on
+            log.time += seconds
+            return await isBlack(picture)
+        }
+        list.forEach(picture.show)
+        #expect(await look(after: 0.5) == nil && log.counts.asked == 0, "frames may still come")
+        #expect(await look(after: 1) == nil && log.counts.asked == 1)
+        black.forEach(picture.show)   // the answer
+        for _ in 0 ..< 5 { #expect(await look(after: 2) == true) }
+        #expect(log.counts.asked == 1, "the same picture, known by now")
+        picture.show(VideoFrame(number: 99, ptsUs: 9_000_000, picture: nil, data: black[1].data + Data(repeating: 1, count: 9_000)))
+        #expect(await look(after: 2) == false && log.counts.asked == 2, "another picture at rest")
+        fake.onScreen = VideoUnits.decoded(list[0])
+        picture.restart()
+        list.forEach(picture.show)
+        #expect(await look(after: 5) == false && log.counts.asked == 2, "a layer that tells needs none")
+    }
+
     @Test func anotherSessionBeginsAnew() throws {
         let (picture, fake, log) = make(), frames = try TestVideo.frames(.h264, width: 360, height: 780, count: 2)
         frames.forEach(picture.show)
@@ -344,6 +396,67 @@ struct FramePacerTests {
 
     @Test func littleIsKnownInTheBeginningSoTheFirstFramesAreNotHeldBack() {
         #expect(run(arrivals(11)).isEmpty && run(arrivals(12)).count == 1)
+    }
+}
+
+/// An app that hides its screen arrives black; a dark one does not.
+struct BlackPictureTests {
+    /// A phone's screen in the format the decoder delivers: `content` below a status bar with white signs.
+    private func screen(_ width: Int = 1080, _ height: Int = 2340, statusBar: Bool = true, _ content: (CGContext) -> Void = { _ in }) throws -> CVPixelBuffer {
+        var drawn: CVPixelBuffer?, video: CVPixelBuffer?
+        CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &drawn)
+        CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &video)
+        let from = try #require(drawn), into = try #require(video)
+        CVPixelBufferLockBaseAddress(from, [])
+        let bitmap = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let context = try #require(CGContext(data: CVPixelBufferGetBaseAddress(from), width: width, height: height, bitsPerComponent: 8,
+                                             bytesPerRow: CVPixelBufferGetBytesPerRow(from), space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmap))
+        context.setFillColor(CGColor(gray: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        content(context)
+        if statusBar {
+            context.setFillColor(CGColor(gray: 1, alpha: 1))
+            context.fill(CGRect(x: 60, y: height - 70, width: 120, height: 36))
+            context.fill(CGRect(x: width - 200, y: height - 70, width: 140, height: 36))
+            context.fill(CGRect(x: width / 2 - 200, y: 20, width: 400, height: 12))
+        }
+        CVPixelBufferUnlockBaseAddress(from, [])
+        var transfer: VTPixelTransferSession?
+        VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &transfer)
+        let session = try #require(transfer)
+        #expect(VTPixelTransferSessionTransferImage(session, from: from, to: into) == noErr)
+        return into
+    }
+
+    @Test func aHiddenAppIsBlackBelowAndroidsOwnBars() throws {
+        let black = BlackPicture()
+        #expect(black.judge(try screen()) == true)
+        #expect(black.judge(try screen(2340, 1080)) == true)
+        #expect(black.judge(try screen(statusBar: false)) == true)
+    }
+
+    @Test func aDarkListIsNotBlack() throws {
+        let black = BlackPicture()
+        // Thin grey letters on true black, three short lines on the whole screen.
+        let list = try screen { context in
+            context.setFillColor(CGColor(gray: 0.6, alpha: 1))
+            for line in 0 ..< 3 { for letter in 0 ..< 18 { context.fill(CGRect(x: 80 + letter * 26, y: 1200 - line * 160, width: 6, height: 34)) } }
+        }
+        #expect(black.judge(list) == false)
+        for color in [CGColor(gray: 0.12, alpha: 1), CGColor(red: 0, green: 0, blue: 0.4, alpha: 1)] {
+            let plain = try screen { context in
+                context.setFillColor(color)
+                context.fill(CGRect(x: 0, y: 0, width: 1080, height: 2340))
+            }
+            #expect(black.judge(plain) == false)
+        }
+    }
+
+    @Test func theLittleTheEncoderAddsToBlackDoesNotCount() {
+        var luma = (0 ..< BlackPicture.width * BlackPicture.height).map { UInt8($0 % 7) }
+        #expect(BlackPicture.isBlack(luma))
+        for i in 0 ..< 40 { luma[BlackPicture.width * 40 + i] = 90 }
+        #expect(!BlackPicture.isBlack(luma))
     }
 }
 

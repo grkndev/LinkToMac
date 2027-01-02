@@ -831,6 +831,8 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
 
     /// The phone's screen, frame by frame and in order (stage 3.4); on this server's queue. Stage 3.6 shows it.
     var onVideoFrame: (@Sendable (VideoFrame) -> Void)?
+    /// What the phone says about the picture (stage 3.7). In order with `onCastState`: a reason comes before the end it explains.
+    var onCastSaid: (@Sendable (CastState) -> Void)?
     private var video = VideoReceiver()
     private var videoTimer: DispatchSourceTimer?
 
@@ -1065,6 +1067,10 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
 
     func quicSessionLine(_ conn: Int, _ line: String) {
         session.touch(nowMs: now())
+        if session.kind == .cast {
+            if let said = CastState(line: line) { onCastSaid?(said) }   // anything else is from a newer phone
+            return
+        }
         #if DEBUG
         // The debug `echo` kind: every line comes back; `COUNT` reports how many uni streams the Mac has read to the end.
         if session.config.supportedKinds.contains(.echo) {

@@ -79,6 +79,15 @@ import Testing
         return action
     }
 
+    @Test func castStateVectors() {
+        #expect(cases("cast_state").count == 16)
+        for c in cases("cast_state") {
+            let state = CastState(line: c["line"] as? String ?? "")
+            #expect(state?.line == c["expect"] as? String, "\(name(c))")
+            if let state { #expect(CastState(line: state.line) == state, "\(name(c)): round trip") }
+        }
+    }
+
     @Test func wishVectors() {
         #expect(cases("wish").count == 17)
         for c in cases("wish") {
