@@ -19,6 +19,8 @@ final class StatusItemController {
     private let onOpenSettings: () -> Void
 
     private var statusItem: NSStatusItem?
+    /// The ring the icon shows now (nil = the normal icon): progress arrives far more often than a percent changes.
+    private var shownRing: TransferRing?
     private var panel: MenuPanelWindow?
     /// Y of the panel's top edge, kept while it is open: the content changes height (a drag swaps
     /// the card for the drop zone) and the panel must grow downward, not upward.
@@ -47,6 +49,8 @@ final class StatusItemController {
         applyVisibility()
         track(\.showInMenuBar) { [weak self] in self?.applyVisibility() }
         track(\.isLinked) { [weak self] in self?.applyLinkState() }
+        // A file on its way turns the icon into a progress ring.
+        track({ $0.transferRing }) { [weak self] in self?.applyIcon() }
         // The optional "song title next to the icon": re-read whenever the track, the link or either
         // switch changes.
         track({ $0.mediaTitleKey }) { [weak self] in self?.applyMediaTitle() }
@@ -59,9 +63,6 @@ final class StatusItemController {
             guard statusItem == nil else { return }
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             if let button = item.button {
-                let image = NSImage(named: "MenuBarIcon")
-                image?.isTemplate = true // let the system tint it for light/dark menu bars
-                button.image = image
                 button.target = self
                 button.action = #selector(togglePanel)
 
@@ -78,6 +79,8 @@ final class StatusItemController {
                 button.addSubview(drop)
             }
             statusItem = item
+            shownRing = nil
+            applyIcon(force: true)
             applyLinkState()
             applyMediaTitle()
         } else {
@@ -86,6 +89,24 @@ final class StatusItemController {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
         }
+    }
+
+    private var transferRing: TransferRing? { TransferRing(outgoing: client.outgoingBatch, incoming: client.incomingFile) }
+
+    /// The app's mark, or the progress ring while files move in either direction.
+    private func applyIcon(force: Bool = false) {
+        guard let button = statusItem?.button else { return }
+        let ring = transferRing
+        guard force || ring != shownRing else { return }
+        shownRing = ring
+        if let ring {
+            button.image = TransferRingIcon.image(ring)
+        } else {
+            let image = NSImage(named: "MenuBarIcon")
+            image?.isTemplate = true // let the system tint it for light/dark menu bars
+            button.image = image
+        }
+        button.toolTip = ring?.label
     }
 
     /// Dim the icon when the phone isn't linked, so it doubles as an at-a-glance status cue
