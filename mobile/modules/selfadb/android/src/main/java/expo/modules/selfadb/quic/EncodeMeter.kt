@@ -24,9 +24,12 @@ class EncodeMeter(private val log: (String) -> Unit, private val now: () -> Long
 
   @Synchronized override fun onConfig(config: EncoderConfig) {
     log("encoder: now ${config.codec.wire} ${config.width}x${config.height} at ${config.fps} fps")
+    log("encoder: ${config.bitrate / 1000} kbit/s")
     this.config = config
     changedAt = if (lastOut == 0L) 0L else now()
   }
+
+  override fun onBitrate(bitrate: Int) = log("encoder: ${bitrate / 1000} kbit/s")
 
   @Synchronized override fun onFrame(data: ByteBuffer, ptsUs: Long, key: Boolean) {
     val out = now()

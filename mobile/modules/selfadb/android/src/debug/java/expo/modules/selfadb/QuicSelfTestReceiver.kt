@@ -62,6 +62,11 @@ class QuicSelfTestReceiver : BroadcastReceiver() {
       ClipForegroundService.instance?.castPrompt?.wishIs(VideoWish(listOf(codec), intent.getIntExtra("fps", 60), intent.getIntExtra("max_res", 1080)))
       return
     }
+    // `--ei seconds 60`: how the quality follows the real network, without a capture (stage 3.5).
+    if (intent.action == "expo.modules.selfadb.VIDEO_SYNTH") {
+      ClipForegroundService.instance?.debugQuic()?.let { VideoSynth.start(it, intent.getIntExtra("seconds", 60)) }
+      return
+    }
     if (intent.action == "expo.modules.selfadb.ENC_MARK") {
       ClipForegroundService.instance?.encodeMeter?.restart()
       return

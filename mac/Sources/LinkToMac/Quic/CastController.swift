@@ -18,8 +18,12 @@ final class CastController {
         didSet { if status != oldValue { statusChanged() } }
     }
 
+    /// What the user chose (Settings ▸ Screen, stage 3.5).
+    let settings = CastSettings()
+    /// Debug: asks for something else this once (`linktomac://cast?…`).
+    @ObservationIgnored var testWish: VideoWish?
     /// What is asked for. HEVC waits for stage 3.6, which measures how fast the Mac decodes it.
-    @ObservationIgnored var wish = VideoWish()
+    var wish: VideoWish { testWish ?? settings.wish }
 
     @ObservationIgnored var onStart: (() -> Void)?
     @ObservationIgnored var onStop: (() -> Void)?

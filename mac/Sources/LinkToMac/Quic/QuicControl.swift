@@ -22,10 +22,45 @@ struct VideoWish: Equatable, Sendable {
     var fps = 60
     /// The SHORT side in pixels: 1080 is "1080p" whichever way the phone is held.
     var maxRes = 1080
+    /// The most the picture may take, in kbit/s; nil = what such a picture typically takes. (stage 3.5)
+    var maxKbps: Int?
+    /// True: the above are the most, and the phone goes below them when the link is slow. False: exactly that.
+    var adapt = true
+
+    /// The line on the session stream that changes the wish while the picture is shown. Canonical: see the `wish` vectors.
+    var line: String { Self.lineStart + "{" + fields.map { "\"\($0.key)\":\($0.value)" }.joined(separator: ",") + "}" }
+
+    /// In alphabetical order; `adapt` only when it is off, `max_kbps` only when it is given.
+    fileprivate var fields: [(key: String, value: String)] {
+        var fields: [(key: String, value: String)] = adapt ? [] : [("adapt", "false")]
+        fields.append(("codecs", "[" + codecs.map { "\"\($0.rawValue)\"" }.joined(separator: ",") + "]"))
+        fields.append(("fps", "\(fps)"))
+        if let maxKbps { fields.append(("max_kbps", "\(maxKbps)")) }
+        fields.append(("max_res", "\(maxRes)"))
+        return fields
+    }
+
+    fileprivate static let lineStart = "WISH "
+    static let maxKbpsRange = 300 ... 50_000
+
+    /// 12 Mbit/s for 1080 at 60 (phase 0 measured with that), in proportion to the area and the frame rate.
+    static func typicalKbps(maxRes: Int, fps: Int) -> Int {
+        let reference = 1080 * 1080 * 60
+        return min(max((12_000 * maxRes * maxRes * fps + reference / 2) / reference, maxKbpsRange.lowerBound), maxKbpsRange.upperBound)
+    }
 
     static let fpsRange = 1 ... 120
     static let maxResRange = 240 ... 4320
     static let kinds: Set<QuicKind> = [.cast, .cam]
+}
+
+extension VideoWish {   // here, so that the struct keeps its memberwise initializer
+    /// A line of the session stream; nil when it is no wish. The phone reads it; here it keeps the two sides' vectors the same.
+    init?(line: String) {
+        guard line.hasPrefix(Self.lineStart), line.utf8.count <= QuicControl.maxActionBytes,
+              let o = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(Self.lineStart.count).utf8)) as? [String: Any] else { return nil }
+        self = QuicControl.videoWish(o)
+    }
 }
 
 /// The Mac's answer to a request: where to connect (`port`), which certificate to pin (`fp`) and the one-time session token (`tok`).
@@ -108,8 +143,8 @@ enum QuicControl {
         case let .request(sid, kind, nil):
             return #"{"a":"q.req","kind":"\#(kind.rawValue)","sid":"\#(sid.lowercased())"}"#
         case let .request(sid, kind, video?):
-            let codecs = video.codecs.map { "\"\($0.rawValue)\"" }.joined(separator: ",")
-            return #"{"a":"q.req","codecs":[\#(codecs)],"fps":\#(video.fps),"kind":"\#(kind.rawValue)","max_res":\#(video.maxRes),"sid":"\#(sid.lowercased())"}"#
+            let fields = video.fields + [("a", "\"q.req\""), ("kind", "\"\(kind.rawValue)\""), ("sid", "\"\(sid.lowercased())\"")]
+            return "{" + fields.sorted { $0.key < $1.key }.map { "\"\($0.key)\":\($0.value)" }.joined(separator: ",") + "}"
         case let .accept(sid):
             return #"{"a":"q.accept","sid":"\#(sid.lowercased())"}"#
         case let .offer(o):
@@ -153,9 +188,12 @@ enum QuicControl {
         return Int(d)
     }
 
-    /// Nil for a kind without a picture, and when none of the three fields is there: the defaults are then the receiver's to take.
+    /// Nil for a kind without a picture, and when none of the fields is there: the defaults are then the receiver's to take.
     private static func videoWish(_ o: [String: Any], _ kind: QuicKind) -> VideoWish? {
-        guard VideoWish.kinds.contains(kind), o["codecs"] != nil || o["fps"] != nil || o["max_res"] != nil else { return nil }
+        VideoWish.kinds.contains(kind) && ["codecs", "fps", "max_res", "max_kbps", "adapt"].contains { o[$0] != nil } ? videoWish(o) : nil
+    }
+
+    fileprivate static func videoWish(_ o: [String: Any]) -> VideoWish {
         var wish = VideoWish()
         var codecs: [VideoCodec] = []
         for case let raw as String in o["codecs"] as? [Any] ?? [] {
@@ -164,6 +202,9 @@ enum QuicControl {
         if !codecs.isEmpty { wish.codecs = codecs }
         if let fps = integer(o, "fps", VideoWish.fpsRange) { wish.fps = fps }
         if let maxRes = integer(o, "max_res", VideoWish.maxResRange) { wish.maxRes = maxRes }
+        wish.maxKbps = integer(o, "max_kbps", VideoWish.maxKbpsRange)
+        // `as? Bool` would take the numbers 0 and 1 as well.
+        if let adapt = o["adapt"] as? NSNumber, CFGetTypeID(adapt) == CFBooleanGetTypeID() { wish.adapt = adapt.boolValue }
         return wish
     }
 

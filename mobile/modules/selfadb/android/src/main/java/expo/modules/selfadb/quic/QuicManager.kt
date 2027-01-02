@@ -15,6 +15,7 @@ interface QuicTransport {
   fun streamWrite(handle: Long, id: Long, bytes: ByteArray): Boolean
   fun streamFinish(handle: Long, id: Long): Boolean
   fun sendFrame(handle: Long, channel: QuicChannel, data: ByteBuffer, ptsUs: Long, config: EncoderConfig?): Boolean
+  fun limitVideo(handle: Long, wish: VideoWish): Boolean
   fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean
   fun fileFinish(handle: Long, key: Long, err: Int): Boolean
   fun sendTestFile(handle: Long, size: Long, id: String, name: String): Boolean
@@ -33,6 +34,7 @@ object QuicCoreTransport : QuicTransport {
   override fun streamFinish(handle: Long, id: Long) = QuicCore.streamFinish(handle, id)
   override fun sendFrame(handle: Long, channel: QuicChannel, data: ByteBuffer, ptsUs: Long, config: EncoderConfig?) =
     QuicCore.sendFrame(handle, channel, data, ptsUs, config)
+  override fun limitVideo(handle: Long, wish: VideoWish) = QuicCore.limitVideo(handle, wish)
   override fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int) = QuicCore.fileDecide(handle, key, have, fd, err)
   override fun fileFinish(handle: Long, key: Long, err: Int) = QuicCore.fileFinish(handle, key, err)
   override fun sendTestFile(handle: Long, size: Long, id: String, name: String) = QuicCore.sendTestFile(handle, size, id, name)
@@ -188,6 +190,15 @@ class QuicManager(
   @Volatile var onKeyFrameWanted: (() -> Unit)? = null
   private var leftOut = 0L
 
+  /** Told how the encoder should work from now on (stage 3.5). On the manager's thread. */
+  @Volatile var onEncodeAs: ((VideoWish) -> Unit)? = null
+
+  /** Debug (`VideoSynth`): the quality rules without a picture. */
+  internal fun limitVideo(wish: VideoWish): Boolean = handle != 0L && transport.limitVideo(handle, wish)
+
+  /** What the Mac wishes the picture to be right now: from its request, then from every `WISH` line. */
+  private var wish = VideoWish()
+
   // ---- the debug test sender (stage 2.4): the phone pushes a pattern file to the Mac ----
 
   /**
@@ -316,7 +327,11 @@ class QuicManager(
     val opened = session.state == QuicSession.State.Connected && state != QuicSession.State.Connected
     state = session.state
     requestedByMac = session.requestedByMac
-    if (opened && requestedByMac == QuicKind.CAST) onCastConnected?.invoke(session.requestedVideo ?: VideoWish())
+    if (opened && requestedByMac == QuicKind.CAST) {
+      wish = session.requestedVideo ?: VideoWish()
+      onCastConnected?.invoke(wish)
+      transport.limitVideo(handle, wish)
+    }
     if (state != QuicSession.State.Connected) stats = null
     describe(state)?.let { lastOutcome = it }
     // A caller waiting for a session hears the end of the wait: open (true) or over before it opened (false).
@@ -441,7 +456,19 @@ class QuicManager(
     tap?.onClosed(code)
   }
 
-  override fun onSessionLine(line: String) = post { tap?.onSessionLine(line) }
+  override fun onSessionLine(line: String) = post {
+    val asked = if (requestedByMac == QuicKind.CAST && handle != 0L) VideoWish.fromLine(line) else null
+    if (asked != null) {
+      wish = asked
+      transport.limitVideo(handle, asked)
+    } else {
+      tap?.onSessionLine(line)
+    }
+  }
+
+  override fun onEncodeAs(kbps: Int, fps: Int, maxRes: Int) = post {
+    onEncodeAs?.invoke(wish.copy(fps = fps, maxRes = maxRes, maxKbps = kbps))
+  }
 
   override fun onKeyFrameWanted(leftOut: Long) = post {
     // Once per time the link fell behind, not once per question.

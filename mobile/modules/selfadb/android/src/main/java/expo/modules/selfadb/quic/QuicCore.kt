@@ -44,6 +44,9 @@ interface QuicEvents {
   /** (stage 3.4) Ask the encoder for a key frame: the Mac wants one, or frames were left out ([leftOut] since the start). */
   fun onKeyFrameWanted(leftOut: Long) {}
 
+  /** (stage 3.5) How the encoder should work from now on: as much as the link carries within what [QuicCore.limitVideo] allows. */
+  fun onEncodeAs(kbps: Int, fps: Int, maxRes: Int) {}
+
   fun onStats(rttMs: Long, cwnd: Long, lostPackets: Long, congestionEvents: Long)
 
   /** 0 = ended cleanly (by us or the peer), otherwise a [QuicError] number (a lost connection is `LinkLost`). */
@@ -178,6 +181,9 @@ object QuicCore {
     )
   }
 
+  /** (stage 3.5) What the picture may take; from then on [QuicEvents.onEncodeAs] says how to encode. Again at any time. */
+  fun limitVideo(handle: Long, wish: VideoWish): Boolean = guarded(false) { nativeLimitVideo(handle, wish.maxRes, wish.fps, wish.kbps, wish.adapt) }
+
   /** As the frame's header says it (the `video` vectors; written by the Rust core). */
   private fun codecNumber(codec: VideoCodec): Int = when (codec) {
     VideoCodec.H264 -> 1
@@ -267,6 +273,8 @@ object QuicCore {
   @JvmStatic private external fun nativeSendFrame(
     handle: Long, channel: Int, data: ByteBuffer, offset: Int, size: Int, ptsUs: Long, codec: Int, width: Int, height: Int,
   ): Boolean
+
+  @JvmStatic private external fun nativeLimitVideo(handle: Long, maxRes: Int, fps: Int, maxKbps: Int, adapt: Boolean): Boolean
 
   @JvmStatic private external fun nativeFileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean
 

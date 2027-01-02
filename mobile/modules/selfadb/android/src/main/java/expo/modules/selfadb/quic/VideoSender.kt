@@ -14,6 +14,10 @@ class VideoSender(private val send: (data: ByteBuffer, ptsUs: Long, config: Enco
     also?.onConfig(config)
   }
 
+  override fun onBitrate(bitrate: Int) {
+    also?.onBitrate(bitrate)
+  }
+
   override fun onFrame(data: ByteBuffer, ptsUs: Long, key: Boolean) {
     also?.onFrame(data, ptsUs, key)
     val now = config ?: return

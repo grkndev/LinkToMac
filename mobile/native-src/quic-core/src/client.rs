@@ -30,6 +30,7 @@ use crate::file::{
 };
 use crate::params::ConnectParams;
 use crate::pin::{client_config_with_flag, SERVER_NAME};
+use crate::rate::{Carried, EncodeAs, Limits, RateController, Window, TICK_MS};
 use crate::video::{self, DropPolicy, FrameHeader, Picture};
 
 /// Application close codes (the peer sees them; they carry no data).
@@ -92,6 +93,8 @@ pub enum Event {
     FileSent { key: u64, result: SendResult },
     /// Ask the encoder for a key frame (stage 3.4): the Mac wants one, or frames were left out. `left_out` = how many since the start.
     KeyFrameWanted { left_out: u64 },
+    /// How the encoder should work from now on (stage 3.5): after [`Client::limit_video`], and whenever the link carries less or more than before.
+    EncodeAs(EncodeAs),
     Stats(Stats),
     /// The end. `None`: we or the peer ended it. `Some(LinkLost)`: an open connection was lost. `Some(NoCredit)`: the Mac takes no more frames.
     Closed(Option<ErrorCode>),
@@ -154,6 +157,7 @@ enum Command {
     SendFile { key: u64, header: Header, file: std::fs::File },
     CancelFile(u64),
     Frame { channel: QuicChannel, pts_us: u64, picture: Option<Picture>, data: Bytes },
+    LimitVideo(Limits),
     Close(u32),
 }
 
@@ -281,6 +285,12 @@ impl Client {
             return false;
         }
         self.tx.send(Command::Frame { channel, pts_us, picture, data }).is_ok()
+    }
+
+    /// What the user allows the picture to take (stage 3.5); from the first call on [`Event::EncodeAs`] says how to encode. May be called again at
+    /// any time. Without it the frames are sent as they come.
+    pub fn limit_video(&self, limits: Limits) -> bool {
+        self.tx.send(Command::LimitVideo(limits)).is_ok()
     }
 
     /// Closes the connection and waits for the client thread (which gives the CONNECTION_CLOSE time to leave).
@@ -450,6 +460,7 @@ async fn run(params: ConnectParams, sink: Arc<dyn EventSink>, timeouts: Timeouts
                     if let Some(cancel) = cancels.remove(&key) { let _ = cancel.send(()); }
                 }
                 Some(Command::Frame { channel, pts_us, picture, data }) => frames.send(channel, pts_us, picture, data),
+                Some(Command::LimitVideo(limits)) => frames.limit(limits),
             },
             no_credit = frames.step() => if no_credit { break Some(ErrorCode::NoCredit); },
             // Only a real END ends the session cleanly. The reader task also drops its sender when the connection dies; that closed channel
@@ -568,7 +579,8 @@ enum PeerSaid {
 /// How one frame's stream ended.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameEnd {
-    /// The Mac has it, or it was taken back, or the connection broke (which the main loop sees by itself).
+    Arrived,
+    /// It was taken back, or the connection broke (which the main loop sees by itself).
     Over,
     NoCredit,
 }
@@ -583,12 +595,17 @@ struct Frames {
     policy: DropPolicy,
     started: Instant,
     tasks: tokio::task::JoinSet<(u32, FrameEnd)>,
-    take_back: HashMap<u32, oneshot::Sender<()>>,
+    /// What is on its way: how to take it back, how large it is and when it was sent.
+    under_way: HashMap<u32, (oneshot::Sender<()>, u64, Instant)>,
+    rate: Option<RateController>,
+    window: Window,
+    carried: Carried,
+    next_tick: tokio::time::Instant,
 }
 
 impl Frames {
     fn new(conn: quinn::Connection, sink: Arc<dyn EventSink>) -> Self {
-        Self { conn, sink, policy: DropPolicy::default(), started: Instant::now(), tasks: tokio::task::JoinSet::new(), take_back: HashMap::new() }
+        Self { conn, sink, policy: DropPolicy::default(), started: Instant::now(), tasks: tokio::task::JoinSet::new(), under_way: HashMap::new(), rate: None, window: Window::default(), carried: Carried::default(), next_tick: tokio::time::Instant::now() }
     }
 
     fn now_ms(&self) -> u64 {
@@ -597,18 +614,49 @@ impl Frames {
 
     fn send(&mut self, channel: QuicChannel, pts_us: u64, picture: Option<Picture>, data: Bytes) {
         let offer = self.policy.offer(self.now_ms(), picture.is_some());
+        let size = data.len() as u64;
+        self.window.made += size;
+        if offer.fell_behind {
+            if let Some(now) = self.rate.as_mut().and_then(RateController::fell_behind) {
+                self.carried.smaller_frames();
+                self.sink.event(Event::EncodeAs(now)); // before the key frame is asked for, below
+            }
+        }
         for old in offer.abandon {
-            if let Some(stop) = self.take_back.remove(&old) {
+            if let Some((stop, ..)) = self.under_way.remove(&old) {
                 let _ = stop.send(());
             }
         }
         if offer.send {
             let header = FrameHeader { channel, frame_no: offer.frame_no, pts_us, length: data.len() as u32, picture };
             let (stop_tx, stop_rx) = oneshot::channel();
-            self.take_back.insert(offer.frame_no, stop_tx);
+            self.under_way.insert(offer.frame_no, (stop_tx, size, Instant::now()));
             self.tasks.spawn(frame_task(self.conn.clone(), header, data, stop_rx));
         }
         self.ask();
+    }
+
+    fn limit(&mut self, limits: Limits) {
+        let now = match &mut self.rate {
+            Some(rate) => rate.allow(limits),
+            None => {
+                self.next_tick = tokio::time::Instant::now() + Duration::from_millis(TICK_MS);
+                self.rate.insert(RateController::new(limits)).current()
+            }
+        };
+        self.sink.event(Event::EncodeAs(now));
+    }
+
+    fn tick(&mut self) {
+        self.next_tick += Duration::from_millis(TICK_MS);
+        let window = std::mem::take(&mut self.window);
+        let before = self.rate.as_ref().map(|rate| rate.current().kbps);
+        if let Some(now) = self.rate.as_mut().and_then(|rate| rate.tick(&window)) {
+            if before.is_some_and(|kbps| now.kbps < kbps) {
+                self.carried.smaller_frames();
+            }
+            self.sink.event(Event::EncodeAs(now));
+        }
     }
 
     fn peer_asked(&mut self) {
@@ -628,11 +676,19 @@ impl Frames {
         let ended = tokio::select! {
             Some(ended) = self.tasks.join_next() => ended.ok(),
             _ = tokio::time::sleep(Duration::from_millis(100)), if self.policy.is_waiting() => None,
+            _ = tokio::time::sleep_until(self.next_tick), if self.rate.is_some() => {
+                self.tick();
+                None
+            }
             else => std::future::pending().await,
         };
         if let Some((frame_no, end)) = ended {
-            self.take_back.remove(&frame_no);
-            self.policy.done(frame_no);
+            self.policy.done(frame_no, self.now_ms());
+            if let (Some((_, size, sent)), FrameEnd::Arrived) = (self.under_way.remove(&frame_no), end) {
+                let ms = |at: Instant| (at - self.started).as_secs_f64() * 1000.0;
+                let (sent, now) = (ms(sent), ms(Instant::now()));
+                self.carried.arrived(sent, now, size, &mut self.window);
+            }
             if end == FrameEnd::NoCredit {
                 return true;
             }
@@ -659,15 +715,15 @@ async fn frame_task(conn: quinn::Connection, header: FrameHeader, data: Bytes, m
         stream.finish().ok()?;
         stream.stopped().await.ok()
     };
-    let taken_back = tokio::select! {
-        _ = arrived => false,
-        _ = &mut stop => true,
+    let end = tokio::select! {
+        arrived = arrived => if arrived.is_some() { FrameEnd::Arrived } else { FrameEnd::Over },
+        _ = &mut stop => FrameEnd::Over,
     };
-    if taken_back {
+    if end == FrameEnd::Over {
         // Also after `finish`: what is not sent yet is then thrown away instead of taking the key frame's place.
         let _ = stream.reset(quinn::VarInt::from_u32(STREAM_CANCELLED));
     }
-    (frame_no, FrameEnd::Over)
+    (frame_no, end)
 }
 
 fn spawn_session_reader(mut lines: LineReader, sink: Arc<dyn EventSink>, said: mpsc::UnboundedSender<PeerSaid>) {

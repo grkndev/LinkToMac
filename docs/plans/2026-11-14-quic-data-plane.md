@@ -1172,20 +1172,40 @@ duruş 36 ms. Cihaz (`quic-device-test.sh castvideo`): 1 dk'da 3711 kare geldi, 
 **Öğrenilenler:** (a) Ağ kendisi duraklıyordu: modeme ping Mac'ten 151, telefondan 111 ms'ye çıktı; 150 ms kuralı dakikada 11 kez çalıştı. (b) Her seferinde bırakılan 10–15 karenin çoğu aslında Mac'e varmıştı, yalnız onayı gecikmişti. (c) Bitrate sabit
 (12 Mbit/sn): daha yavaş ağda görüntü sık atlar, 3.5'in işi. **Bakılmayanlar:** en uzun duruşun süresi, telefon Wi-Fi'ının yayın sırasında uykuya geçip geçmediği (ikisi 3.5'te).)*
 
-### [ ] 3.5 Adaptif bitrate
+### [x] 3.5 Adaptif bitrate ve elle ayarlar
 
-**Amaç.** Ağ koşuluna göre bitrate'i ayarlamak.
+**Amaç.** Yavaş ya da duraklayan ağda (2,4 GHz dahil) görüntünün düzgün sürmesi: kalite ağa uyar, kullanıcı isterse Mac'ten seçer.
+*(Genişletildi ve ayrıntılandı, kullanıcı onaylı 2027-01-01.)*
+
+**Kararlar.**
+1. Otomatik (varsayılan), sırayla: 1080p60 12 → 5 Mbit/sn, 1080p30 5 → 3, 720p30 3 → 0,6 (alt sınır 1'den indirildi, kullanıcı onaylı 2027-01-01: 1 Mbit/sn'lik hatta eksik kare %49'dan 0'a indi). Düşüş hızlı, çıkış yavaş; tutmayan çıkıştan sonra sonraki deneme gecikir. 0,6 Mbit/sn'nin altında görüntü atlayarak sürer.
+2. Elle: Mac Settings ▸ **Screen**: *Adapt to the network* (açık), *Resolution* (1080p / 720p), *Frame rate* (60 / 30), *Quality* (High / Medium / Low). Uyum açıkken üst sınır, kapalıyken sabit değer. Yayın sürerken hemen uygulanır. Faz 3 bitene kadar yalnız debug.
+3. Denetleyici Kotlin yerine Rust'ta (karelerin varış süresi orada; gerçek, daraltılmış bir bağlantıda telefonsuz denenir). Mac yalnız isteği bildirir, kararı gönderen verir.
+4. 3.4'teki 150 ms sınırı ölçülerek 150–250 ms arasında yeniden seçilir.
+5. Telefonun Wi-Fi kilidi (`WIFI_MODE_FULL_LOW_LATENCY`) denenir, ölçülebilir yararı yoksa eklenmez (belge: yalnız uygulama öndeyken etkin).
 
 **Yapılacaklar.**
-1. Rust çekirdeği her 500 ms'de RTT, cwnd ve kayıp istatistiğini verir (`stats()`, 1.7).
-2. Kotlin denetleyicisi (saf Kotlin) bitrate'i `PARAMETER_KEY_VIDEO_BITRATE` ile ayarlar: kayıp/RTT artışında azaltır, sakin dönemde kademeli artırır. Başlangıç değeri ve alt/üst sınırlar 3.10'daki ölçümle ayarlanır (başlangıç önerisi 8 Mbps).
-3. Mac, Network.framework cwnd vermediği için yalnız gönderen (Android) tarafı karar verir.
+1. `q.req`'e isteğe bağlı `max_kbps`, `adapt`; oturum akışında `WISH {…}` satırı (Mac → telefon). Bozuk ya da eksik alan varsayılan.
+2. Rust `rate.rs` (saf) `RateController`: 500 ms'de bir, karelerin ortanca varış süresi, sakin seviye, üretilen ve ulaşan bayt → bitrate + basamak. Dar hat ile duraklayan hat ayrılır (Faz 0 `DelayRateController` dersi). `EncodeAs { kbps, fps, max_res }` olayı.
+3. Kotlin: yalnız bitrate değiştiyse `PARAMETER_KEY_VIDEO_BITRATE`, değilse yeni kodlayıcı. Mac: `VideoWish`, `CastSettings`, Settings sekmesi.
+4. Debug: `examples/narrow_link.rs` (Mac'te telefonla alıcı arasında hat daraltıcı), ölçerlere en uzun duruş ve basamak.
 
-**Dosyalar.** `quic/BitrateController.kt`, `src/test/.../BitrateControllerTest.kt`.
+**Dosyalar.** `protocol-vectors/quic-control.json`, `quic-core/src/rate.rs`, `client.rs`, `video.rs`, `jni_api.rs`, `quic/QuicControl.kt`, `QuicManager.kt`, `ScreenEncoder.kt`, `EncoderConfig.kt`, Mac `Quic/QuicControl.swift`, `Quic/CastSettings.swift`, `SettingsWindow.swift`.
 
-**Testler (beklenen sonuç).** Birim: sentetik istatistik dizileriyle — kayıp %2 üstü → azaltma, sakin 5 sn → artış, sınırlar aşılmaz, salınım yok (ardışık yön değişimi sınırı). Cihaz: `tc`/Network Link Conditioner ile bant daraltılınca bitrate düşer, açılınca yükselir.
+**Testler (beklenen sonuç).** Telefonsuz, gerçek gönderme çekirdeği daraltılmış bağlantıda: 3 Mbit/sn → ≤ 5 sn'de uyar, sonra eksik kare ≤ %2, en uzun duruş ≤ 0,5 sn; 1 Mbit/sn → 720p30, en uzun duruş ≤ 1 sn; açılınca ≤ 60 sn'de 1080p60, gidip gelme yok;
+dakikada 10 kez 100–200 ms duraklayan hatta bitrate ≥ 8 Mbit/sn; uyum kapalıyken seçilen değer korunur. Birim + vektörler. Cihaz (`castadapt`, tek onay, ~5 dk): bu ağda 1 dk eksik ≤ %1, duruş ≤ 0,5 sn; hat 3 ve 1 Mbit/sn'ye daraltılıp açılınca basamak iner ve çıkar;
+yayın sırasında 720p30 seçimi ≤ 1 sn; Wi-Fi kilidi açık/kapalı 10'ar tam kare isteği.
 
-**Bitti ölçütü.** Bitrate ağa uyum sağlıyor, testli ve sınırlı.
+**Bitti ölçütü.** Kalite ağa uyum sağlıyor, testli ve sınırlı; elle ayar çalışıyor.
+
+*(Sonuç, 2027-01-02, Galaxy S24 Ultra (Android 17) ve Mac Debug, <campus Wi-Fi>: **geçti.** Birim: Rust 182, JVM 480 (2 atlanan), Mac 511, bun 153, `lint`, `tsc`, clippy, log gizliliği; Release'te deneme parçası yok. Telefonsuz ağlar (`tests/rate.rs`, 10'ar koşu, hepsi geçti): 3 Mbit/sn eksik
+≤ %0,3 (sabit 12 Mbit/sn'de ~%93), duruş ≤ 0,35 sn; 1 Mbit/sn 720p30, eksik ≤ %6,6, duruş ≤ 0,34 sn; açılınca 23–30 sn'de 1080p60; duraklayan ve yoğun (kalibre 2,4 GHz) hatta 12 Mbit/sn korunur, eksik ≤ %0,6.
+Cihaz (`castadapt`, kaydırılan sayfa, telefon 5 GHz'de): olduğu gibi 1868 karede 0 eksik; yoğun 2,4 GHz taklidi 4 eksik / 2794, duruş 194 ms, tam kalite; 3 Mbit/sn %2,2 eksik, duruş 586 ms; 1 Mbit/sn %1,1 eksik, 215 ms; 720p30 seçimi 358 ms.
+Açılınca dönüş bu koşuda 61 sn'ydi (sınır 60); nedeni düzeltildi ve yeni hâl telefonda yakalamasız doğrulandı (`SYNTH_NARROW=1 videosynth`, iki koşu: 34 ve 41 sn). Yakalamalı koşu son kodla yinelenmedi.
+**Öğrenilenler:** (a) İlk cihaz koşusu (2027-01-01) kötüydü, betiğin sınırları geçtiği hâlde: kalite 720p'ye düştü, 3 Mbit'te %63 eksik. Nedenler: küçük karelerin Wi-Fi gecikmesi darlık sanıldı; ilk tam kare 14 KB'lık başlangıç penceresiyle saniyeler sürdü (artık 256 KB); tam kare ötekilerin
+~12 katı, geç kalınca yenisi isteniyor ve döngüye giriyordu (artık 800 ms tanınır); 25 ms bekletilen onaylar kuyruk sanıldı. Masadaki ağ bunları ancak tam kare boyu ve gecikme gerçeğe göre ayarlanınca gösterdi. (b) Geç sayma sınırı 250 ms seçildi (150 / 200 / 250 yan yana).
+(c) Wi-Fi kilidi etkisiz (kilitli ve kilitsiz ortalama 279 ms), eklenmedi. (d) Gürültü deseni ~3 Mbit/sn'nin altına sıkışmıyor; düşük hızda kaydırılan sayfayla ölçülür.
+**Bakılmayanlar:** son kodla gerçek bir 2,4 GHz ağ (telefon 5 GHz'deydi; 3.10'da); Settings sekmesi yalnız çizilmiş resminden görüldü.)*
 
 ### [ ] 3.6 Mac decoder ve pencere
 
@@ -1236,7 +1256,7 @@ duruş 36 ms. Cihaz (`quic-device-test.sh castvideo`): 1 dk'da 3711 kare geldi, 
 
 ### [ ] 3.10 Faz 3 genel testi
 
-**Beklenen sonuç.** Tüm bileşen testleri geçer; cihazda: (1) 1080p 60 fps yayın, **uçtan uca gecikme ≤ 120 ms** (iki ekran aynı karede kronometreyle çekilerek ölçülür); (2) %2 yapay paket kaybında görüntü 1 sn içinde toparlanır; (3) ekran dönünce yayın kopmaz; (4) telefon 30 dk ekranı kapalı bekledikten sonra Mac'ten başlatma isteği bildirimi gelir; (5) `FLAG_SECURE` siyah, çökme yok; (6) bitrate ağa uyum sağlar; (7) mevcut özellikler regresyonsuz; (8) 3.4'ten taşınan uzun ölçüm (`VIDEO_FULL=1 quic-device-test.sh castvideo`): 3 dk 1080p60 eksik kare ≤ %1, duran ekranda 10 tam kare isteği ≤ 500 ms, 4 döndürme ≤ 1 sn, yayın sırasında telefondan 300 MB dosya sağlam ve görüntü sürüyor. Hedefe ulaşılamazsa (0.8 kapısına göre) hedef 1080p 30 fps / 720p'ye iner — bu değişiklik kullanıcı onayıyla plana yazılır.
+**Beklenen sonuç.** Tüm bileşen testleri geçer; cihazda: (1) 1080p 60 fps yayın, **uçtan uca gecikme ≤ 120 ms** (iki ekran aynı karede kronometreyle çekilerek ölçülür); (2) %2 yapay paket kaybında görüntü 1 sn içinde toparlanır; (3) ekran dönünce yayın kopmaz; (4) telefon 30 dk ekranı kapalı bekledikten sonra Mac'ten başlatma isteği bildirimi gelir; (5) `FLAG_SECURE` siyah, çökme yok; (6) bitrate ağa uyum sağlar; (7) mevcut özellikler regresyonsuz; (8) 3.4'ten taşınan uzun ölçüm (`VIDEO_FULL=1 quic-device-test.sh castvideo`): 3 dk 1080p60 eksik kare ≤ %1, duran ekranda 10 tam kare isteği ≤ 500 ms, 4 döndürme ≤ 1 sn, yayın sırasında telefondan 300 MB dosya sağlam ve görüntü sürüyor; (9) 3.5'ten: `castadapt` gerçek bir 2,4 GHz ağda. Hedefe ulaşılamazsa (0.8 kapısına göre) hedef 1080p 30 fps / 720p'ye iner — bu değişiklik kullanıcı onayıyla plana yazılır.
 
 ---
 

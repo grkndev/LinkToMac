@@ -11,6 +11,8 @@ final class VideoMeter: @unchecked Sendable {
     private var firstNumber: UInt32?
     private var lastNumber: UInt32 = 0
     private var shown = 0, keys = 0, bytes = 0
+    /// The longest time the picture stood still (ms). Only means something while the phone's screen moves.
+    private var longestStop = 0.0
     private var startedNs: UInt64 = 0, lastShownNs: UInt64 = 0
     /// Arrival minus the phone's stamp (ms), and its index of the ten-second window it came in: the two clocks have nothing in common, so only
     /// what is above the smallest difference of a window means anything.
@@ -39,7 +41,7 @@ final class VideoMeter: @unchecked Sendable {
                     picture = fresh
                 }
             }
-            if firstNumber == nil { (firstNumber, startedNs) = (frame.number, now) }
+            if firstNumber == nil { (firstNumber, startedNs) = (frame.number, now) } else { longestStop = max(longestStop, (Double(now) - Double(lastShownNs)) / 1e6) }
             lastNumber = frame.number
             lastShownNs = now
             shown += 1
@@ -53,7 +55,7 @@ final class VideoMeter: @unchecked Sendable {
     func restart() {
         lock.withLock {
             firstNumber = nil
-            (shown, keys, bytes) = (0, 0, 0)
+            (shown, keys, bytes, longestStop) = (0, 0, 0, 0)
             delays.removeAll()
         }
     }
@@ -67,9 +69,9 @@ final class VideoMeter: @unchecked Sendable {
             let above = delays.map { $0.ms - (floor[$0.window] ?? 0) }.sorted()
             func part(_ p: Double) -> Double { above.isEmpty ? 0 : above[min(above.count - 1, Int(Double(above.count) * p))] }
             let seconds = Double(lastShownNs &- startedNs) / 1e9
-            log(String(format: "VIDEO STATS shown=%d missing=%d late=%d asked=%d keys=%d fps=%.1f kbps=%.0f median=%.1f p95=%.1f p99=%.1f max=%.1f",
+            log(String(format: "VIDEO STATS shown=%d missing=%d late=%d asked=%d keys=%d fps=%.1f kbps=%.0f median=%.1f p95=%.1f p99=%.1f max=%.1f stop=%.0f",
                        shown, expected - shown, late, asked, keys, seconds > 0 ? Double(shown - 1) / seconds : 0,
-                       seconds > 0 ? Double(bytes) * 8 / seconds / 1000 : 0, part(0.5), part(0.95), part(0.99), above.last ?? 0))
+                       seconds > 0 ? Double(bytes) * 8 / seconds / 1000 : 0, part(0.5), part(0.95), part(0.99), above.last ?? 0, longestStop))
         }
     }
 

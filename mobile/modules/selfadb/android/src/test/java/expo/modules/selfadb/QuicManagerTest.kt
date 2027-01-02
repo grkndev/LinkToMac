@@ -57,6 +57,7 @@ class QuicManagerTest {
       calls += "sendFrame:$handle:${channel.typeId}:${data.remaining()}:$ptsUs:${config?.let { "${it.codec.wire} ${it.width}x${it.height}" } ?: "-"}"
       return true
     }
+    override fun limitVideo(handle: Long, wish: VideoWish): Boolean { calls += "limit:$handle:${wish.maxRes}:${wish.fps}:${wish.kbps}:${wish.adapt}"; return true }
     var fileDecideResult = true
     override fun fileDecide(handle: Long, key: Long, have: Long, fd: Int, err: Int): Boolean { calls += "fileDecide:$handle:$key:$have:$fd:$err"; return fileDecideResult }
     override fun fileFinish(handle: Long, key: Long, err: Int): Boolean { calls += "fileFinish:$handle:$key:$err"; return true }
@@ -78,7 +79,9 @@ class QuicManagerTest {
     override fun cancel() { scheduledDelay = null; task = null }
   }
 
-  private class Rig(val transport: FakeTransport = FakeTransport(), kinds: Set<QuicKind> = setOf(QuicKind.ECHO, QuicKind.FILE)) {
+  private class Rig(
+    val transport: FakeTransport = FakeTransport(), kinds: Set<QuicKind> = setOf(QuicKind.ECHO, QuicKind.FILE), consent: Set<QuicKind> = emptySet(),
+  ) {
     var clock = 1_000L
     var lanHost: String? = "192.168.1.10"
     var onLan = true
@@ -93,6 +96,7 @@ class QuicManagerTest {
       onLan = { onLan },
       supportedKinds = kinds,
       autoAcceptKinds = kinds,
+      consentKinds = consent,
       log = { logs += it },
       post = { it.run() },
       ticker = ticker,
@@ -334,6 +338,35 @@ class QuicManagerTest {
     events.onKeyFrameWanted(20)
     assertEquals(4, wanted)
     assertEquals(listOf("video: the link fell behind, 12 frames left out", "video: the link fell behind, 8 frames left out"), rig.logs.filter { it.startsWith("video:") })
+  }
+
+  /** The Mac asked for the screen, the user agreed, the session is open. */
+  private fun casting(wish: VideoWish?): Rig {
+    val rig = Rig(consent = setOf(QuicKind.CAST))
+    val sid = "223e4567-e89b-12d3-a456-426614174000"
+    rig.manager.handle(QuicAction.Request(sid, QuicKind.CAST, wish))
+    rig.manager.userAnswered(true)
+    rig.manager.handle(offerFor(sid))
+    rig.transport.events!!.onConnected()
+    return rig
+  }
+
+  @Test fun thePictureFollowsTheMacsWishAndWhatTheLinkCarries() {
+    val rig = casting(VideoWish(codecs = listOf(VideoCodec.HEVC), fps = 30, maxKbps = 4000))
+    val told = mutableListOf<VideoWish>()
+    rig.manager.onEncodeAs = { told += it }
+    assertEquals(listOf("limit:7:1080:30:4000:true"), rig.transport.calls.filter { it.startsWith("limit") })
+    rig.transport.events!!.onEncodeAs(1500, 30, 720)
+    assertEquals(VideoWish(codecs = listOf(VideoCodec.HEVC), fps = 30, maxRes = 720, maxKbps = 1500), told.single())
+    rig.transport.events!!.onSessionLine(VideoWish(maxRes = 720, adapt = false).line())
+    rig.transport.events!!.onSessionLine("SOMETHING NEW")
+    assertEquals(listOf("limit:7:1080:30:4000:true", "limit:7:720:60:5333:false"), rig.transport.calls.filter { it.startsWith("limit") })
+  }
+
+  @Test fun aWishInAnotherKindOfSessionIsNoWish() {
+    val rig = connected()
+    rig.transport.events!!.onSessionLine(VideoWish().line())
+    assertTrue(rig.transport.calls.none { it.startsWith("limit") })
   }
 
   @Test fun aMacThatTakesNoMoreFramesEndsTheSession() {

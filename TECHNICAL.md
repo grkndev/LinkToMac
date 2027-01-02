@@ -1125,7 +1125,7 @@ the frame, not that the phone received it. The relay learns nothing: a `cmd` is 
 
 | `a` | Fields | Meaning |
 |---|---|---|
-| `q.req` | `sid`, `kind`, and for `cast` / `cam` optionally `codecs`, `fps`, `max_res` | "open a session of this kind" (`cast`, `file`, `audio`, `cam`; `echo` only in a debug build). The optional three are a wish (`max_res` = the picture's short side in pixels): a missing or bad one means the default (`h264`, 60, 1080) and never a refusal, and the phone has the last word |
+| `q.req` | `sid`, `kind`, and for `cast` / `cam` optionally `codecs`, `fps`, `max_res`, `max_kbps`, `adapt` | "open a session of this kind" (`cast`, `file`, `audio`, `cam`; `echo` only in a debug build). The optional ones are a wish (`max_res` = the picture's short side in pixels): a missing or bad one means the default (`h264`, 60, 1080, the bitrate such a picture typically takes, `true`) and never a refusal, and the phone has the last word |
 | `q.accept` | `sid` | the asked side agrees |
 | `q.offer` | `sid`, `port`, `fp`, `tok` | **always the Mac's**: where to connect (`port` 1024–65535), the SHA-256 fingerprint to pin (`fp`, 64 lower-case hex), the single-use session token (`tok`, unpadded base64url of 32 bytes) |
 | `q.reject` | `sid`, `reason` | `busy`, `relay`, `unsupported`, … |
@@ -1154,7 +1154,7 @@ create certificates). The phone is a `quinn` + `rustls` client (`mobile/native-s
 it accepts **only** a certificate whose SHA-256 equals the `fp` of the offer — host name and clock are ignored —
 and connects by IP literal. The first bidirectional stream is the **session stream**: the client writes the 32 raw
 token bytes; the Mac answers `OK\n`, or `NO\n` + FIN (then the client closes — Network.framework can't), and later
-maybe `END\n` or, while it shows the phone's screen, `KEY\n`; a line a side does not know is ignored. A token is single use, a wrong one refuses only that connection (up to 4 may wait at once, so a
+maybe `END\n` or, while it shows the phone's screen, `KEY\n` and `WISH {…}\n`; a line a side does not know is ignored. A token is single use, a wrong one refuses only that connection (up to 4 may wait at once, so a
 stranger on the LAN can't lock the real phone out). Every later stream starts with a channel varint (1 file
 (bidi), 2 screen, 3 camera (uni)); datagrams are accepted only after authentication. Time limits: token within 5 s
 of the connection, offer valid 30 s, idle 30 s (the client also sends a QUIC keep-alive every 5 s), accept 60 s;
@@ -1187,13 +1187,27 @@ packet holds up one frame and not the ones after it: channel `0x02` ‖ flags `u
 clock) ‖ length `u32` ‖ for a key frame codec `u8`, width `u16`, height `u16` ‖ the Annex-B data; big-endian, at most 8 MiB. Every key frame names its picture's
 size, so turning the phone needs no message that could race the frames it is about. The header is written by Rust (`video.rs`) and read by Swift
 (`VideoStream.swift`), both pinned by the `video` vectors.
-*The picture jumps rather than lags:* when the oldest frame the Mac has not acknowledged is more than 150 ms old, the phone resets the frames on their way, leaves out
+*The picture jumps rather than lags:* when the oldest frame the Mac has not acknowledged is more than 250 ms old, the phone resets the frames on their way, leaves out
 everything up to the next key frame and asks its encoder for one (`DropPolicy`). Frames left out still take a number, so the Mac sees the gap. While a key frame is
-on its way no other is asked for. What is already inside the network when it slows down cannot be taken back and arrives late.
+on its way no other is asked for. (150, 200 and 250 ms were measured side by side: with 250 a link that only pauses loses nothing.) What is already inside the network when it slows down cannot be taken back and arrives late.
 *On the Mac* `VideoReceiver` hands the frames on in order; a gap that stays open for 100 ms makes it write `KEY` on the session stream (again every 500 ms), and
 either the missing frame or a key frame ends the wait. Priorities on the phone: session lines, then frames (the older first), then files. Network.framework grants no
 new stream credit by itself, so `StreamCredit` renews it as frames finish; if the Mac lets no stream begin for 2 s the phone ends the session (`NoCredit`) instead of
 showing a frozen picture.
+
+**Quality that follows the network (stage 3.5).** `RateController` (`rate.rs`) says twice a second how the encoder should work, between what the user allows and the
+least that still makes a picture: 1080 at 60 from 12 to 5 Mbit/s, 1080 at 30 from 5 to 3, 720 at 30 from 3 to 0.6. It tells two kinds of slow apart. A link that is
+too *narrow* delivers less than the encoder makes; one that *pauses* (a busy 2.4 GHz Wi-Fi) delivers everything a little later, and a smaller picture would not help.
+So a cut needs trouble (a fifth of the bytes missing over 1.5 s, or the median frame 65 ms slower than in calm times; 25 of them because QUIC may keep an
+acknowledgement back that long) **and** that even the quick quarter of the frames had to wait; trouble that lasts 3 s is enough by itself. How far to cut is measured
+from frames that waited for the one before. Nothing is cut while the queue is emptying. The rate rises again by 4 % a tick, crawls for ten seconds near the rate where it
+last failed, and waits longer (2 to 16 s) after each climb that failed. A climb that ends in frames left out is taken back at once, before the encoder makes the key
+frame that is needed then: a key frame is about twelve times as large as the others, and that one would not fit either. For the same reason `DropPolicy` gives a key
+frame 800 ms and lets the frames behind it have their 250 ms after it, and the connection starts with a window of 256 KB instead of 14.
+Kotlin changes only the running encoder's bitrate when that is all (`PARAMETER_KEY_VIDEO_BITRATE`); another size or frame rate needs a new encoder (about 0.1 s).
+The user's choices (Mac Settings ▸ Screen) travel in the `q.req` and, while the picture is shown, as the line `WISH {…}` with the same fields (`wish` vectors). With
+`adapt` they are the most, without it they are used as they are and a slow link makes the picture jump. On a link of 3 Mbit/s the controller loses less than 1 frame in a
+hundred where a fixed 12 Mbit/s loses 9 in ten (`tests/rate.rs`, over a real connection through a narrowed relay).
 
 **Tests.** Shared vectors (`protocol-vectors/quic-control.json`, run by Swift, Kotlin and, for the ALPN and channels,
 Rust); pure rule engines on both sides with an injected clock (`QuicSession`, `QuicHandshake`, `QuicGate`, `PeerCaps`);
@@ -1608,7 +1622,7 @@ mac/
                                  self-signed cert), DelayRateController (file-rate controller, not used by the app yet); files: FileTransportChoice,
                                  QuicFileStream (codec), QuicFileReceiver (rules), QuicFileInbox (.qpart files), QuicFileSender + QuicFileRoute +
                                  TokenBucket, CrossResume (one file across both paths); the phone's screen: CastController + CastStatus, VideoStream
-                                 (frame header), VideoReceiver (order, key frame requests), VideoMeter (debug measurements)
+                                 (frame header), VideoReceiver (order, key frame requests), VideoMeter (debug measurements), CastSettings (Settings ▸ Screen)
   scripts/quic-it.sh             integration tests against the Rust client (+ --release check that the debug echo is absent)
   Tests/                         swift-testing: AckWindow, FileSender (resume), FileInbox, FileBatchPlanner, FileFrame, FileFrameVectors, BurstCounter,
                                  Quic* (control + caps vectors, session, identity, listener integration, log privacy), NowPlaying, DelayRateController
@@ -1654,7 +1668,7 @@ mobile/native-src/clipboard-agent/
   build-dex.sh              javac → d8 → dex
 
 mobile/native-src/quic-core/  Rust crate → libquic_core.so (gitignored; build-so.sh): client.rs (the phone's QUIC client), pin.rs (fingerprint pinning),
-                              file.rs (the file stream: codec, send, receive), video.rs (frame header, DropPolicy), channel.rs / batch.rs / params.rs / error.rs, jni_api.rs (thin JNI); tests/ (in-process server, vectors, pin, Mac cert);
+                              file.rs (the file stream: codec, send, receive), video.rs (frame header, DropPolicy), rate.rs (quality that follows the link), channel.rs / batch.rs / params.rs / error.rs, jni_api.rs (thin JNI); tests/ (in-process server, vectors, pin, Mac cert);
                               examples/ (echo_client, session_client — driven by the Mac's quic-it.sh)
 mobile/scripts/               check-log-privacy.mjs (+ test), quic-device-test.sh (on-device QUIC scenarios), build-brand-assets.mjs
 

@@ -29,8 +29,38 @@ data class VideoWish(
   val fps: Int = 60,
   /** The SHORT side in pixels: 1080 is "1080p" whichever way the phone is held. */
   val maxRes: Int = 1080,
+  /** The most the picture may take, in kbit/s; null = what such a picture typically takes. (stage 3.5) */
+  val maxKbps: Int? = null,
+  /** True: the above are the most, and the phone goes below them when the link is slow. False: exactly that. */
+  val adapt: Boolean = true,
 ) {
+  val kbps: Int get() = maxKbps ?: typicalKbps(maxRes, fps)
+
+  /** What follows `WISH ` on the session stream, and the same fields as inside a `q.req`. Canonical: see the `wish` vectors. */
+  fun line(): String = "$LINE{${fields().joinToString(",") { (key, value) -> "\"$key\":$value" }}}"
+
+  /** In alphabetical order; `adapt` only when it is off, `max_kbps` only when it is given. */
+  internal fun fields(): List<Pair<String, String>> = listOfNotNull(
+    if (adapt) null else "adapt" to "false",
+    "codecs" to codecs.joinToString(",", "[", "]") { "\"${it.wire}\"" },
+    "fps" to "$fps",
+    maxKbps?.let { "max_kbps" to "$it" },
+    "max_res" to "$maxRes",
+  )
+
   companion object {
+    private const val LINE = "WISH "
+    val MAX_KBPS = 300L..50_000L
+
+    /** 12 Mbit/s for 1080 at 60 (phase 0 measured with that), in proportion to the area and the frame rate. */
+    fun typicalKbps(maxRes: Int, fps: Int): Int {
+      val reference = 1080L * 1080 * 60
+      return ((12_000L * maxRes * maxRes * fps + reference / 2) / reference).coerceIn(MAX_KBPS).toInt()
+    }
+
+    /** A line of the session stream; null when it is no wish. */
+    fun fromLine(line: String): VideoWish? = if (line.startsWith(LINE)) QuicControl.videoWish(line.removePrefix(LINE)) else null
+
     val FPS = 1L..120L
     val MAX_RES = 240L..4320L
     val KINDS = setOf(QuicKind.CAST, QuicKind.CAM)
@@ -119,8 +149,8 @@ object QuicControl {
       when (val v = action.video) {
         null -> """{"a":"q.req","kind":"${action.kind.wire}","sid":"$sid"}"""
         else -> {
-          val codecs = v.codecs.joinToString(",") { "\"${it.wire}\"" }
-          """{"a":"q.req","codecs":[$codecs],"fps":${v.fps},"kind":"${action.kind.wire}","max_res":${v.maxRes},"sid":"$sid"}"""
+          val fields = (v.fields() + listOf("a" to "\"q.req\"", "kind" to "\"${action.kind.wire}\"", "sid" to "\"$sid\"")).sortedBy { it.first }
+          fields.joinToString(",", "{", "}") { (key, value) -> "\"$key\":$value" }
         }
       }
     }
@@ -166,9 +196,18 @@ object QuicControl {
     return if (n in range) n.toInt() else null
   }
 
-  /** Null for a kind without a picture, and when none of the three fields is there: the defaults are then the receiver's to take. */
-  private fun videoWish(o: JSONObject, kind: QuicKind): VideoWish? {
-    if (kind !in VideoWish.KINDS || !(o.has("codecs") || o.has("fps") || o.has("max_res"))) return null
+  /** Null for a kind without a picture, and when none of the fields is there: the defaults are then the receiver's to take. */
+  private fun videoWish(o: JSONObject, kind: QuicKind): VideoWish? =
+    if (kind in VideoWish.KINDS && listOf("codecs", "fps", "max_res", "max_kbps", "adapt").any(o::has)) videoWish(o) else null
+
+  /** The object of a `WISH` line; null when it is none. */
+  internal fun videoWish(json: String): VideoWish? = try {
+    if (json.startsWith("{") && json.length <= MAX_ACTION_BYTES) videoWish(JSONObject(json)) else null
+  } catch (e: org.json.JSONException) {
+    null
+  }
+
+  private fun videoWish(o: JSONObject): VideoWish {
     val default = VideoWish()
     val asked = o.optJSONArray("codecs")
     val codecs = (0 until (asked?.length() ?: 0)).mapNotNull { i -> VideoCodec.values().firstOrNull { it.wire == asked?.opt(i) as? String } }.distinct()
@@ -176,6 +215,8 @@ object QuicControl {
       codecs = codecs.ifEmpty { default.codecs },
       fps = integer(o, "fps", VideoWish.FPS) ?: default.fps,
       maxRes = integer(o, "max_res", VideoWish.MAX_RES) ?: default.maxRes,
+      maxKbps = integer(o, "max_kbps", VideoWish.MAX_KBPS),
+      adapt = o.opt("adapt") as? Boolean ?: default.adapt,
     )
   }
 

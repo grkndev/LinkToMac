@@ -7,6 +7,7 @@ import expo.modules.selfadb.quic.EncoderPlan
 import expo.modules.selfadb.quic.VideoCodec
 import expo.modules.selfadb.quic.VideoWish
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -62,7 +63,10 @@ class EncoderPlanTest {
     fun bitrate(wish: VideoWish) = EncoderPlan.choose(1440, 3120, wish, both)!!.bitrate
     assertEquals(6_000_000, bitrate(VideoWish(fps = 30)))
     assertEquals(20_000_000, bitrate(VideoWish(maxRes = 4320, fps = 120)))
-    assertEquals(2_000_000, bitrate(VideoWish(maxRes = 240, fps = 1)))
+    assertEquals(300_000, bitrate(VideoWish(maxRes = 240, fps = 1)))
+    assertEquals("what the link carries (stage 3.5)", 1_600_000, bitrate(VideoWish(maxRes = 720, fps = 30, maxKbps = 1600)))
+    val small = EncoderPlan.choose(720, 1280, VideoWish(maxKbps = 9000), both)!!
+    assertEquals("a screen smaller than asked for needs less", 4_000_000, small.bitrate)
   }
 
   /** What decides whether a running encoder is replaced: the same picture is the same config, a turned phone is another one. */
@@ -70,6 +74,15 @@ class EncoderPlanTest {
     val upright = EncoderPlan.choose(1440, 3120, VideoWish(), both)
     assertEquals(upright, EncoderPlan.choose(1440, 3120, VideoWish(), both))
     assertNotEquals(upright, EncoderPlan.choose(3120, 1440, VideoWish(), both))
+  }
+
+  /** The link carries less: the running encoder takes another bitrate, a smaller picture or fewer frames need another one. */
+  @Test fun onlyABitrateIsTakenByTheRunningEncoder() {
+    val full = EncoderPlan.choose(1440, 3120, VideoWish(), both)!!
+    assertTrue(EncoderPlan.choose(1440, 3120, VideoWish(maxKbps = 6000), both)!!.samePicture(full))
+    assertFalse(EncoderPlan.choose(1440, 3120, VideoWish(fps = 30), both)!!.samePicture(full))
+    assertFalse(EncoderPlan.choose(1440, 3120, VideoWish(maxRes = 720), both)!!.samePicture(full))
+    assertFalse(full.samePicture(null))
   }
 
   @Test fun theKeysThatPhaseZeroPaidFor() {

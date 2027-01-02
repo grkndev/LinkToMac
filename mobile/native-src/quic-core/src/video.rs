@@ -67,8 +67,12 @@ pub fn encode_header(header: &FrameHeader) -> Vec<u8> {
     out
 }
 
-/// A frame the Mac does not have yet after this long means the network does not keep up.
-pub const LATE_AFTER_MS: u64 = 150;
+/// A frame the Mac does not have yet after this long means the network does not keep up. Measured with 150, 200 and 250 (stage 3.5, `tests/rate.rs`):
+/// with 250 a link that only pauses loses nothing, and a narrow one settles sooner, because fewer key frames are asked of it.
+pub const LATE_AFTER_MS: u64 = 250;
+/// A key frame is ten times as large as the others and may take this long. Meanwhile, and until the frames behind it had their 250 ms after it, nothing
+/// is late: taking a slow key frame for trouble asked for the next one, which was just as slow, and so on (stage 3.5).
+pub const KEY_LATE_AFTER_MS: u64 = 800;
 /// How long an asked-for key frame may take before it is asked for again.
 pub const ASK_AGAIN_MS: u64 = 500;
 
@@ -80,6 +84,8 @@ pub struct Offer {
     pub send: bool,
     /// Frames on their way that nobody needs any more: take their streams back.
     pub abandon: Vec<u32>,
+    /// From this frame on they are left out.
+    pub fell_behind: bool,
 }
 
 /// Keeps the picture from falling further and further behind (plan stage 3.4, decision 1). Frames go out as they come until the oldest one the
@@ -92,6 +98,8 @@ pub struct DropPolicy {
     next: u32,
     /// Sent and not acknowledged: number → (when, key frame).
     in_flight: BTreeMap<u32, (u64, bool)>,
+    /// When the newest key frame that arrived did so.
+    key_arrived: u64,
     dropping: bool,
     /// A key frame is wanted and was not delivered by the encoder yet.
     wanted: bool,
@@ -103,14 +111,15 @@ impl DropPolicy {
     pub fn offer(&mut self, now_ms: u64, key: bool) -> Offer {
         let frame_no = self.next;
         self.next = self.next.wrapping_add(1);
-        let mut abandon = Vec::new();
+        let (mut abandon, mut fell_behind) = (Vec::new(), false);
         if key {
             self.dropping = false;
             self.wanted = false;
             self.asked_at = None;
-        } else if !self.dropping && self.in_flight.values().any(|(sent, _)| now_ms.saturating_sub(*sent) > LATE_AFTER_MS) {
+        } else if !self.dropping && self.is_late(now_ms) {
             self.dropping = true;
             self.wanted = true;
+            fell_behind = true;
             abandon = self.in_flight.iter().filter(|(_, (_, key))| !key).map(|(number, _)| *number).collect();
             self.in_flight.retain(|_, (_, key)| *key);
             self.left_out += abandon.len() as u64;
@@ -121,12 +130,19 @@ impl DropPolicy {
         } else {
             self.left_out += 1;
         }
-        Offer { frame_no, send, abandon }
+        Offer { frame_no, send, abandon, fell_behind }
     }
 
     /// The Mac has all of this frame (or its stream is over for another reason).
-    pub fn done(&mut self, frame_no: u32) {
-        self.in_flight.remove(&frame_no);
+    pub fn done(&mut self, frame_no: u32, now_ms: u64) {
+        if let Some((_, true)) = self.in_flight.remove(&frame_no) {
+            self.key_arrived = now_ms;
+        }
+    }
+
+    fn is_late(&self, now_ms: u64) -> bool {
+        let limit = if self.key_under_way() { KEY_LATE_AFTER_MS } else { LATE_AFTER_MS };
+        self.in_flight.values().any(|(sent, _)| now_ms.saturating_sub((*sent).max(self.key_arrived)) > limit)
     }
 
     /// The Mac asked: it has just begun to look, or something it needs is missing. A key frame that is under way is the answer already; if it
@@ -185,7 +201,7 @@ mod tests {
             let now = u64::from(i) * 16;
             assert_eq!(sent(&mut p, now, i == 0), i);
             if i >= 5 {
-                p.done(i - 5); // 80 ms behind, all the time
+                p.done(i - 5, now); // 80 ms behind, all the time
             }
             assert!(!p.ask_now(now));
         }
@@ -196,11 +212,11 @@ mod tests {
     fn exactly_the_limit_still_goes_and_one_more_does_not() {
         let mut p = DropPolicy::default();
         sent(&mut p, 0, true);
-        p.done(0);
+        p.done(0, 0);
         sent(&mut p, 1000, false);
         sent(&mut p, 1000 + LATE_AFTER_MS, false);
         let late = p.offer(1000 + LATE_AFTER_MS + 1, false);
-        assert_eq!(late, Offer { frame_no: 3, send: false, abandon: vec![1, 2] });
+        assert_eq!(late, Offer { frame_no: 3, send: false, abandon: vec![1, 2], fell_behind: true });
         assert_eq!(p.left_out(), 3);
     }
 
@@ -208,27 +224,27 @@ mod tests {
     fn a_link_that_stalls_drops_until_the_key_frame_and_numbers_go_on() {
         let mut p = DropPolicy::default();
         sent(&mut p, 0, true);
-        p.done(0);
+        p.done(0, 0);
         for i in 1..=10 {
             sent(&mut p, i * 16, false);
         }
-        assert!(!p.offer(200, false).send);
-        assert!(p.ask_now(200), "nothing of a key frame is under way: ask at once");
-        assert!(!p.ask_now(210), "once");
+        assert!(!p.offer(300, false).send);
+        assert!(p.ask_now(300), "nothing of a key frame is under way: ask at once");
+        assert!(!p.ask_now(310), "once");
         for i in 0..5 {
-            assert!(!p.offer(216 + i * 16, false).send);
+            assert!(!p.offer(316 + i * 16, false).send);
         }
-        let key = p.offer(300, true);
-        assert_eq!(key, Offer { frame_no: 17, send: true, abandon: vec![] });
+        let key = p.offer(400, true);
+        assert_eq!(key, Offer { frame_no: 17, send: true, abandon: vec![], fell_behind: false });
         assert!(!p.is_waiting());
-        assert!(p.offer(316, false).send, "after the key frame the picture goes on");
+        assert!(p.offer(416, false).send, "after the key frame the picture goes on");
     }
 
     #[test]
     fn a_still_screen_does_not_make_the_next_frame_late() {
         let mut p = DropPolicy::default();
         sent(&mut p, 0, true);
-        p.done(0);
+        p.done(0, 0);
         assert!(p.offer(60_000, false).send);
     }
 
@@ -237,13 +253,26 @@ mod tests {
         let mut p = DropPolicy::default();
         sent(&mut p, 0, true);
         sent(&mut p, 16, false);
-        let late = p.offer(200, false);
-        assert_eq!(late.abandon, vec![1], "the key frame stays on its way");
-        assert!(!p.ask_now(200), "one is under way: another would only push it back");
+        assert!(p.offer(KEY_LATE_AFTER_MS, false).send, "a key frame may take long");
+        let late = p.offer(KEY_LATE_AFTER_MS + 1, false);
+        assert_eq!(late.abandon, vec![1, 2], "the key frame stays on its way");
+        assert!(!p.ask_now(KEY_LATE_AFTER_MS + 1), "one is under way: another would only push it back");
         assert!(p.is_waiting());
-        p.done(0);
+        p.done(0, 890);
         assert!(p.ask_now(900), "it arrived, but deltas were lost after it");
         assert!(p.offer(950, true).send);
+    }
+
+    #[test]
+    fn what_waited_behind_a_slow_key_frame_gets_its_time_after_it() {
+        let mut p = DropPolicy::default();
+        sent(&mut p, 0, true);
+        for i in 1..=12 {
+            sent(&mut p, i * 33, false);
+        }
+        p.done(0, 420);
+        assert!(p.offer(430, false).send && p.offer(420 + LATE_AFTER_MS, false).send);
+        assert!(!p.offer(421 + LATE_AFTER_MS, false).send, "but no more than that");
     }
 
     #[test]
@@ -265,7 +294,7 @@ mod tests {
             p.peer_asked();
             assert!(!p.ask_now(now));
         }
-        p.done(0);
+        p.done(0, 0);
         assert!(!p.ask_now(220), "it was the answer");
         p.peer_asked();
         assert!(p.ask_now(230), "not enough: the Mac asks again");

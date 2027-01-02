@@ -88,8 +88,8 @@ class CastPrompt(
     main.post { encoder?.requestKeyFrame() }
   }
 
-  /** Debug: see `ScreenEncoder.wishIs`. */
-  internal fun wishIs(wish: VideoWish) {
+  /** See `ScreenEncoder.wishIs`. */
+  fun wishIs(wish: VideoWish) {
     main.post { encoder?.wishIs(wish) }
   }
 

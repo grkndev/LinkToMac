@@ -1035,7 +1035,14 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
 
     // MARK: QuicListenerDelegate
 
-    func quicListenerReady(port: Int) { perform(session.listenerReady(port: port, nowMs: now())) }
+    func quicListenerReady(port: Int) {
+        var announced = port
+        #if DEBUG
+        // `examples/narrow_link.rs` stands between the phone and this listener (stage 3.5): the phone is told its port.
+        if let other = ProcessInfo.processInfo.environment["LTM_QUIC_OFFER_PORT"].flatMap(Int.init) { announced = other }
+        #endif
+        perform(session.listenerReady(port: announced, nowMs: now()))
+    }
 
     func quicListenerFailed() { perform(session.listenerFailed(nowMs: now())) }
 
@@ -1089,6 +1096,11 @@ final class QuicServer: QuicListenerDelegate, @unchecked Sendable {
     /// Whoever shows the picture has just begun to look, or cannot go on without a whole frame.
     func askForKeyFrame() {
         queue.async { [self] in carryOut([.askForKey]) }
+    }
+
+    /// The user chose another picture while this one is shown (stage 3.5). Without a picture it goes nowhere: the next request says it.
+    func changeCast(_ wish: VideoWish) {
+        queue.async { [self] in if listener.takesVideo { listener.writeSession(wish.line) } }
     }
 
     /// For the measurements (stage 3.4): frames that arrived, that came too late, and key frames asked for.

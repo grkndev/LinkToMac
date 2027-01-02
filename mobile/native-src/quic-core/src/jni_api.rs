@@ -24,6 +24,7 @@ use crate::client::{Client, Event, EventSink, FileDecision, SendResult, Stats, T
 use crate::error::ErrorCode;
 use crate::file::{Header, WireError};
 use crate::params::{ConnectParams, ParamError};
+use crate::rate::Limits;
 use crate::video::{Picture, VideoCodec};
 
 /// Why `nativeConnect` returned no handle (negative values).
@@ -231,6 +232,9 @@ impl JniSink {
                 self.call("onFileReceiveProgress", "(JJ)V", |_| Some(vec![JValueOwned::Long(key as jlong), JValueOwned::Long(done as jlong)]))
             }
             Event::KeyFrameWanted { left_out } => self.call("onKeyFrameWanted", "(J)V", |_| Some(vec![JValueOwned::Long(left_out as jlong)])),
+            Event::EncodeAs(now) => self.call("onEncodeAs", "(III)V", |_| {
+                Some(vec![JValueOwned::Int(now.kbps as jint), JValueOwned::Int(now.fps as jint), JValueOwned::Int(now.max_res as jint)])
+            }),
             // 0 = ended cleanly (we or the peer); otherwise the error code number.
             Event::Closed(code) => self.call("onClosed", "(I)V", |_| Some(vec![JValueOwned::Int(code.map_or(0, ErrorCode::as_i32))])),
         }
@@ -367,6 +371,24 @@ pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeSendFrame(
     // `offset + size` was just checked against it. The bytes are copied before the call returns.
     let frame = Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(start.add(offset), size) });
     flag(with_client(handle, false, |client| client.send_frame(channel, pts_us as u64, picture, frame)))
+}
+
+/// JNI: `QuicCore.nativeLimitVideo(handle, maxRes, fps, maxKbps, adapt): Boolean` (stage 3.5).
+#[no_mangle]
+pub extern "system" fn Java_expo_modules_selfadb_quic_QuicCore_nativeLimitVideo(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    max_res: jint,
+    fps: jint,
+    max_kbps: jint,
+    adapt: jboolean,
+) -> jboolean {
+    let (Ok(max_res), Ok(fps), Ok(max_kbps)) = (u32::try_from(max_res), u32::try_from(fps), u32::try_from(max_kbps)) else { return JNI_FALSE };
+    if max_res == 0 || fps == 0 || max_kbps == 0 {
+        return JNI_FALSE;
+    }
+    flag(with_client(handle, false, |client| client.limit_video(Limits { max_res, fps, max_kbps, adapt: adapt != JNI_FALSE })))
 }
 
 /// `Some(None)` = not a key frame, `None` = numbers that cannot be a picture.

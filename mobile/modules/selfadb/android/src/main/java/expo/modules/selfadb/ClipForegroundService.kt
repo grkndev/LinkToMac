@@ -1779,6 +1779,8 @@ class ClipForegroundService : Service() {
 
   internal val encodeMeter by lazy { EncodeMeter({ ClipBus.log(it) }) }
 
+  internal fun debugQuic(): QuicManager? = if (debuggable) quic() else null
+
   private fun quic(): QuicManager = quicManager ?: synchronized(this) {
     quicManager ?: QuicManager.create(
       sendAction = { sendCmd(QuicControl.encode(it)) },
@@ -1799,6 +1801,7 @@ class ClipForegroundService : Service() {
       manager.onCastConnected = { wish -> castPrompt.sessionOpened(wish) }
       manager.onCastEnded = { castPrompt.sessionEnded() }
       manager.onKeyFrameWanted = { castPrompt.requestKeyFrame() }
+      manager.onEncodeAs = { castPrompt.wishIs(it) }
       // The files the Mac pushes over QUIC: the receiver decides, the manager answers the core.
       manager.files = QuicFileInbound(quicFileReceiver, manager, quicFileExecutor, quicFileListener) { ClipBus.log(it) }.also { quicInbound = it }
       // The files this side sends over QUIC (stage 2.5): the sender waits for the core's verdicts, which the manager forwards.

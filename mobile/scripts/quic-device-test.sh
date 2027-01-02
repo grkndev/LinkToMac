@@ -2,7 +2,7 @@
 # On-device end-to-end checks of the QUIC data plane (plan stages 1.7 and 1.8): the real phone (Rust quinn client through JNI) against the
 # real Mac (a Debug build of the Mac app, which serves the debug `echo` kind), over the LAN.
 #
-#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castenc|castenc2|castvideo|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
+#   mobile/scripts/quic-device-test.sh [basic|link|relay|macasked|status|rejoin|nomdns|file|filebig|fileresume|macfile|macfilebig|macfileext|macfileresume|send2mac|send2phone|send2macresume|send2phoneresume|cross2phone|cross2mac|crossback2phone|crossback2mac|wait2mac|wait2phone|freeze2mac|freeze2phone|sleepstage|sleep2mac|cancel2mac|cancel2phone|reject2mac|reject2phone|folder2mac|folder2phone|relaylimit|regress|cast|castenc|castenc2|castvideo|castadapt|videosynth|castold|oldmac|all]      (default: basic; `all` = basic, macasked, link, relay)
 #   ANDROID_SERIAL=<serial> mobile/scripts/quic-device-test.sh link
 #
 # Scenarios
@@ -88,6 +88,12 @@
 #             Mac asks for on a still screen, turning the phone, and ten seconds kept as
 #             /tmp/linktomac-cast-record.h264 that ffmpeg must decode without an error (the test pattern only; remove it afterwards).
 #             VIDEO_FULL=1 (stage 3.10) measures three minutes, asks ten times, turns four times and sends a 300 MB file phone -> Mac at the same time.
+#   castadapt (stage 3.5) quality that follows the network, within ONE yes: half a minute on the network as it is; then `narrow_link` (start the Mac Debug app
+#             with LTM_QUIC_OFFER_PORT=53126) plays a busy 2.4 GHz Wi-Fi, gives the phone 3, then 1 Mbit/s, then everything again; then 720p at 30 chosen on the Mac during the
+#             picture; then the Mac stops it. Measured with a page that scrolls (`MotionActivity --es mode page`): noise does not get
+#             smaller than 3 Mbit/s whatever the encoder is told.
+#   videosynth (stage 3.5) the same rules on the REAL network, with made-up frames over a file session: no capture, nobody has to tap. SYNTH_SECONDS
+#             (default 60); prints how the quality moved. SYNTH_NARROW=1 goes through `narrow_link` instead: 1 Mbit/s, then open again. Good for tuning.
 #   castold   (stage 3.2) the same request to the RELEASED app on the phone (PKG_OLD, default com.grkndev.linktomac): the Mac says to update it.
 #   oldmac    the installed pre-QUIC Mac app (v0.13.0) must run INSTEAD of the Debug build: the gate hides QUIC (no `caps`), a FORCED request is
 #             ignored by the old app (`PASS NoAnswer` after 10 s) and the Mac's screen is not locked by it.
@@ -1554,6 +1560,71 @@ scenario_castvideo() {
   "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false; keep_log
 }
 
+encodes() { phone_log | grep -oE 'encoder: [0-9]+ kbit/s' | tail -1 | grep -oE '[0-9]+'; }   # what the encoder was told last
+quality() { echo "$(encodes) kbit/s, $(enc_config)"; }
+
+synth_narrow() { # the same rules through `narrow_link` (Mac app started with LTM_QUIC_OFFER_PORT=53126): 1 Mbit/s for 30 s, then open again. No capture.
+  local link=/tmp/ltm-narrow.$$ CORE t low; CORE="${QUIC_CORE:-$(cd "$(dirname "$0")/../native-src/quic-core" && pwd)}"
+  mkfifo "$link"; "$CORE/target/debug/examples/narrow_link" 0.0.0.0:53126 127.0.0.1:53125 <"$link" >/dev/null 2>&1 & exec 9>"$link"; rm -f "$link"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; exec 9>&-; return; }
+  stream_log; debug_broadcast expo.modules.selfadb.VIDEO_SYNTH --ei seconds 110; phone_says 'synth: 12000' 20 || bad "it never began"
+  sleep 10; echo "kbps 1000" >&9; sleep 30; low="$(phone_log | grep -o 'synth: [0-9]* kbit/s at .*' | tail -1)"; echo "   on 1 Mbit/s: $low"; echo "kbps 0" >&9; t="$(date +%s)"
+  while [[ $(( $(date +%s) - t )) -lt 70 ]] && ! phone_log | grep -o 'synth: [0-9]* kbit/s at .*' | tail -1 | grep -q 'at 60 fps, 1080'; do sleep 0.5; done; t=$(( $(date +%s) - t ))
+  [[ "$low" == *"30 fps, 720"* ]] && ok "the smallest picture on 1 Mbit/s" || bad "on 1 Mbit/s it was '$low'"
+  [[ $t -le 60 ]] && ok "the full picture is back after $t s (limit 60)" || bad "after $t s it is not back"
+  phone_says 'synth: DONE' 90; exec 9>&-; keep_log
+}
+
+few_missing() { # per cent: of what is in $st
+  num "$(val "$st" missing) <= $1 / 100 * ($(val "$st" shown) + $(val "$st" missing))" && ok "$(val "$st" missing) missing beside $(val "$st" shown) shown (limit $1 in a hundred)" || bad "$(val "$st" missing) missing beside $(val "$st" shown) shown (limit $1 in a hundred)"
+}
+
+scenario_videosynth() {
+  need_debug_mac
+  if [[ "${SYNTH_NARROW:-}" == 1 ]]; then synth_narrow; return; fi
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; return; }
+  stream_log; debug_broadcast expo.modules.selfadb.VIDEO_SYNTH --ei seconds "${SYNTH_SECONDS:-60}"
+  phone_says 'synth: DONE' $((${SYNTH_SECONDS:-60} + 30)) || bad "it never ended"
+  phone_log | grep -oE '[0-9:.]+ +[0-9]+ +[0-9]+ I LinkToMac: (synth|video):.*' | sed -E 's/ +[0-9]+ +[0-9]+ I LinkToMac://; s/^/   /'
+  echo "   the link fell behind $(phone_log | grep -c 'video: the link fell behind') times"; keep_log
+}
+
+scenario_castadapt() {
+  need_debug_mac
+  local link=/tmp/ltm-narrow.$$ st i n ms t CORE; CORE="$(cd "$(dirname "$0")/../native-src/quic-core" 2>/dev/null && pwd)"; CORE="${QUIC_CORE:-$CORE}"
+  [[ -x "$CORE/target/debug/examples/narrow_link" ]] || { bad "build it first: cargo build --example narrow_link"; return; }
+  mkfifo "$link"; "$CORE/target/debug/examples/narrow_link" 0.0.0.0:53126 127.0.0.1:53125 <"$link" >/dev/null 2>&1 & NARROW_PID=$!; exec 9>"$link"; rm -f "$link"
+  wait_for_lan_up 60 || { bad "the LAN link is not up to begin with"; exec 9>&-; return; }
+  "${ADB[@]}" shell svc power stayon usb
+  stream_log; motion --es mode page --es turn portrait --ei hz 0; sleep 1
+  cast_yes "Tek onay: Şimdi başlat'a dokun, sonra telefona dokunma" || { exec 9>&-; return; }
+  video_more 'VIDEO now' 0 10 >/dev/null && ok "the picture is at the Mac, through the relay" || bad "no picture"
+
+  echo "-- the network as it is, 30 s"; sleep 4; mac_url cast-mark; sleep 30; st="$(video_stats)"; echo "   $st"; echo "   quality at the end: $(quality)"
+  few_missing 1; [[ "$(enc_config)" == "h264 1080x2340 at 60 fps" ]] && num "$(encodes) >= 8000" && ok "the full picture stayed: $(quality)" || bad "a network that carries the full picture shows $(quality)"
+  num "$(val "$st" stop) <= 500" && ok "the longest stop: $(val "$st" stop) ms (limit 500)" || bad "it stood still for $(val "$st" stop) ms"
+
+  echo "-- a busy 2.4 GHz Wi-Fi, 45 s"; echo "busy 90" >&9; sleep 3; mac_url cast-mark; for i in 1 2 3 4 5; do sleep 9; echo "pause $((90 + i * 20))" >&9; done; st="$(video_stats)"; echo "   $st"; echo "   quality at the end: $(quality)"; echo "busy 0" >&9
+  few_missing 1; [[ "$(enc_config)" == "h264 1080x2340 at 60 fps" ]] && num "$(encodes) >= 8000" && ok "the full picture stayed: $(quality)" || bad "it went down to $(quality)"
+  num "$(val "$st" stop) <= 500" && ok "the longest stop: $(val "$st" stop) ms (limit 500)" || bad "it stood still for $(val "$st" stop) ms"
+
+  echo "-- 3 Mbit/s"; sleep 3; echo "kbps 3000" >&9; sleep 8; mac_url cast-mark; sleep 20; st="$(video_stats)"; echo "   $st"; echo "   quality: $(quality)"
+  num "$(encodes) <= 3000" && ok "the phone went down to $(encodes) kbit/s" || bad "the phone still makes $(encodes) kbit/s"
+  few_missing 5; num "$(val "$st" stop) <= 1000" && ok "the longest stop: $(val "$st" stop) ms (limit 1000)" || bad "it stood still for $(val "$st" stop) ms"
+  echo "-- 1 Mbit/s"; echo "kbps 1000" >&9; sleep 10; mac_url cast-mark; sleep 20; st="$(video_stats)"; echo "   $st"; echo "   quality: $(quality)"
+  [[ "$(enc_config)" == "h264 720x1560 at 30 fps" ]] && num "$(encodes) <= 1000" && ok "the smallest picture, $(encodes) kbit/s" || bad "the phone makes $(quality)"
+  few_missing 10; num "$(val "$st" stop) <= 1500" && ok "the longest stop: $(val "$st" stop) ms (limit 1500)" || bad "it stood still for $(val "$st" stop) ms"
+  echo "-- everything again"; echo "kbps 0" >&9; t="$(date +%s)"; while [[ $(( $(date +%s) - t )) -lt 65 && "$(enc_config)" != "h264 1080x2340 at 60 fps" ]]; do sleep 0.5; done; t=$(( $(date +%s) - t ))
+  [[ $t -le 60 ]] && ok "the full picture is back after $t s (limit 60)" || bad "after $t s it is $(quality)"
+
+  echo "-- 720p at 30, chosen on the Mac"; n="$(video_said 'VIDEO now' | grep -c .)"; t="$(python3 -c 'import time; print(time.time())')"; mac_url "cast-wish?max_res=720&fps=30"
+  st="$(video_more 'VIDEO now' "$n" 5)"; ms="$(python3 -c "import time; print(int((time.time()-$t)*1000))")"; [[ "$st" == *720x1560* ]] && num "$ms <= 1000" && ok "the Mac sees it after $ms ms (limit 1000)" || bad "after $ms ms: '$st'"
+  mac_url "cast-wish?max_res=1080&fps=60"; sleep 3
+
+  mac_url cast-stop; within 5 capture_up >/dev/null && ok "stopped on the Mac" || bad "the capture goes on"
+  "${ADB[@]}" shell input keyevent HOME; "${ADB[@]}" shell svc power stayon false; exec 9>&-; kill "$NARROW_PID" 2>/dev/null; keep_log
+}
+
 scenario_castold() {
   need_debug_mac
   local old="${PKG_OLD:-com.grkndev.linktomac}"; "${ADB[@]}" shell am force-stop "$PKG"; "${ADB[@]}" shell am start -n "$old/.MainActivity" >/dev/null 2>&1; sleep 12
@@ -1669,6 +1740,8 @@ case "$SCENARIO" in
   castenc) scenario_castenc ;;
   castenc2) scenario_castenc2 ;;
   castvideo) scenario_castvideo ;;
+  castadapt) scenario_castadapt ;;
+  videosynth) scenario_videosynth ;;
   castold) scenario_castold ;;
   oldmac) scenario_oldmac ;;
   all) scenario_basic; scenario_macasked; scenario_link; scenario_relay ;;

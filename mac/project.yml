@@ -105,6 +105,7 @@ targets:
       # What the user is told about the phone's screen (stage 3.2): session state -> sentence. Pure Foundation.
       - path: Sources/LinkToMac/Quic/CastStatus.swift
       # The phone's screen, frame by frame (stage 3.4): header, order, and the debug measurements. Pure Foundation.
+      - path: Sources/LinkToMac/Quic/CastSettings.swift
       - path: Sources/LinkToMac/Quic/VideoStream.swift
       - path: Sources/LinkToMac/Quic/VideoReceiver.swift
       - path: Sources/LinkToMac/Quic/VideoMeter.swift

@@ -144,6 +144,19 @@
       {"name": "video_wish_max_res_huge", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"max_res\":99999999999999999999}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"codecs\":[\"h264\"],\"fps\":60,\"kind\":\"cast\",\"max_res\":1080,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
       {"name": "video_wish_max_res_negative", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"max_res\":-1080}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"codecs\":[\"h264\"],\"fps\":60,\"kind\":\"cast\",\"max_res\":1080,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
       {"name": "video_wish_means_nothing_for_a_file", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"file\",\"codecs\":[\"hevc\"],\"fps\":30,\"max_res\":720}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"kind\":\"file\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
+      {"name": "video_wish_max_kbps", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"max_kbps\":7200}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"codecs\":[\"h264\"],\"fps\":60,\"kind\":\"cast\",\"max_kbps\":7200,\"max_res\":1080,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
+      {"name": "video_wish_max_kbps_least", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"max_kbps\":300}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"codecs\":[\"h264\"],\"fps\":60,\"kind\":\"cast\",\"max_kbps\":300,\"max_res\":1080,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
+      {"name": "video_wish_max_kbps_most", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"max_kbps\":50000}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"codecs\":[\"h264\"],\"fps\":60,\"kind\":\"cast\",\"max_kbps\":50000,\"max_res\":1080,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
+      {"name": "video_wish_max_kbps_too_small", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"max_kbps\":299}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"codecs\":[\"h264\"],\"fps\":60,\"kind\":\"cast\",\"max_res\":1080,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
+      {"name": "video_wish_max_kbps_too_large", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"max_kbps\":50001}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"codecs\":[\"h264\"],\"fps\":60,\"kind\":\"cast\",\"max_res\":1080,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
+      {"name": "video_wish_max_kbps_as_text", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"max_kbps\":\"7200\"}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"codecs\":[\"h264\"],\"fps\":60,\"kind\":\"cast\",\"max_res\":1080,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
+      {"name": "video_wish_max_kbps_fraction", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"max_kbps\":7200.5}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"codecs\":[\"h264\"],\"fps\":60,\"kind\":\"cast\",\"max_res\":1080,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
+      {"name": "video_wish_adapt_off", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"adapt\":false}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"adapt\":false,\"codecs\":[\"h264\"],\"fps\":60,\"kind\":\"cast\",\"max_res\":1080,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
+      {"name": "video_wish_adapt_on_is_the_default", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"adapt\":true}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"codecs\":[\"h264\"],\"fps\":60,\"kind\":\"cast\",\"max_res\":1080,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
+      {"name": "video_wish_adapt_as_text", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"adapt\":\"false\"}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"codecs\":[\"h264\"],\"fps\":60,\"kind\":\"cast\",\"max_res\":1080,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
+      {"name": "video_wish_adapt_as_number", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"adapt\":0}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"codecs\":[\"h264\"],\"fps\":60,\"kind\":\"cast\",\"max_res\":1080,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
+      {"name": "video_wish_all_five", "kind": "parse", "text": "{\"a\":\"q.req\",\"sid\":\"123e4567-e89b-12d3-a456-426614174000\",\"kind\":\"cast\",\"codecs\":[\"h264\"],\"fps\":30,\"max_res\":720,\"max_kbps\":1600,\"adapt\":false}", "expect": {"result": "action", "encoded": "{\"a\":\"q.req\",\"adapt\":false,\"codecs\":[\"h264\"],\"fps\":30,\"kind\":\"cast\",\"max_kbps\":1600,\"max_res\":720,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}},
+      {"name": "encode_video_wish_all_five", "kind": "encode", "action": {"a": "q.req", "sid": "123e4567-e89b-12d3-a456-426614174000", "kind": "cast", "codecs": ["h264"], "fps": 30, "max_res": 720, "max_kbps": 1600, "adapt": false}, "expect": "{\"a\":\"q.req\",\"adapt\":false,\"codecs\":[\"h264\"],\"fps\":30,\"kind\":\"cast\",\"max_kbps\":1600,\"max_res\":720,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"},
       {"name": "encode_video_wish", "kind": "encode", "action": {"a": "q.req", "sid": "123e4567-e89b-12d3-a456-426614174000", "kind": "cast", "codecs": ["hevc", "h264"], "fps": 30, "max_res": 720}, "expect": "{\"a\":\"q.req\",\"codecs\":[\"hevc\",\"h264\"],\"fps\":30,\"kind\":\"cast\",\"max_res\":720,\"sid\":\"123e4567-e89b-12d3-a456-426614174000\"}"}
     ]
   },
@@ -571,6 +584,28 @@
       {"name": "decode_key_codec_unknown", "kind": "decode", "hex": "0201000000070000000000000001000000050304380924", "expect": {"result": "invalid"}},
       {"name": "decode_key_width_zero", "kind": "decode", "hex": "0201000000070000000000000001000000050100000924", "expect": {"result": "invalid"}},
       {"name": "decode_key_height_zero", "kind": "decode", "hex": "0201000000070000000000000001000000050104380000", "expect": {"result": "invalid"}}
+    ]
+  },
+  "wish": {
+    "description": "What the Mac wishes the picture to be while it is already shown (plan stage 3.5): the line `WISH ` + a JSON object on the session stream, with the fields of a `q.req` of a video kind (codecs, fps, max_res, max_kbps, adapt), all optional; a missing or bad one takes its default, and a line that is no such object is ignored (expect null). `parse`: the expected result is the canonical line of what was read (keys in alphabetical order, `adapt` only when false, `max_kbps` only when given). `typical`: the bitrate a picture gets when `max_kbps` is not given, 12000 for 1080 at 60, in proportion to its area and frame rate, rounded, within 300 to 50000.",
+    "cases": [
+      {"name": "wish_all", "kind": "parse", "line": "WISH {\"adapt\":false,\"codecs\":[\"h264\"],\"fps\":30,\"max_kbps\":1600,\"max_res\":720}", "expect": "WISH {\"adapt\":false,\"codecs\":[\"h264\"],\"fps\":30,\"max_kbps\":1600,\"max_res\":720}"},
+      {"name": "wish_default", "kind": "parse", "line": "WISH {\"codecs\":[\"h264\"],\"fps\":60,\"max_res\":1080}", "expect": "WISH {\"codecs\":[\"h264\"],\"fps\":60,\"max_res\":1080}"},
+      {"name": "wish_nothing_said_is_the_default", "kind": "parse", "line": "WISH {}", "expect": "WISH {\"codecs\":[\"h264\"],\"fps\":60,\"max_res\":1080}"},
+      {"name": "wish_bad_fields_take_their_defaults", "kind": "parse", "line": "WISH {\"fps\":0,\"max_res\":\"720\",\"max_kbps\":-1,\"adapt\":1,\"codecs\":[\"vp9\"]}", "expect": "WISH {\"codecs\":[\"h264\"],\"fps\":60,\"max_res\":1080}"},
+      {"name": "wish_unknown_fields_are_ignored", "kind": "parse", "line": "WISH {\"fps\":30,\"colour\":\"blue\"}", "expect": "WISH {\"codecs\":[\"h264\"],\"fps\":30,\"max_res\":1080}"},
+      {"name": "wish_not_json", "kind": "parse", "line": "WISH 720", "expect": null},
+      {"name": "wish_cut_off", "kind": "parse", "line": "WISH {\"fps\":30", "expect": null},
+      {"name": "wish_alone", "kind": "parse", "line": "WISH", "expect": null},
+      {"name": "another_line", "kind": "parse", "line": "KEY", "expect": null},
+      {"name": "wish_in_lower_case_is_another_line", "kind": "parse", "line": "wish {}", "expect": null},
+      {"name": "typical_1080_60", "kind": "typical", "max_res": 1080, "fps": 60, "kbps": 12000},
+      {"name": "typical_1080_30", "kind": "typical", "max_res": 1080, "fps": 30, "kbps": 6000},
+      {"name": "typical_720_60", "kind": "typical", "max_res": 720, "fps": 60, "kbps": 5333},
+      {"name": "typical_720_30", "kind": "typical", "max_res": 720, "fps": 30, "kbps": 2667},
+      {"name": "typical_1440_60", "kind": "typical", "max_res": 1440, "fps": 60, "kbps": 21333},
+      {"name": "typical_240_1", "kind": "typical", "max_res": 240, "fps": 1, "kbps": 300},
+      {"name": "typical_4320_120", "kind": "typical", "max_res": 4320, "fps": 120, "kbps": 50000}
     ]
   }
 }

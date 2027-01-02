@@ -166,7 +166,7 @@ struct VideoMeterTests {
         meter.report(late: 0, asked: 1)
         #expect(box.lines.first == "VIDEO now h264 1080x2340, 0 ms after the last frame")
         #expect(box.lines.last?.hasPrefix("VIDEO STATS shown=99 missing=1 late=0 asked=1 keys=1 ") == true, "\(box.lines)")
-        #expect(box.lines.last?.hasSuffix("median=0.0 p95=20.0 p99=20.0 max=20.0") == true, "\(box.lines)")
+        #expect(box.lines.last?.hasSuffix("median=0.0 p95=20.0 p99=20.0 max=20.0 stop=37") == true, "\(box.lines)")
     }
 
     @Test func aRecordBeginsWithAKeyFrameAndEndsByItself() throws {

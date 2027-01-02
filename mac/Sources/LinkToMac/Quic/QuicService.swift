@@ -45,6 +45,7 @@ final class QuicService {
             videoMeter.keyAsked()
             server?.askForKeyFrame()
         case "cast-mark": videoMeter.restart()
+        case "cast-wish": cast.testWish.map { server?.changeCast($0) }
         case "cast-stats": server?.videoCounts { [videoMeter] _, late, asked in videoMeter.report(late: late, asked: asked) }
         case "cast-record": videoMeter.record(seconds: seconds, to: URL(fileURLWithPath: "/tmp/linktomac-cast-record.h264"))
         default: break
@@ -57,6 +58,10 @@ final class QuicService {
         client.cast = cast
         cast.onStart = { [weak self] in self?.startCast() }
         cast.onStop = { [weak self] in self?.server?.endCast() }
+        cast.settings.onChange = { [weak self] in
+            guard let self else { return }
+            server?.changeCast(cast.settings.wish)
+        }
         // A QUIC session needs the LAN-direct link: when it goes away the session ends and the listener closes (stage 1.8).
         client.onLanPeerLost = { [weak self] in self?.server?.linkLost() }
         // One file can continue on the other path (stage 2.7): the two receivers hand a half-received file to each other.

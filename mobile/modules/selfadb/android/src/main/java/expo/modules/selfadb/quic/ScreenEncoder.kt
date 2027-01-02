@@ -21,6 +21,9 @@ interface FrameSink {
   /** Before the first frame of every encoder: at the start and after every change of the picture's size. */
   fun onConfig(config: EncoderConfig)
 
+  /** The running encoder got another bitrate (bit/s). */
+  fun onBitrate(bitrate: Int) {}
+
   /** One encoded frame; [data] is valid during the call only. [ptsUs] is on the clock of `System.nanoTime()`. A key frame carries its parameter sets. */
   fun onFrame(data: ByteBuffer, ptsUs: Long, key: Boolean)
 }
@@ -79,8 +82,8 @@ class ScreenEncoder(
     }
   }
 
-  /** Another picture is wanted from now on. Measuring uses it to compare settings within one consent. */
-  internal fun wishIs(next: VideoWish) {
+  /** Another picture is wanted from now on: the link carries less or more, or the user chose (stage 3.5). Only what must be is made anew. */
+  fun wishIs(next: VideoWish) {
     handler.post {
       guarded {
         wish = next
@@ -99,7 +102,14 @@ class ScreenEncoder(
     screenWidth = width
     screenHeight = height
     val next = EncoderPlan.choose(width, height, wish, encoders.map { (codec, info) -> limits(codec, info) }) ?: return fail("no encoder")
-    if (next == config) return
+    if (next.samePicture(config)) {
+      if (next != config) {
+        config = next
+        codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, next.bitrate) })
+        sink.onBitrate(next.bitrate)
+      }
+      return
+    }
     val (oldCodec, oldSurface) = codec to surface
     generation++
     val mine = generation

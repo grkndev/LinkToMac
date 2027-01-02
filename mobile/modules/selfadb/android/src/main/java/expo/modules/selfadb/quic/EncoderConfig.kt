@@ -9,15 +9,15 @@ import kotlin.math.roundToInt
 /** What one encoder of this phone can do, as far as choosing a picture needs it. */
 data class EncoderLimits(val codec: VideoCodec, val maxWidth: Int, val maxHeight: Int, val widthStep: Int = 2, val heightStep: Int = 2)
 
-/** What is being encoded right now. Equal configs mean the running encoder can stay. */
-data class EncoderConfig(val codec: VideoCodec, val width: Int, val height: Int, val fps: Int, val bitrate: Int)
+/** What is being encoded right now. */
+data class EncoderConfig(val codec: VideoCodec, val width: Int, val height: Int, val fps: Int, val bitrate: Int) {
+  /** The running encoder can stay: at most its bitrate changes, which it takes while it runs (stage 3.5). */
+  fun samePicture(other: EncoderConfig?): Boolean = other != null && copy(bitrate = other.bitrate) == other
+}
 
 /** From the screen, the wish and the encoders to ONE config (stage 3.3). Pure; `ScreenEncoder` carries it out. */
 object EncoderPlan {
-  /** What phase 0 measured with: 12 Mbit/s for 1080 x 2340 at 60 fps. The start value; stage 3.5 adapts it to the network. */
-  private const val MEASURED_BITRATE = 12_000_000.0
-  private const val MEASURED_PIXEL_RATE = 1080.0 * 2340 * 60
-  private val BITRATE = 2_000_000..20_000_000
+  private val BITRATE = 300_000..20_000_000
   private const val FPS_HEADROOM = 2f
 
   /**
@@ -42,7 +42,11 @@ object EncoderPlan {
     )
     val width = onStep(screenWidth * scale, limits.widthStep)
     val height = onStep(screenHeight * scale, limits.heightStep)
-    val bitrate = (MEASURED_BITRATE * width * height * wish.fps / MEASURED_PIXEL_RATE).roundToInt().coerceIn(BITRATE)
+    // A picture that comes out smaller than asked for (a small screen) needs less in proportion.
+    val side = min(width, height)
+    val share = min(1.0, side.toDouble() / wish.maxRes)
+    val kbps = wish.maxKbps?.let { it * share * share } ?: VideoWish.typicalKbps(side, wish.fps).toDouble()
+    val bitrate = (kbps * 1000).roundToInt().coerceIn(BITRATE)
     return EncoderConfig(limits.codec, width, height, wish.fps, bitrate)
   }
 

@@ -2,6 +2,9 @@
 //! of an already open connection). Dev only.
 #![allow(dead_code)]
 
+pub mod link;
+pub mod screen;
+
 use std::sync::Arc;
 
 use quic_core::pin::{client_config, fingerprint, ALPN, SERVER_NAME};

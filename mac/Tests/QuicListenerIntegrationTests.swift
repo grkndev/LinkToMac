@@ -498,6 +498,23 @@ struct QuicProductionClientIntegrationTests {
         #expect(frames.all.map(\.number) == [0, 3])
     }
 
+    @Test func anotherWishReachesThePhoneWhileItShowsItsScreen() throws {
+        let (h, _) = try castHarness()
+        defer { h.close() }
+        let process = h.client("wish", try castOffer(h), extra: ["--wait", "10"], production: true)
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        h.server.changeCast(VideoWish())   // not shown yet: goes nowhere
+        try process.run()
+        #expect(h.waitForState(10, .connected))
+        var wish = VideoWish()
+        (wish.maxRes, wish.adapt) = (720, false)
+        h.server.changeCast(wish)
+        #expect(waitFor(10) { !process.isRunning })
+        let line = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(line.contains(" PASS ") && line.contains(#"WISH {"adapt":false,"codecs":["h264"],"fps":60,"max_res":720}"#), "\(line)")
+    }
+
     /// Only a session that shows the screen takes frames; elsewhere their streams are read to the end, counted and dropped.
     @Test func framesInAnotherKindOfSessionGoNowhere() throws {
         let h = try Harness(), frames = Frames()

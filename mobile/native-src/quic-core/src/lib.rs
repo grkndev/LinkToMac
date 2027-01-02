@@ -13,6 +13,7 @@ pub mod file;
 pub mod jni_api;
 pub mod params;
 pub mod pin;
+pub mod rate;
 pub mod video;
 
 use std::net::Ipv4Addr;

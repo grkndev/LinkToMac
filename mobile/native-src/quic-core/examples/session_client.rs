@@ -11,6 +11,7 @@
 //!   streams    --count N short uni streams, all counted by the server (`COUNT N`)
 //!   frames     --count N encoded frames (stage 3.4) at 1000 a second, every 600th a key frame, then waits for the server's END: PASS only if the
 //!              link kept up (no key frame asked for). The server side checks that all of them arrived.
+//!   wish       waits for a `WISH` line of the server (stage 3.5) and prints it
 //!   end        connected, then waits up to --wait SECS (default 15) for the server's END (PeerEnded)
 
 use std::process::ExitCode;
@@ -177,6 +178,14 @@ fn frames(args: &Args) -> Result<String, String> {
     }
 }
 
+fn wish(args: &Args) -> Result<String, String> {
+    let (_client, rx) = connected(args)?;
+    match wait_for(&rx, Duration::from_secs(args.wait), |e| matches!(e, Event::SessionLine(_)))? {
+        Event::SessionLine(line) if line.starts_with("WISH ") => Ok(line),
+        other => Err(format!("{other:?}")),
+    }
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
@@ -192,6 +201,7 @@ fn main() -> ExitCode {
         "wrong-tok" => wrong_tok(&args),
         "streams" => streams(&args),
         "frames" => frames(&args),
+        "wish" => wish(&args),
         "end" => end(&args),
         other => Err(format!("unknown scenario {other}")),
     };
